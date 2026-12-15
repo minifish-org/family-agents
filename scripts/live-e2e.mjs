@@ -19,8 +19,9 @@ if (!recovery)
   throw new Error(
     "Set LIVE_RECOVERY_DIR to the private directory containing probe-owner.json, probe-agent.json, and probe-outsider.json.",
   );
-const base = process.env.LIVE_API ?? "http://172.23.0.2:18091";
-const data = process.env.LIVE_DATA_DIR ?? join(root, "data");
+const { LIVE_API: base, LIVE_DATA_DIR: data, LIVE_CONTAINER: container, LIVE_FIXTURE_HOST: fixtureHost } = process.env;
+if (!base || !data || !container || !fixtureHost)
+  throw new Error("Set LIVE_API, LIVE_DATA_DIR, LIVE_CONTAINER and LIVE_FIXTURE_HOST for an isolated test deployment.");
 const binary = join(root, "gateway", "target", "release", "matrix-probe");
 const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
@@ -160,19 +161,11 @@ function userTurns(id) {
     ).length;
 }
 function sidecar() {
-  const processes = readdirSync("/proc")
-    .filter((name) => /^\d+$/.test(name))
-    .flatMap((name) => {
-      try {
-        const args = readFileSync("/proc/" + name + "/cmdline", "utf8").split(
-          "\0",
-        );
-        return args[0]?.endsWith("/family-matrix-gateway")
-          ? [Number(name)]
-          : [];
-      } catch {
-        return [];
-      }
+  const processes = execFileSync("sudo", ["-n", "docker", "top", container, "-eo", "pid,args"], { encoding: "utf8" })
+    .split("\n")
+    .flatMap((line) => {
+      const match = line.match(/^\s*(\d+)\s+\S*\/family-matrix-gateway(?:\s|$)/);
+      return match ? [Number(match[1])] : [];
     });
   assert.equal(processes.length, 1, "exactly one main Matrix Gateway must run");
   return processes[0];
@@ -269,15 +262,7 @@ try {
   assert.equal(first.encrypted, true);
   record("Encrypted owner DM through real Pi provider");
   console.log(JSON.stringify({ phase: "main-service-restart" }));
-  execFileSync("sudo", [
-    "-n",
-    "docker",
-    "exec",
-    "webtop-desktop",
-    "/command/s6-svc",
-    "-r",
-    "/run/service/family-agents",
-  ]);
+  execFileSync("sudo", ["-n", "docker", "restart", "--timeout", "35", "--", container]);
   await sleep(1500);
   await until(async () => {
     const health = await api("/health");
@@ -439,11 +424,11 @@ try {
     };
     response.end("data: " + JSON.stringify(event) + "\n\ndata: [DONE]\n\n");
   });
-  await new Promise((resolve) => server.listen(0, "172.23.0.1", resolve));
+  await new Promise((resolve) => server.listen(0, fixtureHost, resolve));
   const port = server.address().port;
   const config = structuredClone(originalConfig.config);
   config.providers["live-vision-fixture"] = {
-    baseUrl: `http://172.23.0.1:${port}/v1`,
+    baseUrl: `http://${fixtureHost}:${port}/v1`,
     apiKey: "local-fixture-key",
     api: "openai-completions",
     authHeader: true,

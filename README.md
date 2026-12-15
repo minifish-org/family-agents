@@ -14,7 +14,7 @@ Give each family member their own assistants, each with a dedicated Matrix accou
 
 > The control panel has **no login or access controls**. Anyone who can reach it can manage all local configuration. Keep it on loopback or a trusted private network; do not expose it to the public Internet.
 
-[Requirements](#requirements) · [Installation](#installation) · [Install in Chrome](#install-the-control-panel-in-chrome) · [First conversation](#first-conversation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Development](#development)
+[Requirements](#requirements) · [Installation](#installation) · [Docker deployment](#docker-deployment) · [Install in Chrome](#install-the-control-panel-in-chrome) · [First conversation](#first-conversation) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting) · [Development](#development)
 
 ## How it works
 
@@ -53,14 +53,14 @@ To build from source, install:
 | Node.js | 24 or later, with npm |
 | Rust and Cargo | Rust 1.96 or later |
 | Native build tools | C/C++ compiler, `pkg-config`, and OpenSSL development files |
-| Document and chart tools | Python 3 with `venv`, the pinned Python packages below, and Poppler's `pdftotext` |
+| Document and chart tools | Python 3 with `venv`, the pinned Python packages below, and Poppler's `pdftotext` with CJK character maps |
 | Other tools | Git and `tar` |
 
 On Debian/Ubuntu, install the native build dependencies with:
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential pkg-config libssl-dev git tar python3 python3-venv poppler-utils
+sudo apt-get install build-essential pkg-config libssl-dev git tar python3 python3-venv poppler-utils poppler-data
 ```
 
 Install Node.js and Rust separately at the versions above. The commands below use a Unix shell.
@@ -192,7 +192,7 @@ DATA_DIR=/absolute/path/to/family-agents-data PORT=18091 npm start
 
 The application reads environment variables from its process; it does not automatically load a `.env` file. Only one application process may use a data directory at a time.
 
-For continuous operation, use your service manager to run `npm start` from the repository root, with the same service user and persistent data directory on every restart. Keep the panel behind trusted private access. The included [`deploy/family-agents.run`](deploy/family-agents.run) is an example for an existing s6/webtop installation; its paths and user are specific to that deployment. It defaults to `/config/.local/opt/family-agents-python/bin/python3` for the Python environment and `Asia/Singapore` for scheduling.
+For a persistent service, choose an absolute `DATA_DIR` outside the Git checkout and reuse it on every start. Keep service settings, secrets and backups outside the source and release directories. See [Docker deployment](#docker-deployment) for a single-container example.
 
 Changing the Matrix Server setting reinitializes Agent connections, archives previous Matrix stores, and isolates pending work from the old server. Reenter credentials if the new server requires them.
 
@@ -231,6 +231,7 @@ By default, private data lives in `data/`, which is excluded from Git. The appli
 | `pi/models.json`, `pi/auth.json` | Pi provider configuration and authentication. |
 | `agents/<id>/sessions/` | Each Agent's persistent conversation. |
 | `codex/home/` | Codex-native credentials and persistent conversation state. |
+| `codex/auth-connections/` | Selected login method and separate native credential snapshots. |
 | `codex/siwc/` | Sign in with ChatGPT registrations, stable host ID, and private renewable credentials. |
 | `codex/agents/<id>/` | Private per-Agent working directories and atomic Codex thread mappings. |
 | `matrix/<id>/` | Matrix device session, encryption keys, sync state, and pending events. |
@@ -304,27 +305,43 @@ Tests cover storage, credential handling, owner-only routing, lifecycle operatio
 
 Regenerate version-matched Codex protocol types with `npm run codex:generate` after installing the target CLI version. Integration tests exercise a fake stdio server without model credentials. Native startup, authentication, live model inference, image understanding, and live search depend on the service host's CLI, credentials, and model access; do not claim those live checks passed without running them.
 
-The optional live driver, `scripts/live-e2e.mjs`, needs dedicated test accounts and private external credentials. It changes settings, restarts the application, and deliberately corrupts a temporary test Agent's crypto store. Follow `VALIDATION.md`; it is not part of ordinary installation or automated tests.
+The optional `scripts/live-e2e.mjs` driver is destructive. Run it only on an isolated Docker test deployment with dedicated test accounts. It restarts the container, changes settings and deliberately corrupts a test Agent's crypto store. Set `LIVE_CONTAINER`, `LIVE_API`, the host path `LIVE_DATA_DIR`, a private IPv4 address `LIVE_FIXTURE_HOST` reachable from that container, and `LIVE_RECOVERY_DIR` containing the three private probe files. Never run this driver against production.
 
-### Existing deployment reference
+## Docker deployment
 
-<details>
-<summary>s6/webtop operations for the existing installation</summary>
+Run one dedicated container with a read-only release and a separate writable data directory. The service runs as UID 1000. Docker publishes the control panel on host loopback only. Use a trusted private tunnel for remote access.
 
-The existing installation uses `/config/work/pith-post` inside `webtop-desktop`, backed by `/srv/webtop/config/work/pith-post` on the host. It runs as `abc`. The launcher is installed root-owned at `/srv/webtop/custom-services/family-agents`; s6 supervises Node, and Node supervises the Rust Gateway. Before enabling PDF exports and charts, create `/config/.local/opt/family-agents-python` as a Python virtual environment owned by the service user and install the pinned `deploy/python-requirements.txt` into it. Keep that environment outside the source checkout, preserve it across restarts, and use its interpreter through `FAMILY_PYTHON_BIN`. This adds local libraries, not another service.
+| Host directory | Purpose | Container access |
+| --- | --- | --- |
+| Git checkout | Code, tests and public templates | Unmounted |
+| `config/` | Local Compose file and optional `.env` | Read by Compose on the host |
+| `runtime/` | Compiled app, corresponding source archive, production dependencies and Gateway | Read-only at `/opt/family-agents` |
+| `data/` | Accounts, credentials, devices, sessions and SQLite | Read/write at `/var/lib/family-agents` by default |
 
-From the host, restart with:
+Build on Linux for the target architecture with a compatible glibc, Node 24, npm, Rust and Docker Compose v2.20.2 or later. Start from a clean checkout with the prerequisites above. The following example uses a new directory outside the checkout and assumes the builder has UID 1000.
 
 ```sh
-sudo docker exec webtop-desktop /command/s6-svc -r /run/service/family-agents
+service="$HOME/services/family-agents"
+install -d -m 0700 "$service" "$service/config" "$service/data"
+install -m 0600 deploy/compose.yaml "$service/config/compose.yaml"
+docker build -t family-agents-runtime:node24.22.3 deploy
+npm ci
+npm run check
+npm test
+npm run build
+npm run gateway:build
+deploy/stage-runtime.sh "$service/runtime"
+cd "$service/config"
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:18090/api/health
 ```
 
-After container recreation, the generated service is named `custom-svc-family-agents`; use `/run/service/custom-svc-family-agents` instead. Stop the service with `s6-svc -d` before rebuilding running executables, and start it with `s6-svc -u` afterward. Verify `/api/health`, the Node/Gateway process identities, private-network access, and a real encrypted owner DM. The external Tuwunel homeserver and unrelated services must remain running.
+For Codex, set `CODEX_DIST` before staging to the unpacked official Linux distribution containing `bin/codex` and its matching `bin/codex-code-mode-host`. Keep all login files out of that distribution. Set `CODEX_BIN=/opt/family-agents/codex/bin/codex` in the private `config/.env`. The image includes the pinned Python packages, Poppler and CJK fonts. The image build context is limited to `deploy/`.
 
-The pre-rewrite checkpoint is `checkpoint/pre-v2-20261104`. Its operator recovery snapshot is outside this checkout and is not needed for installation.
+Compose also reads `FAMILY_TIME_ZONE`, `FAMILY_PORT`, `PUBLIC_ORIGIN` and `CONTAINER_DATA_DIR` from the private environment. When moving existing data, preserve the absolute in-container data path with `CONTAINER_DATA_DIR` so native histories can locate their files. Stop the old service first and verify a complete backup. The bind mounts require existing directories.
 
-</details>
+For updates, build in a clean tree and stage into a new sibling directory. Run `docker compose stop` from `config/`, back up the full data directory, swap the staged and installed release directories, then run `docker compose up -d --force-recreate --wait`. Check the health endpoint, process identities, private access and an encrypted owner DM. Keep the previous release until verification succeeds. Use `docker compose restart` for a restart without configuration changes. Never run two services on the same data.
 
 ## License
 
-Family Agents is licensed under the [GNU Affero General Public License v3.0](LICENSE). The production build includes a corresponding-source archive at `/source.tar.gz`, linked as **Source Code** in the UI footer. The archive uses an explicit source allowlist and excludes private runtime data.
+Family Agents is licensed under the [GNU Affero General Public License v3.0](LICENSE). The production build includes a corresponding-source archive at `/source.tar.gz`, linked as **Source Code** in the UI footer. The archive uses a source file allowlist. In a Git checkout, only tracked files qualify. Stage new source files before building a release and verify the archive against the intended revision.

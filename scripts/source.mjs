@@ -1,8 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, globSync, lstatSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 
-// An explicit source allowlist keeps private data and build caches out of the offer.
-const files = [
+// A downloaded source archive can be rebuilt without a Git checkout. Keep
+// deployment inputs explicit even there: a local env file must never ship.
+const inputs = [
+  ".gitignore",
   "AGENTS.md",
   "LICENSE",
   "README.md",
@@ -13,13 +16,33 @@ const files = [
   "tsconfig.json",
   "tsconfig.server.json",
   "vite.config.ts",
-  "server",
-  "web",
-  "scripts",
-  "deploy",
+  "deploy/.dockerignore",
+  "deploy/Dockerfile",
+  "deploy/compose.yaml",
+  "deploy/python-requirements.txt",
+  "deploy/stage-runtime.sh",
   "gateway/Cargo.toml",
   "gateway/Cargo.lock",
   "gateway/PROTOCOL.md",
-  "gateway/src",
-].filter(existsSync);
-execFileSync("tar", ["-czf", "dist/source.tar.gz", ...files]);
+  "gateway/src/**/*.rs",
+  "scripts/*.mjs",
+  "server/*.ts",
+  "server/generated/codex/VERSION",
+  "server/generated/codex/**/*.ts",
+  "web/*.tsx",
+  "web/*.ts",
+  "web/*.css",
+  "web/index.html",
+  "web/icon.svg",
+  "web/public/assets/app-icon-*.png",
+  "web/public/assets/manifest.webmanifest",
+];
+const tracked = existsSync(".git")
+  ? new Set(execFileSync("git", ["ls-files", "-z"], { encoding: "utf8" }).split("\0"))
+  : undefined;
+const files = globSync(inputs).filter((file) => !tracked || tracked.has(file)).sort();
+for (const file of files) {
+  if (!lstatSync(file).isFile() || realpathSync(file) !== resolve(file))
+    throw new Error(`Refusing to package a link or special file: ${file}`);
+}
+execFileSync("tar", ["-czf", "dist/source.tar.gz", "--no-recursion", "--numeric-owner", "--", ...files]);

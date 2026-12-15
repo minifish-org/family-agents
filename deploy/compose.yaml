@@ -1,0 +1,45 @@
+name: family-agents
+services:
+  family-agents:
+    image: family-agents-runtime:node24.22.3
+    pull_policy: never
+    container_name: family-agents
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 35s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+    ports:
+      - "127.0.0.1:${FAMILY_PORT:-18090}:18090"
+    environment:
+      FAMILY_TIME_ZONE: ${FAMILY_TIME_ZONE:-Asia/Singapore}
+      DATA_DIR: ${CONTAINER_DATA_DIR:-/var/lib/family-agents}
+      CODEX_BIN: ${CODEX_BIN:-codex}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+    volumes:
+      - type: bind
+        source: ../runtime
+        target: /opt/family-agents
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../data
+        target: ${CONTAINER_DATA_DIR:-/var/lib/family-agents}
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:18090/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      start_period: 30s
+      start_interval: 2s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: local
+      options:
+        max-size: 10m
+        max-file: "3"

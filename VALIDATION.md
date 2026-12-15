@@ -1,6 +1,6 @@
 # Deployment validation
 
-Verified on 5 November 2026 (Asia/Singapore) in the existing `webtop-desktop` deployment.
+Historical validation results from the previous deployment, starting 5 November 2026. See the [current deployment instructions](README.md#docker-deployment) for installation and updates.
 
 ## Architecture and deployment
 
@@ -8,7 +8,7 @@ Verified on 5 November 2026 (Asia/Singapore) in the existing `webtop-desktop` de
 - Preserved the pre-rewrite Git checkpoint and a stopped-data recovery archive outside the repository before removal.
 - The deployed application has one Node.js 24 backend and one supervised Rust Gateway, with Hono, React/TypeScript, official Pi 1.5.0 `ModelRuntime`, matrix-rust-sdk 0.19.1, and SQLite.
 - Tuwunel stayed running and its configuration was not modified. Registration remains disabled. Existing inactive Matrix accounts were used for isolated acceptance rooms.
-- Node runs as UID 1000 with a loopback listener inside the existing container. The existing tailnet-only HTTPS application endpoint at port 8456 works; port 8450 now reaches the same V2 application.
+- Node runs as UID 1000 with a loopback listener inside the existing container. The private HTTPS endpoint was reachable.
 - The root-owned launcher is installed in the existing persistent custom-service mount. Node supervises/restarts the Rust child; s6 supervises Node. Graceful restart, normal Matrix device continuity, and forced Gateway crash recovery were checked.
 - Private files/directories use 0600/0700 permissions. The process lock is atomic and heartbeated. SQLite uses WAL, foreign keys, transactions, unique event IDs, and optimistic editable-record versions.
 
@@ -97,9 +97,9 @@ No existing desktop Codex credentials were read or reused. Real provider login, 
 
 ## Runtime deployment (5 November 2026)
 
-Deployed the validated runtime build to the existing `webtop-desktop` service after the user requested deployment and restart. Installed the matching standalone `codex-cli 0.166.0` in persistent `/config/.local/opt/codex-0.166.0/bin/codex`, linked from `/config/.local/bin/codex`. No existing Codex account credentials were copied. The launcher and unrelated services, including Tuwunel, were unchanged.
+Deployed the validated runtime build with the matching standalone `codex-cli 0.166.0` in persistent storage. No existing Codex account credentials were copied. The launcher and unrelated services, including Tuwunel, were unchanged.
 
-Stopped only `/run/service/family-agents`, backed up the stopped data directory and previous production build privately, replaced `dist`, and restarted through s6. Both Node and the Matrix Gateway run as UID 1000. The loopback and existing tailnet HTTPS `/api/health` endpoints report ready, Pi remains selected, and the original Agent is Running without an error. Existing Matrix session and signing-secret files are byte-identical across the restart.
+Stopped only Family Agents, backed up the stopped data directory and previous production build privately, replaced `dist`, and restarted through s6. Both Node and the Matrix Gateway run as UID 1000. The loopback and existing tailnet HTTPS `/api/health` endpoints report ready, Pi remains selected, and the original Agent is Running without an error. Existing Matrix session and signing-secret files are byte-identical across the restart.
 
 The production frontend serves the new runtime selector and device-code sign-in controls. The actual service successfully launched its isolated Codex App Server: `account/read` reports unauthenticated and `model/list` discovers nine models with native reasoning metadata. No login or inference was initiated; the user will test Codex authentication and encrypted conversations from the existing control panel and Matrix client.
 
@@ -135,7 +135,7 @@ The optional `server/codex-search.test.ts` drives the actual installed binary ag
 
 The live authorized SIWC probe reached native search, which returned HTTP 401 with `error.type: rejected_by_hardened_oauth_boundary`, `error.code: hardened_oauth_rule_missing`, and the message that the ChatPass credential is not authorized for the requested operation. The same current token was used, without changing its scopes or stored credentials. This is a separate remote authorization boundary from successful Responses inference. Search remains unavailable for the observed SIWC grant; tool configuration and local sandbox changes cannot grant that endpoint access.
 
-All 69 Node tests passed with `CODEX_BIN` set, including the actual-binary search regression; frontend/backend TypeScript checks and the production build passed. The native regression also passed inside `webtop-desktop` as the service user after installing the version-matched Code Mode host companion. Deployed the configuration/instruction corrections through the existing stopped-data backup and s6 restart process. Both health endpoints report ready, SIWC remains authenticated, the original Agent is Running, and Matrix session/signing files are byte-identical. The production process has the tool-host and provider-search capability flags enabled; remote search authorization is still denied for the current grant.
+All 69 Node tests passed with `CODEX_BIN` set, including the actual-binary search regression; frontend/backend TypeScript checks and the production build passed. The native regression also passed in the application container as the service user after installing the version-matched Code Mode host companion. Deployed the configuration/instruction corrections through the existing stopped-data backup and s6 restart process. Both health endpoints report ready, SIWC remains authenticated, the original Agent is Running, and Matrix session/signing files are byte-identical. The production process has the tool-host and provider-search capability flags enabled; remote search authorization is still denied for the current grant.
 
 ## Explicit new/native/API-key connections (5 November 2026)
 

@@ -369,7 +369,10 @@ main {
   margin-top: 21px;
 }
 footer {
-  text-align: center;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px 20px;
   color: #9aa6ba;
   font-size: 11px;
   letter-spacing: 0.2px;

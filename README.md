@@ -344,4 +344,6 @@ For updates, build in a clean tree and stage into a new sibling directory. Run `
 
 ## License
 
-Family Agents is licensed under the [GNU Affero General Public License v3.0](LICENSE). The production build includes a corresponding-source archive at `/source.tar.gz`, linked as **Source Code** in the UI footer. The archive uses a source file allowlist. In a Git checkout, only tracked files qualify. Stage new source files before building a release and verify the archive against the intended revision.
+Family Agents is licensed under the [GNU Affero General Public License v3.0](LICENSE). In the UI footer, **View on GitHub** opens the [project repository](https://github.com/minifish-org/family-agents) in a new tab. **Download Source (.tar.gz)** downloads the corresponding source for the deployed build from `/source.tar.gz`.
+
+The archive uses a source file allowlist. In a Git checkout, only tracked files qualify. Stage new source files before building a release and verify the archive against the intended revision.

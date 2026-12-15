@@ -1960,7 +1960,14 @@ function App() {
         )}
       </main>
       <footer>
-        <a href="/source.tar.gz">Source Code</a>
+        <a
+          href="https://github.com/minifish-org/family-agents"
+          target="_blank"
+          rel="noreferrer"
+        >
+          View on GitHub
+        </a>
+        <a href="/source.tar.gz" download>Download Source (.tar.gz)</a>
       </footer>
       {addPerson && (
         <AddPerson

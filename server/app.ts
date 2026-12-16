@@ -3,7 +3,6 @@ import { bodyLimit } from "hono/body-limit";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { AppError, matrixId, required, type Settings } from "./store.js";
 import { Manager } from "./manager.js";
-import { runtimeId } from "./runtime-manager.js";
 
 export function homeserver(value: unknown) {
   const raw = required(value, "Matrix Server", 2048);
@@ -110,8 +109,7 @@ export function createApp(m: Manager) {
       {
         status: m.gateway.ready && !m.closing ? "ready" : "unavailable",
         gateway: m.gateway.ready,
-        runtime: m.runtimes.selected,
-        switching_runtime: m.transitioning,
+        runtime: "codex",
         agents: m.store
           .agents()
           .map((a) => ({ id: a.id, status: a.status, error: a.error })),
@@ -180,30 +178,23 @@ export function createApp(m: Manager) {
           409,
           "Settings changed in another browser. Reload before saving.",
         );
+      if ("provider" in b || "runtime" in b)
+        throw new AppError(400, "Runtime and provider selection have been removed. Reload Settings.");
       const server = homeserver(b.homeserver);
       if (server !== old.homeserver) await probe(server);
-      const provider = required(b.provider, "Default Model provider", 255),
-        model = required(b.model, "Default Model", 255);
-      const result = await m.configure({
-        ...b,
-        homeserver: server,
-        provider,
-        model,
-        runtime: runtimeId(b.runtime ?? old.runtime),
-      });
-      return c.json(result);
+      return c.json(await m.configure({
+        version: b.version, homeserver: server,
+        model: required(b.model, "Default Model", 255),
+        thinking_level: typeof b.thinking_level === "string" ? b.thinking_level : "",
+      }));
     });
   });
-  app.get("/api/runtime-defaults", (c) =>
-    c.json(m.store.runtimeDefaults(runtimeId(c.req.query("runtime") ?? m.runtimes.selected))),
-  );
-  app.get("/api/models", async (c) => c.json(await m.runtimes.get(c.req.query("runtime") ?? m.runtimes.selected).models()));
+  app.get("/api/models", async (c) => c.json(await m.codex.models()));
   app.post("/api/model-selection", async (c) => {
     const b = await c.req.json();
-    const provider = required(b.provider, "Provider", 255),
-      model = required(b.model, "Model", 255);
-    return c.json(await m.runtimes.get(b.runtime ?? m.runtimes.selected).selection({
-      provider, model, thinking_level: typeof b.thinking_level === "string" ? b.thinking_level : "",
+    return c.json(await m.codex.selection({
+      model: required(b.model, "Model", 255),
+      thinking_level: typeof b.thinking_level === "string" ? b.thinking_level : "",
     }));
   });
   app.get("/api/codex/account", async (c) => c.json(await m.codex.account()));
@@ -242,45 +233,7 @@ export function createApp(m: Manager) {
     await m.codex.cancelLogin((await c.req.json()).version);
     return c.json({ ok: true });
   });
-  app.get("/api/providers", async (c) => c.json(await m.pi.providers()));
-  app.get("/api/providers/config", (c) => c.json(m.pi.config()));
-  app.get("/api/providers/schema", (c) => c.json(m.pi.schema()));
-  app.put("/api/providers/config", async (c) => {
-    const b = await c.req.json();
-    return c.json(await m.pi.saveConfig(b.config, b.version));
-  });
-  app.put("/api/providers/:id/key", async (c) => {
-    const b = await c.req.json();
-    await m.pi.setKey(
-      c.req.param("id"),
-      required(b.key, "API key", 16384),
-      b.version,
-    );
-    return c.json({ ok: true });
-  });
-  app.delete("/api/providers/:id/key", async (c) => {
-    await m.pi.removeAuth(c.req.param("id"), (await c.req.json()).version);
-    return c.json({ ok: true });
-  });
-  app.post("/api/providers/:id/oauth", async (c) => {
-    const body = await c.req.json();
-    return c.json(
-      await m.pi.beginOAuth(
-        c.req.param("id"),
-        body.type === "api_key" ? "api_key" : "oauth",
-        body.version,
-      ),
-    );
-  });
-  app.get("/api/oauth/:id", (c) => c.json(m.pi.oauthStatus(c.req.param("id"))));
-  app.post("/api/oauth/:id", async (c) => {
-    await m.pi.oauthInput(c.req.param("id"), (await c.req.json()).input);
-    return c.json(m.pi.oauthStatus(c.req.param("id")));
-  });
-  app.delete("/api/oauth/:id", async (c) => {
-    await m.pi.cancelOAuth(c.req.param("id"));
-    return c.json({ ok: true });
-  });
+  app.all("/api/*", (c) => c.json({ error: "Unknown API route." }, 404));
   app.get("/source.tar.gz", serveStatic({ path: "./dist/source.tar.gz" }));
   app.use("/assets/*", serveStatic({ root: "./dist/web" }));
   app.get("*", serveStatic({ path: "./dist/web/index.html" }));

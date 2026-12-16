@@ -18,41 +18,17 @@ type Agent = {
 };
 type Settings = {
   version: number;
-  runtime: "pi" | "codex";
   homeserver: string;
-  provider: string;
   model: string;
   thinking_level: string;
 };
 type Model = {
-  provider: string;
   id: string;
   name: string;
   thinking_levels: string[];
   available: boolean;
 };
-type Provider = {
-  id: string;
-  name: string;
-  authenticated: boolean;
-  auth_type?: string;
-  auth_version: string;
-  api_key?: boolean;
-  auth_label?: string;
-  oauth: boolean;
-};
-type OAuth = {
-  id?: string;
-  status: string;
-  url?: string;
-  instructions?: string;
-  prompt?: string;
-  prompt_type?: string;
-  options?: { id: string; label: string; description?: string }[];
-  error?: string;
-};
 type Avatar = { data: string; mime_type: string };
-type RuntimeDefaults = Pick<Settings, "provider" | "model" | "thinking_level">;
 type CodexAuthMethod = "siwc" | "codex" | "apiKey";
 type CodexIdentity = { type: string; email?: string | null; planType?: string };
 type CodexAccount = {
@@ -117,8 +93,6 @@ function errorText(error: unknown) {
     : "Something went wrong. Please try again.";
 }
 const mxidPattern = "^@[^:\\s]+:[^\\s]+$";
-const modelKey = (model: { provider: string; id?: string; model?: string }) =>
-  JSON.stringify([model.provider, model.id ?? model.model]);
 const levelLabel = (level: string) =>
   level === "xhigh"
     ? "Extra High"
@@ -595,532 +569,6 @@ function AgentEditor({
   );
 }
 
-function ProviderAuth({
-  provider,
-  onChanged,
-}: {
-  provider: Provider;
-  onChanged: () => void;
-}) {
-  const [busy, setBusy] = useState("");
-  const [error, setError] = useState("");
-  const [stale, setStale] = useState(false);
-  function failed(error: unknown) {
-    setError(errorText(error));
-    setStale(error instanceof ApiError && error.status === 409);
-  }
-  const [oauth, setOauth] = useState<OAuth | null>(null);
-  const [input, setInput] = useState("");
-  const oauthId = useRef("");
-  useEffect(
-    () => () => {
-      if (oauthId.current)
-        void api(
-          `/oauth/${encodeURIComponent(oauthId.current)}`,
-          "DELETE",
-        ).catch(() => {});
-    },
-    [],
-  );
-  useEffect(() => {
-    if (!oauthId.current) return;
-    const timer = window.setInterval(() => {
-      void api<OAuth>(`/oauth/${encodeURIComponent(oauthId.current)}`)
-        .then((next) => {
-          setOauth(next);
-          if (
-            [
-              "complete",
-              "success",
-              "authenticated",
-              "error",
-              "cancelled",
-            ].includes(next.status)
-          ) {
-            window.clearInterval(timer);
-            if (
-              ["complete", "success", "authenticated"].includes(next.status)
-            ) {
-              oauthId.current = "";
-              setOauth(null);
-              onChanged();
-            }
-          }
-        })
-        .catch((error) => {
-          failed(error);
-          window.clearInterval(timer);
-        });
-    }, 1200);
-    return () => window.clearInterval(timer);
-  }, [oauth?.id]);
-  async function removeKey() {
-    setBusy("remove");
-    setError("");
-    try {
-      await api(`/providers/${encodeURIComponent(provider.id)}/key`, "DELETE", {
-        version: provider.auth_version,
-      });
-      onChanged();
-    } catch (error) {
-      failed(error);
-    } finally {
-      setBusy("");
-    }
-  }
-  async function signIn(type: "oauth" | "api_key" = "oauth") {
-    setBusy("oauth");
-    setError("");
-    try {
-      const flow = await api<OAuth & { id: string }>(
-        `/providers/${encodeURIComponent(provider.id)}/oauth`,
-        "POST",
-        { type, version: provider.auth_version },
-      );
-      oauthId.current = flow.id;
-      setOauth(flow);
-    } catch (error) {
-      failed(error);
-    } finally {
-      setBusy("");
-    }
-  }
-  async function respond(event: React.FormEvent) {
-    event.preventDefault();
-    setBusy("input");
-    setError("");
-    try {
-      await api(`/oauth/${encodeURIComponent(oauthId.current)}`, "POST", {
-        input,
-      });
-      setInput("");
-    } catch (error) {
-      failed(error);
-    } finally {
-      setBusy("");
-    }
-  }
-  async function cancelOAuth() {
-    setBusy("cancel");
-    try {
-      await api(`/oauth/${encodeURIComponent(oauthId.current)}`, "DELETE");
-      setOauth(null);
-      oauthId.current = "";
-    } catch (error) {
-      failed(error);
-    } finally {
-      setBusy("");
-    }
-  }
-  return (
-    <article className="provider-card">
-      <div className="provider-heading">
-        <div>
-          <h3>{provider.name || provider.id}</h3>
-          <p className="hint">{provider.id}</p>
-        </div>
-        <span
-          className={`auth-status ${provider.authenticated ? "connected" : ""}`}
-        >
-          {provider.authenticated
-            ? `Connected${provider.auth_type === "api_key" ? " · API key" : provider.auth_type === "oauth" ? " · Signed in" : ""}`
-            : "Not configured"}
-        </span>
-      </div>
-      <div className="provider-actions">
-        {provider.api_key !== false && (
-          <button
-            className="small secondary"
-            disabled={!!busy || !!oauth}
-            onClick={() => void signIn("api_key")}
-          >
-            Configure Provider
-          </button>
-        )}
-        {provider.oauth && (
-          <button
-            className="small secondary"
-            disabled={!!busy || !!oauth}
-            onClick={() => void signIn()}
-          >
-            {busy === "oauth" ? "Connecting…" : "Sign In"}
-          </button>
-        )}
-        {provider.authenticated && (
-          <button
-            className="small text-button"
-            disabled={!!busy || !!oauth}
-            onClick={() => void removeKey()}
-          >
-            Disconnect
-          </button>
-        )}
-      </div>
-      {oauth && (
-        <div className="oauth-flow">
-          <p>
-            {oauth.instructions ||
-              "Complete the provider configuration to continue."}
-          </p>
-          {oauth.url && /^https?:\/\//i.test(oauth.url) && (
-            <a
-              className="button small"
-              href={oauth.url}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Open Sign In ↗
-            </a>
-          )}
-          {oauth.prompt && (
-            <form onSubmit={respond}>
-              <label>
-                {oauth.prompt}
-                {oauth.options?.length ? (
-                  <select
-                    required
-                    value={input}
-                    onChange={(event) => setInput(event.target.value)}
-                  >
-                    <option value="" disabled>
-                      Choose an option
-                    </option>
-                    {oauth.options.map((option) => (
-                      <option key={option.id} value={option.id}>
-                        {option.label}
-                        {option.description ? ` — ${option.description}` : ""}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    required
-                    type={oauth.prompt_type === "secret" ? "password" : "text"}
-                    value={input}
-                    autoComplete="off"
-                    onChange={(event) => setInput(event.target.value)}
-                  />
-                )}
-              </label>
-              <button className="small" disabled={!!busy}>
-                Continue
-              </button>
-            </form>
-          )}
-          {oauth.error && <Alert>{oauth.error}</Alert>}
-          <button
-            className="text-button small"
-            disabled={!!busy}
-            onClick={() => void cancelOAuth()}
-          >
-            Cancel
-          </button>
-        </div>
-      )}
-      {error && (
-        <Alert>
-          {error}
-          {stale && (
-            <button
-              className="text-button"
-              onClick={() => {
-                onChanged();
-                setStale(false);
-                setError(
-                  "Latest provider status loaded. Review and try again.",
-                );
-              }}
-            >
-              Load Latest Status
-            </button>
-          )}
-        </Alert>
-      )}
-    </article>
-  );
-}
-
-function Providers({
-  onBack,
-  onChanged,
-}: {
-  onBack: () => void;
-  onChanged: () => void;
-}) {
-  const [providers, setProviders] = useState<Provider[]>([]);
-  const [catalogError, setCatalogError] = useState("");
-  const [json, setJson] = useState("");
-  const [version, setVersion] = useState<string | number>("");
-  const [busy, setBusy] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [query, setQuery] = useState("");
-  const [conflict, setConflict] = useState(false);
-  const [custom, setCustom] = useState({
-    id: "",
-    baseUrl: "",
-    api: "openai-completions",
-    model: "",
-  });
-  async function loadProviders() {
-    try {
-      setProviders(await api<Provider[]>("/providers"));
-      setCatalogError("");
-    } catch (error) {
-      setCatalogError(errorText(error));
-    }
-  }
-  async function loadConfig() {
-    setLoading(true);
-    try {
-      const result = await api<{ version: string | number; config: unknown }>(
-        "/providers/config",
-      );
-      setVersion(result.version);
-      setJson(JSON.stringify(result.config, null, 2));
-      setConflict(false);
-      setError("");
-    } catch (error) {
-      setError(errorText(error));
-    } finally {
-      setLoading(false);
-    }
-  }
-  useEffect(() => {
-    void loadProviders();
-    void loadConfig();
-  }, []);
-  async function save(event: React.FormEvent) {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    setNotice("");
-    try {
-      let config: unknown;
-      try {
-        config = JSON.parse(json);
-      } catch {
-        throw new Error(
-          "The configuration is not valid JSON. Check its syntax and try again.",
-        );
-      }
-      const result = await api<{ version: string | number; config: unknown }>(
-        "/providers/config",
-        "PUT",
-        { version, config },
-      );
-      setVersion(result.version);
-      setJson(JSON.stringify(result.config, null, 2));
-      setNotice("Provider configuration saved.");
-      setConflict(false);
-      void loadProviders();
-      onChanged();
-    } catch (error) {
-      setError(errorText(error));
-      setConflict(error instanceof ApiError && error.status === 409);
-    } finally {
-      setBusy(false);
-    }
-  }
-  function addCustom(event: React.FormEvent) {
-    event.preventDefault();
-    setError("");
-    setNotice("");
-    try {
-      const config = JSON.parse(json);
-      config.providers ??= {};
-      if (config.providers[custom.id])
-        throw new Error(
-          "That provider already exists. Edit its native JSON configuration below.",
-        );
-      config.providers[custom.id] = {
-        baseUrl: custom.baseUrl.trim(),
-        api: custom.api,
-        models: [{ id: custom.model.trim() }],
-      };
-      setJson(JSON.stringify(config, null, 2));
-      setCustom({ id: "", baseUrl: "", api: "openai-completions", model: "" });
-      setNotice(
-        "Custom provider added to the editor. Save this configuration, then use Configure Provider above.",
-      );
-    } catch (error) {
-      setError(errorText(error));
-    }
-  }
-  function authChanged() {
-    void loadProviders();
-    onChanged();
-  }
-  return (
-    <>
-      <button className="back-button" onClick={onBack}>
-        ‹ Settings
-      </button>
-      <div className="page-heading">
-        <h1>Providers</h1>
-        <p>Connect a provider or configure custom models.</p>
-      </div>
-      <section className="panel">
-        <label className="search-label">
-          Find a Provider
-          <input
-            type="search"
-            placeholder="Search providers…"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
-        </label>
-        {catalogError && <Alert>{catalogError}</Alert>}
-        <div className="provider-list">
-          {providers
-            .filter((provider) =>
-              `${provider.id} ${provider.name}`
-                .toLowerCase()
-                .includes(query.toLowerCase()),
-            )
-            .map((provider) => (
-              <ProviderAuth
-                key={provider.id}
-                provider={provider}
-                onChanged={authChanged}
-              />
-            ))}
-          {providers.length === 0 && !loading && (
-            <p className="hint">No providers are available yet.</p>
-          )}
-        </div>
-      </section>
-      <section className="panel">
-        <details className="provider-advanced">
-          <summary>Advanced Provider Configuration</summary>
-          <p className="hint">
-            For custom endpoints or model settings. Connect official providers
-            using Configure Provider or Sign In above.
-          </p>
-          <details>
-            <summary>Add a Custom Provider</summary>
-            <form className="custom-provider" onSubmit={addCustom}>
-              <label>
-                Provider ID
-                <input
-                  required
-                  pattern="[A-Za-z0-9_.-]+"
-                  value={custom.id}
-                  placeholder="my-provider"
-                  onChange={(event) =>
-                    setCustom({ ...custom, id: event.target.value })
-                  }
-                />
-              </label>
-              <label>
-                Base URL
-                <input
-                  required
-                  type="url"
-                  value={custom.baseUrl}
-                  placeholder="https://api.example.org/v1"
-                  onChange={(event) =>
-                    setCustom({ ...custom, baseUrl: event.target.value })
-                  }
-                />
-              </label>
-              <label>
-                API
-                <input
-                  list="api-types"
-                  required
-                  value={custom.api}
-                  onChange={(event) =>
-                    setCustom({ ...custom, api: event.target.value })
-                  }
-                />
-                <datalist id="api-types">
-                  <option value="openai-completions" />
-                  <option value="openai-responses" />
-                  <option value="anthropic-messages" />
-                  <option value="google-generative-ai" />
-                </datalist>
-              </label>
-              <label>
-                Model ID
-                <input
-                  required
-                  value={custom.model}
-                  placeholder="model-name"
-                  onChange={(event) =>
-                    setCustom({ ...custom, model: event.target.value })
-                  }
-                />
-              </label>
-              <button className="small secondary" disabled={loading}>
-                Add to Configuration
-              </button>
-            </form>
-          </details>
-          <form onSubmit={save}>
-            <label>
-              Configuration JSON
-              <textarea
-                className="json-editor"
-                aria-label="Configuration JSON"
-                spellCheck={false}
-                rows={19}
-                value={json}
-                onChange={(event) => setJson(event.target.value)}
-                disabled={loading}
-                aria-describedby="native-config-help"
-              />
-            </label>
-            <p id="native-config-help" className="hint">
-              This editor supports all provider and model settings. Saved
-              credentials are hidden; keep their placeholders unchanged.{" "}
-              <a
-                href="/api/providers/schema"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Configuration Reference ↗
-              </a>
-            </p>
-            {error && (
-              <Alert>
-                {error}
-                {conflict && (
-                  <button
-                    className="text-button"
-                    type="button"
-                    onClick={() => {
-                      if (
-                        window.confirm(
-                          "Load the latest configuration? This replaces the JSON currently in the editor.",
-                        )
-                      )
-                        void loadConfig();
-                    }}
-                  >
-                    Reload Configuration
-                  </button>
-                )}
-              </Alert>
-            )}
-            {notice && (
-              <p className="notice" role="status">
-                {notice}
-              </p>
-            )}
-            <div className="actions">
-              <button disabled={busy || loading}>
-                {busy ? "Saving…" : "Save Provider Configuration"}
-              </button>
-            </div>
-          </form>
-        </details>
-      </section>
-    </>
-  );
-}
-
 function CodexAuthentication({ onChanged, disabled }: {
   onChanged: () => void;
   disabled: boolean;
@@ -1338,7 +786,7 @@ function CodexAuthentication({ onChanged, disabled }: {
           : "Not signed in." : error ? "Codex is unavailable." : "Checking Codex authentication…"}
       </p>
       {account?.authenticated && account.auth_method === "siwc" && <p className="hint">Using your ChatGPT plan. <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage</a>.</p>}
-      <div className="provider-actions">
+      <div className="connection-actions">
         <button type="button" className="secondary small" disabled={busy || disabled} onClick={() => { setError(""); void refresh(); }}>Refresh Status</button>
         {account?.authenticated && <button type="button" className="text-button" disabled={locked || waiting} onClick={() => void endAuthentication(false)}>Sign Out</button>}
       </div>
@@ -1371,7 +819,7 @@ function CodexAuthentication({ onChanged, disabled }: {
             </label>
           </>}
           {pending?.method === "codex" && !pending.userCode && <p className="hint">Finish in a browser on the service computer. For a browser on another computer, cancel and use Sign In with Device Code.</p>}
-          <div className="provider-actions">
+          <div className="connection-actions">
             {pending?.method === "siwc" && <button type="button" className="secondary small" disabled={locked || !callbackUrl.trim()} onClick={() => void completeSignIn()}>Complete Sign In</button>}
             <button type="button" className="text-button" disabled={locked} onClick={() => void endAuthentication(true)}>Cancel Sign In</button>
           </div>
@@ -1380,7 +828,7 @@ function CodexAuthentication({ onChanged, disabled }: {
         <>
           {selectedConnection?.configured && <>
             <p className="hint">{selectedIsActive ? "This connection is active." : `Saved connection${selectedConnection.account?.email ? `: ${selectedConnection.account.email}` : ""}. Choose Use Connection to activate it.`}</p>
-            {!selectedIsActive && <div className="provider-actions">
+            {!selectedIsActive && <div className="connection-actions">
               <button type="button" className="secondary small" disabled={locked} onClick={() => void useConnection()}>Use Connection</button>
             </div>}
           </>}
@@ -1394,13 +842,13 @@ function CodexAuthentication({ onChanged, disabled }: {
                 <option value="new">Another ChatGPT account or workspace</option>
               </select>
             </>}
-            <div className="provider-actions">
+            <div className="connection-actions">
               <button type="button" className="secondary small" data-oai-siwc-button="" disabled={locked} onClick={() => void authenticate("chatgpt")}>Continue with ChatGPT</button>
             </div>
             <p className="hint">Use your ChatGPT plan for conversations, calculations, time and timezone tools, and attached documents. This connection does not grant access to your ChatGPT conversations. Native web search is currently unavailable with this connection, and image generation is not supported. Use Codex Native Login for those features when your account permits them.</p>
           </>}
           {selectedMethod === "codex" && <>
-            <div className="provider-actions">
+            <div className="connection-actions">
               <button type="button" className="secondary small" disabled={locked} onClick={() => void authenticate("codexDeviceCode")}>Sign In with Device Code</button>
               <button type="button" className="text-button" disabled={locked} onClick={() => void authenticate("codex")}>Sign In in Browser</button>
             </div>
@@ -1414,7 +862,7 @@ function CodexAuthentication({ onChanged, disabled }: {
                 onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); void authenticate("apiKey"); } }}
                 placeholder="Enter an OpenAI API key" />
             </label>
-            <div className="provider-actions">
+            <div className="connection-actions">
               <button type="button" className="secondary small" disabled={locked || !apiKey.trim()} onClick={() => void authenticate("apiKey")}>Save API Key</button>
             </div>
           </>}
@@ -1438,28 +886,25 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [models, setModels] = useState<Model[]>([]);
   const [loadingModels, setLoadingModels] = useState(true);
-  const [providers, setProviders] = useState(false);
   const [busy, setBusy] = useState(false);
   const [selecting, setSelecting] = useState(false);
-  const [changingRuntime, setChangingRuntime] = useState(false);
   const selection = useRef(0);
-  const runtimeRequest = useRef(0);
   const modelRequest = useRef(0);
-  const currentRuntime = useRef<Settings["runtime"]>("pi");
-  const drafts = useRef<Partial<Record<Settings["runtime"], RuntimeDefaults>>>({});
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [conflict, setConflict] = useState(false);
-  async function loadModels(runtime = currentRuntime.current) {
-    if (runtime !== currentRuntime.current) return;
+  async function loadModels() {
     const request = ++modelRequest.current;
     setLoadingModels(true);
     try {
-      const catalog = await api<Model[]>(`/models?runtime=${runtime}`);
-      if (request === modelRequest.current && runtime === currentRuntime.current)
+      const catalog = await api<Model[]>("/models");
+      if (request === modelRequest.current)
         setModels(catalog.filter((model) => model.available));
     } catch (error) {
-      if (request === modelRequest.current) setError(errorText(error));
+      if (request === modelRequest.current) {
+        setModels([]);
+        setError(errorText(error));
+      }
     } finally {
       if (request === modelRequest.current) setLoadingModels(false);
     }
@@ -1467,49 +912,22 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
   async function loadSettings() {
     try {
       const next = await api<Settings>("/settings");
-      currentRuntime.current = next.runtime;
-      drafts.current = {};
       selection.current++;
-      runtimeRequest.current++;
       setSettings(next);
       setConflict(false);
       setError("");
-      await loadModels(next.runtime);
+      await loadModels();
     } catch (error) {
       setError(errorText(error));
     }
   }
   useEffect(() => {
     void loadSettings();
-    return () => { modelRequest.current++; runtimeRequest.current++; selection.current++; };
+    return () => { modelRequest.current++; selection.current++; };
   }, []);
-  async function chooseRuntime(runtime: Settings["runtime"]) {
-    if (!settings || runtime === settings.runtime) return;
-    drafts.current[settings.runtime] = { provider: settings.provider, model: settings.model, thinking_level: settings.thinking_level };
-    const request = ++runtimeRequest.current;
-    selection.current++;
-    modelRequest.current++;
-    setSelecting(false);
-    setChangingRuntime(true);
-    setError("");
-    setNotice("");
-    try {
-      const defaults = drafts.current[runtime] ?? await api<RuntimeDefaults>(`/runtime-defaults?runtime=${runtime}`);
-      if (request !== runtimeRequest.current) return;
-      currentRuntime.current = runtime;
-      setModels([]);
-      setSettings((current) => current ? { ...current, ...defaults, runtime } : current);
-      await loadModels(runtime);
-    } catch (error) {
-      if (request === runtimeRequest.current) setError(errorText(error));
-    } finally {
-      if (request === runtimeRequest.current) setChangingRuntime(false);
-    }
-  }
-  async function chooseModel(value: string) {
+  async function chooseModel(model: string) {
     if (!settings) return;
-    const [provider, model] = JSON.parse(value) as [string, string];
-    const next = { ...settings, provider, model };
+    const next = { ...settings, model };
     const request = ++selection.current;
     setSettings(next);
     setSelecting(true);
@@ -1541,7 +959,6 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
     try {
       const saved = await api<Settings>("/settings", "PUT", settings);
       setSettings(saved);
-      drafts.current[saved.runtime] = { provider: saved.provider, model: saved.model, thinking_level: saved.thinking_level };
       setNotice(
         "Settings saved. Agents use these defaults from their next turn.",
       );
@@ -1553,20 +970,7 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
       setBusy(false);
     }
   }
-  if (providers)
-    return (
-      <Providers
-        onBack={() => {
-          setProviders(false);
-          void loadModels("pi");
-        }}
-        onChanged={() => void loadModels("pi")}
-      />
-    );
-  const selected = models.find(
-    (model) =>
-      model.provider === settings?.provider && model.id === settings?.model,
-  );
+  const selected = models.find((model) => model.id === settings?.model);
   const levels = selected?.thinking_levels ?? [];
   return (
     <>
@@ -1597,37 +1001,7 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
               }
             />
           </section>
-          <section className="panel">
-            <h2>Agent Runtime</h2>
-            <label className="sr-only" htmlFor="agent-runtime">Agent Runtime</label>
-            <select id="agent-runtime" value={settings.runtime} disabled={busy || changingRuntime}
-              onChange={(event) => void chooseRuntime(event.target.value as Settings["runtime"])}>
-              <option value="pi">Pi Coding Agent</option>
-              <option value="codex">Codex App Server</option>
-            </select>
-            <p className="hint">All Agents use this runtime. Save Settings to apply the selection.</p>
-          </section>
-          {settings.runtime === "pi" ? (
-            <section className="panel">
-              <h2>Providers</h2>
-              <button type="button" className="navigation-row" disabled={busy || changingRuntime} onClick={() => setProviders(true)}>
-                Configure Providers
-                <Arrow />
-              </button>
-            </section>
-          ) : <CodexAuthentication onChanged={() => void loadModels("codex")} disabled={busy || changingRuntime} />}
-          <section className="panel">
-            <h2>Files in Matrix</h2>
-            <p className="hint">Send an encrypted text, code, CSV, PDF, Word (.docx), or Excel (.xlsx) attachment to your Agent. Add a message asking for a summary, comparison, or analysis. Files can be up to 8 MiB; long documents are shortened to fit the conversation.</p>
-            <p className="hint">Ask for a CSV or PDF export to receive a file back. Table data can also be analyzed with local Python statistics, grouped totals, correlation, and bar, line, scatter, or histogram charts.</p>
-            <p className="hint">PDFs need selectable text. Scanned pages can be sent as images for a model that supports image understanding.</p>
-          </section>
-          <section className="panel">
-            <h2>Reminders and Daily Briefings</h2>
-            <p className="hint">Ask your Agent to save a one-time reminder, list reminders, or cancel one. The confirmation includes its local time, timezone, and ID. Saved reminders survive service restarts.</p>
-            <p className="hint">Daily weather and news briefings require Codex Native Login with working live search. Ask for a daily time and topics, or ask to list or cancel subscriptions. Briefings use your existing model allowance.</p>
-            <p className="hint">An in-progress reply shows a typing indicator and a message if it takes longer. Send “cancel” to stop the current reply.</p>
-          </section>
+          <CodexAuthentication onChanged={() => void loadModels()} disabled={busy} />
           <section className="panel">
             <h2>Default Model</h2>
             <label className="sr-only" htmlFor="default-model">
@@ -1636,8 +1010,8 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
             <select
               id="default-model"
               required
-              value={selected ? modelKey(selected) : ""}
-              disabled={busy || changingRuntime || loadingModels || !models.length}
+              value={selected?.id ?? ""}
+              disabled={busy || loadingModels || !models.length}
               onChange={(event) => void chooseModel(event.target.value)}
             >
               <option value="" disabled>
@@ -1645,34 +1019,28 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
                   ? "Loading models…"
                   : models.length
                     ? "Select a model"
-                    : settings.runtime === "codex" ? "Sign in to Codex first" : "Configure a provider first"}
+                    : "Sign in to Codex first"}
               </option>
               {models.map((model) => (
-                <option key={modelKey(model)} value={modelKey(model)}>
-                  {model.provider} / {model.name || model.id}
+                <option key={model.id} value={model.id}>
+                  {model.name || model.id}
                 </option>
               ))}
             </select>
             {!loadingModels && !models.length && (
               <p className="hint" role="status">
-                {settings.runtime === "codex"
-                  ? "No models are available yet. Check Codex authentication above and refresh the status."
-                  : "No models are available yet. Configure a provider above to get started."}
+                No models are available yet. Check Codex authentication above and refresh the status.
               </p>
             )}
             {!loadingModels && settings.model && !selected && (
               <p className="hint" role="status">
-                Saved model {settings.provider} / {settings.model} is
-                unavailable. {settings.runtime === "codex" ? "Check Codex authentication or choose another available model." : "Configure its provider or choose another available model."}
+                Saved model {settings.model} is unavailable. Check Codex authentication or choose another available model.
               </p>
             )}
-          </section>
-          <section className="panel">
-            <h2>Advanced Configuration</h2>
-            <label>
+            <label className="thinking-level">
               Thinking Level
               <select
-                disabled={!selected || selecting || busy || changingRuntime}
+                disabled={!selected || selecting || busy}
                 value={
                   levels.includes(settings.thinking_level)
                     ? settings.thinking_level
@@ -1723,10 +1091,22 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
             </p>
           )}
           <div className="actions">
-            <button disabled={busy || selecting || changingRuntime || loadingModels || !selected}>
+            <button disabled={busy || selecting || loadingModels || !selected}>
               {busy ? "Saving…" : "Save Settings"}
             </button>
           </div>
+          <section className="panel">
+            <h2>Tasks in Matrix</h2>
+            <p className="hint">Ask your Agent to remind you once or daily, check the web on a schedule, or follow a topic until a specific event. Describe the task to change or cancel it.</p>
+            <p className="hint">Web checks need Codex Native Login and working live search. Saved text reminders work even when model access is unavailable.</p>
+            <p className="hint">Send “cancel” to stop the current reply. Saved tasks stay in place.</p>
+          </section>
+          <section className="panel">
+            <h2>Files in Matrix</h2>
+            <p className="hint">Send an encrypted text, code, CSV, PDF, Word (.docx), or Excel (.xlsx) attachment to your Agent. Add a message asking for a summary, comparison, or analysis. Files can be up to 8 MiB. Long documents are shortened to fit the conversation.</p>
+            <p className="hint">Ask for a CSV or PDF export to receive a file back. Table data can also be analyzed with local Python statistics, grouped totals, correlation, and bar, line, scatter, or histogram charts.</p>
+            <p className="hint">PDFs need selectable text. Scanned pages can be sent as images for a model that supports image understanding.</p>
+          </section>
         </form>
       )}
     </>

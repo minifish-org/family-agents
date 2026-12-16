@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
+import type { TaskResult } from "./task-execution.js";
 import { AppError, required } from "./store.js";
 
 export type ScheduleScope = {
@@ -11,10 +12,31 @@ export type ScheduleScope = {
 };
 export type ScheduleIdentity = Omit<ScheduleScope, "room_id">;
 export type ScheduleState = "pending" | "running" | "needs_attention" | "done" | "cancelled";
-export type ScheduleKind = "reminder" | "briefing";
+export type TaskTiming = "once" | "daily" | "adaptive";
+export type TaskAction = "message" | "agent";
+export type TaskSource = "web" | "owner";
+export type TaskInput = {
+  schedule: TaskTiming;
+  action: TaskAction;
+  text: string;
+  source?: TaskSource;
+  time_zone?: string;
+  time?: string;
+  at?: string;
+  delay_seconds?: number;
+  completion_criteria?: string;
+};
+export type TaskUpdate = Partial<TaskInput> & { complete?: boolean; owner_update?: string };
 export type Schedule = ScheduleScope & {
   id: string;
-  kind: ScheduleKind;
+  version: number;
+  schedule: TaskTiming;
+  action: TaskAction;
+  source: TaskSource | null;
+  completion_criteria: string | null;
+  progress: string | null;
+  checks: number;
+  unchanged: number;
   text: string;
   time_zone: string;
   time: string | null;
@@ -35,7 +57,12 @@ export type ScheduleClaim = {
 };
 export type ScheduleRequest = { source_event_id: string; call_id: string };
 type Options = { now?: () => number; defaultTimeZone?: string; maxActivePerAgent?: number; recover?: boolean };
-type StoredSchedule = Omit<Schedule, "next_run_local"> & { source_event_id: string; call_id: string; request_hash: string };
+type StoredSchedule = Omit<Schedule, "next_run_local" | "action" | "schedule"> & {
+  kind: "reminder" | "briefing";
+  source_event_id: string;
+  call_id: string;
+  request_hash: string;
+};
 
 const DAY = 86_400_000;
 const YEAR = 365 * DAY;
@@ -74,7 +101,8 @@ function localDay(instant: number, zone: string) {
 
 export function scheduleLocalTime(instant: number, zone: string) {
   const p = localParts(instant, zone), pad = (n: number) => String(n).padStart(2, "0");
-  return `${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)} ${zone}`;
+  const seconds = new Date(instant).getUTCSeconds();
+  return `${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}${seconds ? ":" + pad(seconds) : ""} ${zone}`;
 }
 
 /** Daily wall-clock occurrences are resolved locally, including DST gaps and folds. */
@@ -109,7 +137,7 @@ export function nextDailyTime(time: string, zoneInput: string, after: number, pr
 }
 
 function absoluteTime(value: unknown): number {
-  const text = required(value, "Reminder time", 40);
+  const text = required(value, "Task time", 40);
   const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/.exec(text);
   if (!match) throw new AppError(400, "Use an ISO date and time with an explicit UTC offset, such as 2026-11-06T19:00:00+08:00.");
   const [year, month, day, hour, minute, second] = match.slice(1, 7).map((part) => Number(part ?? 0));
@@ -117,9 +145,9 @@ function absoluteTime(value: unknown): number {
   const offset = match[8];
   if (year < 2000 || calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day
     || hour > 23 || minute > 59 || second > 59 || (offset !== "Z" && (Number(offset.slice(1, 3)) > 23 || Number(offset.slice(4)) > 59)))
-    throw new AppError(400, "The reminder date or time is invalid.");
+    throw new AppError(400, "The task date or time is invalid.");
   const result = Date.parse(text);
-  if (!Number.isFinite(result)) throw new AppError(400, "The reminder date or time is invalid.");
+  if (!Number.isFinite(result)) throw new AppError(400, "The task date or time is invalid.");
   return result;
 }
 
@@ -127,14 +155,68 @@ function scopeValues(scope: ScheduleScope): string[] {
   return scopeColumns.map((column) => required(scope[column], "Schedule routing", 2048));
 }
 
-/** Safe tool receipt: routing and idempotency fields remain application-internal. */
-export function scheduleReceipt(schedule: Schedule) {
+/** Keep identity, routing, lease and idempotency details out of the model context. */
+export function scheduleReceipt(task: Schedule) {
+  const active = task.state === "pending" || task.state === "running";
   return {
-    id: schedule.id, kind: schedule.kind, text: schedule.text, state: schedule.state, time_zone: schedule.time_zone,
-    ...(schedule.time ? { time: schedule.time } : {}),
-    scheduled_for: new Date(schedule.next_run).toISOString(), local_time: schedule.next_run_local,
-    ...(schedule.last_error ? { message: schedule.last_error } : {}),
+    id: task.id, version: task.version, schedule: task.schedule, action: task.action,
+    text: task.text, state: task.state, time_zone: task.time_zone,
+    ...(task.source && { source: task.source }),
+    ...(task.time && { time: task.time }),
+    ...(active && { scheduled_for: new Date(task.next_run).toISOString(), local_time: task.next_run_local }),
+    ...(task.completion_criteria && { completion_criteria: task.completion_criteria }),
+    ...(task.progress && { progress: task.progress }),
+    ...(task.last_error && { message: task.last_error }),
   };
+}
+
+function deadline(input: TaskUpdate, now: number) {
+  if (input.at === undefined && input.delay_seconds === undefined)
+    throw new AppError(400, "Ask the owner for a clock time or delay before saving this task.");
+  if (input.at !== undefined && input.delay_seconds !== undefined)
+    throw new AppError(400, "Choose exactly one date and time or delay in seconds.");
+  if (input.delay_seconds !== undefined && !Number.isInteger(input.delay_seconds))
+    throw new AppError(400, "Use a whole number of seconds.");
+  const next = input.delay_seconds === undefined ? absoluteTime(input.at) : now + input.delay_seconds * 1000;
+  if (next < now + 1000 || next > now + YEAR)
+    throw new AppError(400, "Choose a time at least one second and at most 365 days from now.");
+  return next;
+}
+
+/** The existing kind column selects execution only. The clock and criteria determine recurrence. */
+function taskFields(input: TaskUpdate, now: number, defaultZone: string, prior?: Schedule) {
+  const schedule = input.schedule === undefined ? prior?.schedule : input.schedule;
+  const action = input.action === undefined ? prior?.action : input.action;
+  if (schedule !== "once" && schedule !== "daily" && schedule !== "adaptive")
+    throw new AppError(400, "Choose once, daily or adaptive scheduling.");
+  if (action !== "message" && action !== "agent")
+    throw new AppError(400, "Choose a fixed message or an Agent task.");
+  if (action === "message" && (schedule === "adaptive" || input.source !== undefined))
+    throw new AppError(400, "Fixed messages support once or daily timing without a lookup.");
+  const source = action === "message" ? null : input.source === undefined ? prior?.source ?? "web" : input.source;
+  if (action === "agent" && source !== "web" && source !== "owner")
+    throw new AppError(400, "Choose web or owner as the task source.");
+  const text = required(input.text === undefined ? prior?.text : input.text, "Task instructions", 2048);
+  const zone = timeZone(input.time_zone === undefined ? prior?.time_zone ?? defaultZone : input.time_zone);
+  if (schedule !== "adaptive" && input.completion_criteria !== undefined)
+    throw new AppError(400, "Only adaptive tasks have completion criteria.");
+  const criteria = schedule === "adaptive"
+    ? required(input.completion_criteria === undefined ? prior?.completion_criteria : input.completion_criteria, "Completion criteria", 1024)
+    : null;
+  const dated = input.at !== undefined || input.delay_seconds !== undefined;
+  if (schedule === "daily" ? dated : input.time !== undefined)
+    throw new AppError(400, "Use time for daily tasks and at or delay_seconds for a single check.");
+  const time = schedule === "daily" ? required(input.time === undefined ? prior?.time : input.time, "Daily time", 5) : null;
+  let next: number;
+  if (time !== null) {
+    next = prior?.state === "pending" && prior.time === time && prior.time_zone === zone
+      ? prior.next_run : nextDailyTime(time, zone, now);
+  } else if (prior && !dated && prior.schedule === schedule && prior.state === "pending") {
+    next = prior.next_run;
+  } else {
+    next = deadline(input, now);
+  }
+  return { kind: action === "message" ? "reminder" : "briefing", text, source, zone, time, next, criteria };
 }
 
 /** Durable jobs only; Manager owns serialized execution, room checks, and delivery. */
@@ -166,6 +248,19 @@ export class ScheduleStore {
       id TEXT PRIMARY KEY,schedule_id TEXT NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
       occurrence_at INTEGER NOT NULL,txn_id TEXT NOT NULL UNIQUE,state TEXT NOT NULL,
       error TEXT,created INTEGER NOT NULL,updated INTEGER NOT NULL,UNIQUE(schedule_id,occurrence_at));`);
+
+    // Old reminders have no clock, old briefings have a daily clock and require live web results.
+    const columns = new Set(this.db.prepare("PRAGMA table_info(schedules)").all().map((row) => row.name));
+    for (const [name, definition] of Object.entries({
+      version: "INTEGER NOT NULL DEFAULT 1",
+      source: "TEXT CHECK(source IN ('web','owner'))",
+      completion_criteria: "TEXT",
+      progress: "TEXT",
+      checks: "INTEGER NOT NULL DEFAULT 0",
+      unchanged: "INTEGER NOT NULL DEFAULT 0",
+    })) {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE schedules ADD COLUMN ${name} ${definition}`);
+    }
   }
 
   private atomic<T>(operation: () => T): T {
@@ -178,72 +273,87 @@ export class ScheduleStore {
   private record(row: unknown): Schedule | null {
     if (!row) return null;
     const value = row as StoredSchedule;
-    const { source_event_id: _, call_id: __, request_hash: ___, ...publicValue } = value;
-    return { ...publicValue, next_run_local: scheduleLocalTime(value.next_run, value.time_zone) };
+    const { source_event_id: _, call_id: __, request_hash: ___, kind, ...task } = value;
+    return {
+      ...task,
+      action: kind === "reminder" ? "message" : "agent",
+      source: kind === "reminder" ? null : task.source ?? "web",
+      schedule: task.completion_criteria ? "adaptive" : task.time ? "daily" : "once",
+      next_run_local: scheduleLocalTime(task.next_run, task.time_zone),
+    };
   }
 
   get(scope: ScheduleScope, id: string): Schedule | null {
     return this.record(this.db.prepare(`SELECT * FROM schedules WHERE id=? AND ${scopeWhere}`).get(id, ...scopeValues(scope)));
   }
 
-  list(scope: ScheduleScope, kind?: ScheduleKind): Schedule[] {
-    if (kind !== undefined && kind !== "reminder" && kind !== "briefing") throw new AppError(400, "Choose reminders or briefings.");
-    return this.db.prepare(`SELECT * FROM schedules WHERE ${scopeWhere} AND state IN ('pending','running','needs_attention')${kind ? " AND kind=?" : ""} ORDER BY next_run,id`)
-      .all(...scopeValues(scope), ...(kind ? [kind] : [])).map((row) => this.record(row)!);
+  list(scope: ScheduleScope): Schedule[] {
+    return this.db.prepare(`SELECT * FROM schedules WHERE ${scopeWhere} AND state IN ('pending','running','needs_attention') ORDER BY next_run,id`)
+      .all(...scopeValues(scope)).map((row) => this.record(row)!);
   }
 
-  private create(scope: ScheduleScope, kind: ScheduleKind, text: string, zone: string, time: string | null,
-    next: number, request: ScheduleRequest, requestHash: string): Schedule {
+  create(scope: ScheduleScope, input: TaskInput, request: ScheduleRequest, requireWeb?: () => void): Schedule {
     const values = scopeValues(scope), event = required(request.source_event_id, "Source event", 2048), call = required(request.call_id, "Tool call", 1024);
+    const hash = createHash("sha256").update(JSON.stringify(input, Object.keys(input).sort())).digest("hex");
     return this.atomic(() => {
       const existing = this.db.prepare("SELECT * FROM schedules WHERE agent_id=? AND source_event_id=? AND call_id=?").get(values[0], event, call) as StoredSchedule | undefined;
       if (existing) {
-        if (existing.request_hash !== requestHash || scopeColumns.some((column, index) => existing[column] !== values[index]))
-          throw new AppError(409, "This scheduling request already completed with different details. List schedules before trying again.");
+        if (existing.request_hash !== hash || scopeColumns.some((column, index) => existing[column] !== values[index]))
+          throw new AppError(409, "This task request already completed with different details. List tasks before trying again.");
         return this.record(existing)!;
       }
+      const now = this.now(), fields = taskFields(input, now, this.defaultTimeZone);
+      if (fields.source === "web") requireWeb?.();
       const active = this.db.prepare("SELECT count(*) AS count FROM schedules WHERE agent_id=? AND state IN ('pending','running','needs_attention')").get(values[0])!.count as number;
-      if (active >= this.maximum) throw new AppError(400, `An Agent can have at most ${this.maximum} active reminders and briefings. Cancel one before adding another.`);
-      const id = randomUUID(), now = this.now();
-      this.db.prepare("INSERT INTO schedules VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',NULL,NULL,?,?,?,?,?)")
-        .run(id, ...values, kind, text, zone, time, next, event, call, requestHash, now, now);
+      if (active >= this.maximum) throw new AppError(400, `An Agent can have at most ${this.maximum} active tasks. Cancel one before adding another.`);
+      const id = randomUUID();
+      this.db.prepare(`INSERT INTO schedules(id,agent_id,room_id,homeserver,agent_matrix_id,owner_matrix_id,
+        kind,text,time_zone,time,next_run,state,source_event_id,call_id,request_hash,created,updated,source,completion_criteria)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`)
+        .run(id, ...values, fields.kind, fields.text, fields.zone, fields.time, fields.next, event, call, hash, now, now, fields.source, fields.criteria);
       return this.get(scope, id)!;
     });
   }
 
-  createReminder(scope: ScheduleScope, input: { text: string; time_zone?: string; at?: string; delay_seconds?: number }, request: ScheduleRequest): Schedule {
-    const text = required(input.text, "Reminder text", 2048), zone = timeZone(input.time_zone ?? this.defaultTimeZone), now = this.now();
-    if (input.at === undefined && input.delay_seconds === undefined)
-      throw new AppError(400, "Ask the owner for a clock time or delay before saving this reminder.");
-    if (input.at !== undefined && input.delay_seconds !== undefined)
-      throw new AppError(400, "Choose exactly one absolute reminder time or delay in seconds.");
-    let next: number;
-    if (input.delay_seconds !== undefined) {
-      if (!Number.isInteger(input.delay_seconds) || input.delay_seconds < 1 || input.delay_seconds > YEAR / 1000)
-        throw new AppError(400, "Reminder delay must be a whole number of seconds between 1 second and 365 days.");
-      next = now + input.delay_seconds * 1000;
-    } else next = absoluteTime(input.at);
-    const requestHash = createHash("sha256").update(JSON.stringify(["reminder", text, zone, input.at !== undefined ? new Date(next).toISOString() : null, input.delay_seconds ?? null])).digest("hex");
-    // An idempotent retry retains its original deadline even if it has since passed.
-    const event = required(request.source_event_id, "Source event", 2048), call = required(request.call_id, "Tool call", 1024);
-    const existing = this.db.prepare("SELECT id FROM schedules WHERE agent_id=? AND source_event_id=? AND call_id=?").get(scope.agent_id, event, call);
-    if (!existing && (next < now + 1000 || next > now + YEAR)) throw new AppError(400, "Choose a reminder time at least one second and at most 365 days from now.");
-    return this.create(scope, "reminder", text, zone, null, next, request, requestHash);
-  }
-
-  createBriefing(scope: ScheduleScope, input: { query: string; time_zone?: string; time: string }, request: ScheduleRequest): Schedule {
-    const text = required(input.query, "Briefing request", 1024), zone = timeZone(input.time_zone ?? this.defaultTimeZone);
-    const time = required(input.time, "Daily briefing time", 5), next = nextDailyTime(time, zone, this.now());
-    const hash = createHash("sha256").update(JSON.stringify(["briefing", text, zone, time])).digest("hex");
-    return this.create(scope, "briefing", text, zone, time, next, request, hash);
-  }
-
-  cancel(scope: ScheduleScope, id: string): Schedule | null {
+  update(scope: ScheduleScope, id: string, version: number, input: TaskUpdate, requireWeb?: () => void): Schedule {
     return this.atomic(() => {
-      const schedule = this.get(scope, required(id, "Schedule ID", 100));
+      const task = this.get(scope, required(id, "Task ID", 100));
+      if (!task) throw new AppError(404, "That task was not found in this conversation.");
+      if (task.version !== version || (task.state !== "pending" && task.state !== "needs_attention"))
+        throw new AppError(409, "This task has changed or is running. List tasks before editing it.");
+      const now = this.now();
+      if (input.complete !== undefined) {
+        if (input.complete !== true || task.schedule !== "adaptive" || Object.keys(input).length !== 1)
+          throw new AppError(400, "Only use complete by itself when the owner confirms a follow-up is finished.");
+        this.db.prepare("UPDATE schedules SET state='done',version=version+1,last_error=NULL,updated=? WHERE id=?").run(now, task.id);
+        return this.get(scope, id)!;
+      }
+      if (!Object.keys(input).length && !(task.schedule === "daily" && task.state === "needs_attention"))
+        throw new AppError(400, "Specify what the owner wants to change.");
+      const fields = taskFields(input, now, this.defaultTimeZone, task);
+      if (fields.source === "web") requireWeb?.();
+      let progress = task.text === fields.text && task.completion_criteria === fields.criteria && task.source === fields.source
+        ? task.progress : null;
+      if (input.owner_update !== undefined) {
+        if (!fields.criteria) throw new AppError(400, "Only adaptive tasks accept owner updates.");
+        const note = required(input.owner_update, "Owner update", 1024);
+        progress = [progress, "Owner update: " + note].filter(Boolean).join("\n").slice(-2048);
+      }
+      this.db.prepare(`UPDATE schedules SET kind=?,text=?,time_zone=?,time=?,next_run=?,source=?,completion_criteria=?,
+        progress=?,checks=0,unchanged=0,version=version+1,state='pending',last_error=NULL,updated=? WHERE id=?`)
+        .run(fields.kind, fields.text, fields.zone, fields.time, fields.next, fields.source, fields.criteria, progress, now, task.id);
+      return this.get(scope, id)!;
+    });
+  }
+
+  cancel(scope: ScheduleScope, id: string, version?: number): Schedule | null {
+    return this.atomic(() => {
+      const schedule = this.get(scope, required(id, "Task ID", 100));
       if (!schedule) return null;
       if (schedule.state !== "done" && schedule.state !== "cancelled") {
-        this.db.prepare("UPDATE schedules SET state='cancelled',active_run=NULL,last_error=NULL,updated=? WHERE id=?").run(this.now(), schedule.id);
+        if (version !== undefined && schedule.version !== version)
+          throw new AppError(409, "This task changed. List tasks before cancelling it.");
+        this.db.prepare("UPDATE schedules SET state='cancelled',version=version+1,active_run=NULL,last_error=NULL,updated=? WHERE id=?").run(this.now(), schedule.id);
         this.db.prepare("UPDATE schedule_runs SET state='cancelled',updated=? WHERE schedule_id=? AND state IN ('pending','running','needs_attention')").run(this.now(), schedule.id);
       }
       return this.get(scope, schedule.id);
@@ -257,7 +367,7 @@ export class ScheduleStore {
       const now = this.now();
       this.db.prepare("UPDATE schedule_runs SET state='cancelled',updated=? WHERE state IN ('pending','running','needs_attention') AND schedule_id IN (SELECT id FROM schedules WHERE agent_id=?)")
         .run(now, id);
-      return Number(this.db.prepare("UPDATE schedules SET state='cancelled',active_run=NULL,last_error=NULL,updated=? WHERE agent_id=? AND state IN ('pending','running','needs_attention')")
+      return Number(this.db.prepare("UPDATE schedules SET state='cancelled',version=version+1,active_run=NULL,last_error=NULL,updated=? WHERE agent_id=? AND state IN ('pending','running','needs_attention')")
         .run(now, id).changes);
     });
   }
@@ -289,28 +399,39 @@ export class ScheduleStore {
     });
   }
 
-  claim(id: string, scope: ScheduleScope): ScheduleClaim | null {
+  claim(id: string, scope: ScheduleScope, version?: number): ScheduleClaim | null {
     return this.atomic(() => {
       const schedule = this.get(scope, id), now = this.now();
-      if (!schedule || schedule.state !== "pending" || schedule.next_run > now) return null;
+      if (!schedule || schedule.state !== "pending" || schedule.next_run > now
+        || (version !== undefined && schedule.version !== version)) return null;
       const occurrence = createHash("sha256").update(`${schedule.id}:${schedule.next_run}`).digest("hex"), txn = `schedule-${occurrence}`, run = randomUUID();
-      this.db.prepare("INSERT INTO schedule_runs VALUES(?,?,?,?,'running',NULL,?,?) ON CONFLICT(schedule_id,occurrence_at) DO UPDATE SET id=excluded.id,txn_id=excluded.txn_id,state='running',error=NULL,updated=excluded.updated")
-        .run(run, schedule.id, schedule.next_run, txn, now, now);
+      const row = this.db.prepare(`INSERT INTO schedule_runs VALUES(?,?,?,?,'running',NULL,?,?)
+        ON CONFLICT(schedule_id,occurrence_at) DO UPDATE SET id=excluded.id,state='running',error=NULL,updated=excluded.updated
+        WHERE schedule_runs.state='pending' RETURNING txn_id`).get(run, schedule.id, schedule.next_run, txn, now, now);
+      if (!row) {
+        this.hold(scope, id, "This occurrence was already processed. Choose a new time.");
+        return null;
+      }
       this.db.prepare("UPDATE schedules SET state='running',active_run=?,last_error=NULL,updated=? WHERE id=? AND state='pending'").run(run, now, schedule.id);
       const source = this.db.prepare("SELECT source_event_id FROM schedules WHERE id=?").get(id)!;
-      return { schedule: this.get(scope, id)!, source_event_id: source.source_event_id as string, run_id: run, txn_id: txn, occurrence_at: schedule.next_run };
+      return { schedule: this.get(scope, id)!, source_event_id: source.source_event_id as string, run_id: run, txn_id: String(row.txn_id), occurrence_at: schedule.next_run };
     });
+  }
+
+  private leased(claim: ScheduleClaim) {
+    const current = this.get(claim.schedule, claim.schedule.id);
+    if (!current || current.state !== "running" || current.active_run !== claim.run_id
+      || current.next_run !== claim.occurrence_at || current.version !== claim.schedule.version) return null;
+    const run = this.db.prepare("SELECT txn_id FROM schedule_runs WHERE id=? AND schedule_id=? AND occurrence_at=? AND state='running'")
+      .get(claim.run_id, current.id, claim.occurrence_at);
+    return run?.txn_id === claim.txn_id ? current : null;
   }
 
   /** A reminder has no model execution to replay before its atomic outbox commit. */
   returnReminder(claim: ScheduleClaim): boolean {
     return this.atomic(() => {
-      const current = this.get(claim.schedule, claim.schedule.id);
-      if (!current || current.kind !== "reminder" || current.state !== "running" || current.active_run !== claim.run_id
-        || current.next_run !== claim.occurrence_at) return false;
-      const run = this.db.prepare("SELECT txn_id FROM schedule_runs WHERE id=? AND schedule_id=? AND occurrence_at=? AND state='running'")
-        .get(claim.run_id, current.id, claim.occurrence_at);
-      if (!run || run.txn_id !== claim.txn_id) return false;
+      const current = this.leased(claim);
+      if (current?.action !== "message") return false;
       const now = this.now();
       this.db.prepare("UPDATE schedule_runs SET state='pending',updated=? WHERE id=? AND state='running'").run(now, claim.run_id);
       this.db.prepare("UPDATE schedules SET state='pending',active_run=NULL,last_error=NULL,updated=? WHERE id=? AND active_run=?")
@@ -320,29 +441,56 @@ export class ScheduleStore {
   }
 
   /** The callback must synchronously persist outbox delivery using this stable transaction ID. */
-  complete(claim: ScheduleClaim, enqueue: (txnId: string) => string | void): boolean {
+  complete(claim: ScheduleClaim, enqueue: (txnId: string, message: string) => unknown, result?: TaskResult): boolean {
     return this.atomic(() => {
-      const current = this.get(claim.schedule, claim.schedule.id);
-      if (!current || current.state !== "running" || current.active_run !== claim.run_id || current.next_run !== claim.occurrence_at) return false;
-      const run = this.db.prepare("SELECT txn_id FROM schedule_runs WHERE id=? AND schedule_id=? AND occurrence_at=? AND state='running'")
-        .get(claim.run_id, current.id, claim.occurrence_at);
-      if (!run || run.txn_id !== claim.txn_id) return false;
-      const result = enqueue(claim.txn_id);
-      if (result && typeof (result as { then?: unknown }).then === "function") throw new Error("Scheduled outbox persistence must be synchronous.");
+      const current = this.leased(claim);
+      if (!current) return false;
       const now = this.now();
+      if (current.action === "agent" && !result) throw new AppError(400, "Missing task result.");
+      let state: ScheduleState = "done", next = current.next_run;
+      let message = current.action === "message"
+        ? `${now - claim.occurrence_at > 60_000 ? "Delayed reminder" : "Reminder"}: ${current.text}`
+        : result!.message;
+      let progress = current.progress, unchanged = current.unchanged, checks = current.checks;
+      if (current.schedule === "adaptive" && result) {
+        checks++;
+        unchanged = !result.progress || result.progress === progress ? unchanged + 1 : 0;
+        progress = result.progress ?? progress;
+        if (result.status === "ask") state = "needs_attention";
+        if (result.status === "continue") {
+          const proposed = absoluteTime(result.next_check);
+          // The prompt's clock is the start of this check. Allow for time spent searching.
+          if (proposed <= now || proposed < current.updated + 3_600_000 || proposed > now + YEAR)
+            throw new AppError(400, "The next follow-up must be between one hour and 365 days away.");
+          if (unchanged >= 3 || checks >= 30) {
+            state = "needs_attention";
+            message = `Should I keep checking this task? ${current.text}
+Please tell me when to check again, or ask me to stop.`;
+          } else {
+            state = "pending";
+            next = proposed;
+          }
+        }
+      } else if (current.time) {
+        state = "pending";
+        next = nextDailyTime(current.time, current.time_zone, now, claim.occurrence_at);
+      }
+      if (message) {
+        const queued = enqueue(claim.txn_id, message);
+        if (queued && typeof (queued as { then?: unknown }).then === "function") throw new Error("Scheduled outbox persistence must be synchronous.");
+      }
       this.db.prepare("UPDATE schedule_runs SET state='done',updated=? WHERE id=? AND state='running'").run(now, claim.run_id);
-      if (current.kind === "reminder")
-        this.db.prepare("UPDATE schedules SET state='done',active_run=NULL,last_error=NULL,updated=? WHERE id=?").run(now, current.id);
-      else this.db.prepare("UPDATE schedules SET state='pending',next_run=?,active_run=NULL,last_error=NULL,updated=? WHERE id=?")
-        .run(nextDailyTime(current.time!, current.time_zone, now, claim.occurrence_at), now, current.id);
+      this.db.prepare(`UPDATE schedules SET state=?,next_run=?,active_run=NULL,last_error=?,progress=?,checks=?,unchanged=?,updated=?
+        WHERE id=?`).run(state, next, state === "needs_attention" ? message?.slice(0, 1024) ?? null : null,
+          progress, checks, unchanged, now, current.id);
       return true;
     });
   }
 
   fail(claim: ScheduleClaim, message = "This scheduled operation did not complete. Review or cancel it before creating a replacement."): boolean {
     return this.atomic(() => {
-      const current = this.get(claim.schedule, claim.schedule.id);
-      if (!current || current.state !== "running" || current.active_run !== claim.run_id) return false;
+      const current = this.leased(claim);
+      if (!current) return false;
       const error = required(message, "Schedule error", 1024), now = this.now();
       this.db.prepare("UPDATE schedules SET state='needs_attention',active_run=NULL,last_error=?,updated=? WHERE id=?").run(error, now, current.id);
       this.db.prepare("UPDATE schedule_runs SET state='needs_attention',error=?,updated=? WHERE id=?").run(error, now, claim.run_id);
@@ -352,7 +500,7 @@ export class ScheduleStore {
 
   recoverInterrupted() {
     return this.atomic(() => {
-      const now = this.now(), message = "The briefing was interrupted. It was not rerun automatically; cancel and recreate it to resume.";
+      const now = this.now(), message = "The Agent task was interrupted. It was not rerun automatically. Ask to reschedule it.";
       const reminders = this.db.prepare("UPDATE schedule_runs SET state='pending',updated=? WHERE state='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='reminder' AND state='running')").run(now).changes;
       this.db.prepare("UPDATE schedules SET state='pending',active_run=NULL,last_error=NULL,updated=? WHERE kind='reminder' AND state='running'").run(now);
       const briefings = this.db.prepare("UPDATE schedule_runs SET state='needs_attention',error=?,updated=? WHERE state='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='briefing' AND state='running')").run(message, now).changes;

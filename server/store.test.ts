@@ -82,31 +82,43 @@ test("Matrix identities reject incomplete and unsafe input", () => {
     assert.throws(() => matrixId(bad));
 });
 
-test("legacy settings upgrade defaults to Pi and keeps independent runtime defaults after reopen", () => {
-  const dir = mkdtempSync(join(tmpdir(), "family-legacy-runtime-"));
-  const legacy = new DatabaseSync(join(dir, "application.sqlite"));
-  legacy.exec(`CREATE TABLE settings(id INTEGER PRIMARY KEY,version INTEGER NOT NULL,homeserver TEXT NOT NULL,
-    provider TEXT NOT NULL,model TEXT NOT NULL,thinking_level TEXT NOT NULL);
-    INSERT INTO settings VALUES(1,12,'https://matrix.example.org','original-provider','original-model','high');`);
-  legacy.close();
-  let store = new Store(dir);
-  try {
-    assert.equal(store.settings().runtime, "pi");
-    assert.equal(store.settings().version, 12);
-    assert.equal(store.settings().model, "original-model");
-    const person = store.addPerson("@owner:example.org", "Owner");
-    store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name) VALUES('a',?,'@bot:example.org','Bot')").run(person.id);
-    store.setPassword("a", "original-password");
-    store.saveSettings({...store.settings(), runtime: "codex", provider: "codex", model: "discovered-model", thinking_level: "medium"});
-    const piDefaults = store.runtimeDefaults("pi") as {provider: string; model: string; thinking_level: string};
-    assert.equal(piDefaults.model, "original-model");
-    store.close(); store = new Store(dir);
-    assert.equal(store.settings().runtime, "codex");
-    assert.equal(store.password("a"), "original-password");
-    assert.equal(store.people()[0].id, person.id);
-    assert.equal(store.agent("a").person_id, person.id);
-    store.saveSettings({...store.settings(), ...piDefaults, runtime: "pi"});
-    assert.equal(store.settings().model, "original-model");
-    assert.equal(store.runtimeDefaults("codex").model, "discovered-model");
-  } finally { store.close(); rmSync(dir, {recursive: true, force: true}); }
+test("fresh and upgraded settings use Codex and preserve old defaults without applying a Pi model", () => {
+  for (const original of ["new", "legacy", "pi", "codex"]) {
+    const dir = mkdtempSync(join(tmpdir(), "family-settings-"));
+    if (original !== "new") {
+      const legacy = new DatabaseSync(join(dir, "application.sqlite"));
+      legacy.exec(`CREATE TABLE settings(id INTEGER PRIMARY KEY,version INTEGER NOT NULL,homeserver TEXT NOT NULL,
+        provider TEXT NOT NULL,model TEXT NOT NULL,thinking_level TEXT NOT NULL);
+        INSERT INTO settings VALUES(1,12,'https://matrix.example.org','original-provider','original-model','high');`);
+      if (original !== "legacy") {
+        legacy.exec(`ALTER TABLE settings ADD COLUMN runtime TEXT NOT NULL DEFAULT 'pi';
+          CREATE TABLE runtime_defaults(runtime TEXT PRIMARY KEY,provider TEXT,model TEXT,thinking_level TEXT);
+          INSERT INTO runtime_defaults VALUES('pi','original-provider','original-model','high');
+          INSERT INTO runtime_defaults VALUES('codex','codex','saved-codex','medium');`);
+        if (original === "codex") legacy.exec("UPDATE settings SET runtime='codex',provider='codex',model='saved-codex',thinking_level='medium'");
+      }
+      legacy.close();
+    }
+    let store = new Store(dir);
+    try {
+      const settings = store.settings();
+      assert.ok(!("provider" in settings));
+      assert.equal(store.db.prepare("SELECT provider FROM settings WHERE id=1").get()!.provider, "codex");
+      assert.equal(settings.homeserver, original === "new" ? "" : "https://matrix.example.org");
+      assert.equal(settings.model, original === "codex" ? "saved-codex" : "");
+      assert.equal(settings.thinking_level, original === "codex" ? "medium" : "");
+      assert.equal(settings.version, original === "new" ? 1 : original === "codex" ? 12 : 13);
+      const person = store.addPerson("@owner:example.org", "Owner");
+      store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name) VALUES('a',?,'@bot:example.org','Bot')").run(person.id);
+      store.setPassword("a", "original-password");
+      const saved = store.saveSettings({...settings, model: "discovered-model", thinking_level: "medium"});
+      store.close();
+      store = new Store(dir);
+      assert.deepEqual(store.settings(), saved);
+      assert.equal(store.password("a"), "original-password");
+      assert.equal(store.agent("a").person_id, person.id);
+      if (original !== "new")
+        assert.equal(store.db.prepare("SELECT model FROM runtime_defaults WHERE runtime='pi'").get()!.model, "original-model");
+    } finally { store.close(); rmSync(dir, {recursive: true, force: true}); }
+  }
 });

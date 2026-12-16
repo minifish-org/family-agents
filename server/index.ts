@@ -3,7 +3,6 @@ import { mkdirSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { lock } from "proper-lockfile";
 import { Store } from "./store.js";
-import { PiService } from "./pi.js";
 import { Gateway } from "./gateway.js";
 import { Manager } from "./manager.js";
 import { createApp } from "./app.js";
@@ -17,9 +16,8 @@ const release = await lock(dir, {
   retries: { retries: 12, minTimeout: 1000, maxTimeout: 1000 },
 });
 const store = new Store(dir),
-  pi = new PiService(dir),
   gateway = new Gateway(),
-  manager = new Manager(store, pi, gateway);
+  manager = new Manager(store, gateway);
 let server: ReturnType<typeof serve> | undefined,
   closing = false;
 async function close() {

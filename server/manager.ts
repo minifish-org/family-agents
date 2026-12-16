@@ -14,27 +14,27 @@ import {
   type Image,
   type Settings,
 } from "./store.js";
-import { PiService } from "./pi.js";
-import { PiRuntime } from "./pi-runtime.js";
 import { CodexRuntime } from "./codex-runtime.js";
-import { RuntimeManager, runtimeId } from "./runtime-manager.js";
 import { validateDocument, extractDocument } from "./documents.js";
 import { ScheduleStore, type Schedule, type ScheduleScope, type ScheduleClaim } from "./schedules.js";
+import { readTaskResult, taskPrompt, type TaskResult } from "./task-execution.js";
 import { applicationTools, familyToolInstructions, familyTimeZone } from "./app-tools.js";
 import type { RuntimeAgent, RuntimeReply } from "./runtime.js";
 
 type ManagerOptions = { now?: () => number; scheduleIntervalMs?: number };
 type ThreadReply = { thread_root_id: string; reply_to_event_id: string };
+type ScheduledDelivery = ScheduleScope & { id: string; version?: number };
 type Processing = {
   room_id: string;
   event_id: string;
   controller: AbortController;
   thread?: ThreadReply;
   initialContext?: string;
+  hasAttachment?: boolean;
   stopping?: Promise<void>;
 };
 
-const cancelRequest = /^(?:cancel|stop|取消|停止|中止)(?:\s*(?:reply|response|processing|当前|本次|回答|回复|任务|处理|生成))*[.!！。]?$/i;
+const cancelRequest = /^(?:cancel|stop|取消|停止|中止)(?:\s*(?:reply|response|processing|当前|本次|回答|回复|处理|生成))*[.!！。]?$/i;
 
 function threadReply(root: string | undefined, eventId: string): ThreadReply | undefined {
   return root ? { thread_root_id: root, reply_to_event_id: eventId } : undefined;
@@ -59,29 +59,20 @@ export class Manager {
   private scheduledOperations = new Set<Promise<unknown>>();
   private processing = new Map<string, Processing>();
   readonly schedules: ScheduleStore;
-  readonly runtimes: RuntimeManager;
-  readonly codex: CodexRuntime;
   transitioning = false;
   private transitionDone: Promise<void> = Promise.resolve();
   private matrixConnected = new Set<string>();
   private matrixReconnectErrors = new Map<string, { error: string | null }>();
   constructor(
     public store: Store,
-    public pi: PiService,
     public gateway: Gateway,
-    runtimes?: RuntimeManager,
+    readonly codex = new CodexRuntime(store.dir),
     private options: ManagerOptions = {},
   ) {
-    void pi.ready?.catch(() => {});
     for (const a of store.agents()) if (a.status === "Running") this.matrixConnected.add(a.id);
-    this.codex = new CodexRuntime(store.dir);
     this.schedules = new ScheduleStore(store.db, { now: options.now, defaultTimeZone: familyTimeZone() });
-    this.runtimes = runtimes ?? new RuntimeManager(
-      { pi: new PiRuntime(pi), codex: this.codex }, store.settings().runtime,
-    );
     this.codex.onAuthenticationChanged = () => {
-      if (this.runtimes.selected === "codex" && !this.closing)
-        void this.refreshRuntimeAgents();
+      if (!this.closing) void this.refreshRuntimeAgents();
     };
     gateway.on("event", (e) => {
       if (e.event === "message")
@@ -130,8 +121,8 @@ export class Manager {
     });
   }
   async init() {
-    // A missing or unconfigured optional runtime must leave Settings accessible.
-    await this.runtimes.active.initialize().catch(() => {});
+    // A missing or unconfigured Codex installation must leave Settings accessible.
+    await this.codex.initialize().catch(() => {});
     await this.gateway.start();
     this.initialized = true;
     await this.restore();
@@ -142,7 +133,7 @@ export class Manager {
         .filter(
           (a) =>
             a.desired &&
-            (a.status === "Running" ||
+            (a.status === "Running" || this.matrixConnected.has(a.id) ||
               a.error?.startsWith("Reply delivery pending:")),
         ))
         void this.serial
@@ -189,7 +180,7 @@ export class Manager {
         .map((a) => this.serial.run(a.id, () => this.start(a.id))),
     );
   }
-  /** Recover configured Agents after provider login without replacing live Matrix clients. */
+  /** Recover configured Agents after Codex login without replacing live Matrix clients. */
   async refreshRuntimeAgents() {
     while (this.transitioning) await this.transitionDone;
     if (this.closing) return;
@@ -202,7 +193,9 @@ export class Manager {
             return;
           }
           const current = this.store.agent(a.id);
-          await this.runtimes.active.initializeAgent(this.runtimeAgent(current), this.store.settings());
+          const settings = this.store.settings();
+          if (!settings.model) throw new Error("Configure a default model in Settings first.");
+          await this.codex.initializeAgent(this.runtimeAgent(current), settings);
           this.store.status(a.id, "Running");
           if (await this.flush(a.id)) await this.process(a.id);
         } catch (error) {
@@ -220,8 +213,8 @@ export class Manager {
         throw new Error("Configure Matrix Server in Settings first.");
       let runtimeError: string | undefined;
       try {
-        if (!s.provider || !s.model) throw new Error("Configure a default model in Settings first.");
-        await this.runtimes.active.initializeAgent(this.runtimeAgent(a), s);
+        if (!s.model) throw new Error("Configure a default model in Settings first.");
+        await this.codex.initializeAgent(this.runtimeAgent(a), s);
       } catch (error) { runtimeError = this.error(error); }
       const dir = join(this.store.dir, "matrix", id);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -261,13 +254,13 @@ export class Manager {
     }
   }
   private error(e: unknown) {
-    return this.runtimes.active.sanitizeError(this.pi.sanitizeError(
+    return this.codex.sanitizeError(
       e instanceof Error ? e.message : typeof e === "string" ? e : "Operation failed.",
-    ));
+    );
   }
   private checkTransition() {
     if (this.transitioning)
-      throw new AppError(409, "Agent Runtime is switching. Try again shortly.");
+      throw new AppError(409, "The Matrix server is changing. Try again shortly.");
   }
   async create(body: any) {
     this.checkTransition();
@@ -342,7 +335,7 @@ export class Manager {
         if (body.password) this.store.setPassword(id, password(body.password));
       });
       if (old.desired || changedIdentity) {
-        await this.runtimes.active.stopAgent(id);
+        await this.codex.stopAgent(id);
         await this.gateway.request("stop", { agent_id: id });
         this.matrixConnected.delete(id);
       }
@@ -360,7 +353,7 @@ export class Manager {
         .prepare("UPDATE agents SET desired=?,version=version+1 WHERE id=?")
         .run(op === "stop" ? 0 : 1, id);
       if (op !== "start") {
-        await this.runtimes.active.stopAgent(id);
+        await this.codex.stopAgent(id);
         await this.gateway.request("stop", { agent_id: id });
         this.matrixConnected.delete(id);
         this.store.status(id, "Stopped");
@@ -374,16 +367,12 @@ export class Manager {
     await this.serial.run(id, async () => {
       this.store.checkVersion(id, version);
       this.matrixReconnectErrors.delete(id);
-      await Promise.all(Object.values(this.runtimes.adapters).map((runtime) => runtime.stopAgent(id)));
+      await this.codex.stopAgent(id);
       await this.gateway.request("stop", { agent_id: id });
       this.matrixConnected.delete(id);
       this.schedules.cancelAgent(id);
       this.store.db.prepare("DELETE FROM agents WHERE id=?").run(id);
-      for (const type of ["matrix", "agents"])
-        rmSync(join(this.store.dir, type, id), {
-          recursive: true,
-          force: true,
-        });
+      rmSync(join(this.store.dir, "matrix", id), { recursive: true, force: true });
       rmSync(join(this.store.dir, "codex", "agents", id), { recursive: true, force: true });
     });
   }
@@ -412,7 +401,7 @@ export class Manager {
     await Promise.allSettled(
       this.store.agents().map((a) =>
         this.serial.run(a.id, async () => {
-          await this.runtimes.active.stopAgent(a.id);
+          await this.codex.stopAgent(a.id);
           await this.gateway.request("stop", { agent_id: a.id });
           this.matrixConnected.delete(a.id);
           this.resetMatrix(a.id);
@@ -491,7 +480,7 @@ export class Manager {
         processing.thread?.thread_root_id === thread?.thread_root_id && !processing.controller.signal.aborted) {
         this.store.mark(a.id, e.event_id, "done");
         processing.controller.abort();
-        processing.stopping = this.runtimes.active.stopAgent(a.id).catch(() => {});
+        processing.stopping = this.codex.stopAgent(a.id).catch(() => {});
         await this.serial.run(a.id, async () => { if (this.store.agent(a.id).desired) await this.flush(a.id); });
       } else {
         this.finishIdleCancel(a.id, e.room_id, e.event_id, thread);
@@ -542,31 +531,41 @@ export class Manager {
     return agent.desired && (["agent_id", "room_id", "homeserver", "agent_matrix_id", "owner_matrix_id"] as const)
       .every((key) => current[key] === scope[key]);
   }
-  private requireBriefingSearch() {
-    const runtime = this.runtimes.active as typeof this.runtimes.active & { nativeWebSearchAvailable?: () => boolean };
-    if (this.runtimes.selected !== "codex" || !runtime.nativeWebSearchAvailable?.())
-      throw new AppError(400, "Daily briefings require Codex Native Login with live web search. The current connection cannot provide verified current information.");
+  private deliverable(agentId: string, roomId: string, task: ScheduledDelivery) {
+    if (agentId !== task.agent_id || roomId !== task.room_id || !this.currentScope(task)) return false;
+    const current = this.schedules.get(task, task.id);
+    // Payloads queued before task editing was introduced belong to version one.
+    return !!current && current.state !== "cancelled" && current.version === (task.version ?? 1);
   }
-  private runtimeAgent(agent: Agent, run?: Processing, allowScheduling = true): RuntimeAgent {
+  private requireWebSearch() {
+    if (!this.codex.nativeWebSearchAvailable())
+      throw new AppError(400, "Web tasks require Codex Native Login with working live search.");
+  }
+  private runtimeAgent(agent: Agent, run?: Processing, task?: Schedule): RuntimeAgent {
     const scope = run ? this.scope(agent, run.room_id) : undefined;
     const conversationId = run?.thread && scope ? createHash("sha256").update(JSON.stringify([
       scope.agent_id, scope.homeserver, scope.agent_matrix_id, scope.owner_matrix_id, scope.room_id, run.thread.thread_root_id,
     ])).digest("hex") : undefined;
+    const base = { id: agent.id, conversationId, initialContext: run?.initialContext, instructions: agent.instructions };
+    // A scheduled model turn has no application tool registration, even on a reused owner thread.
+    if (task) return { ...base, taskSource: task.source! };
     const tools = applicationTools(this.schedules, run && scope ? {
-      scope, source_event_id: run.event_id, allowScheduling,
+      scope, source_event_id: run.event_id, allowScheduling: !run.hasAttachment,
       check: async () => {
-        run.controller.signal.throwIfAborted();
-        if (this.closing || this.transitioning || !this.currentScope(scope)) throw new AppError(409, "The owner or Agent configuration changed. The operation was stopped.");
+        const checkTurn = () => {
+          run.controller.signal.throwIfAborted();
+          if (this.closing || this.transitioning || this.processing.get(agent.id) !== run || !this.currentScope(scope))
+            throw new AppError(409, "This owner turn is no longer active.");
+        };
+        checkTurn();
         await this.validate(agent.id, run.room_id);
-        run.controller.signal.throwIfAborted();
-        if (this.closing || this.transitioning || !this.currentScope(scope)) throw new AppError(409, "The owner or Agent configuration changed. The operation was stopped.");
+        checkTurn();
       },
-      beforeBriefing: () => this.requireBriefingSearch(),
+      requireWeb: () => this.requireWebSearch(),
     } : undefined);
     return {
-      id: agent.id, conversationId, initialContext: run?.initialContext,
-      instructions: agent.instructions,
-      tools: { instructions: familyToolInstructions(this.options.now?.()), definitions: tools.definitions, execute: (name, args, context) => tools.execute(name, args, {
+      ...base,
+      tools: { ...tools, instructions: familyToolInstructions(this.options.now?.()), execute: (name, args, context) => tools.execute(name, args, {
         ...context, signal: run ? AbortSignal.any([context.signal, run.controller.signal]) : context.signal,
       }) },
     };
@@ -621,7 +620,7 @@ export class Manager {
     { thread, prefix, schedule }: { thread?: ThreadReply; prefix?: string; schedule?: Schedule } = {}) {
     const payloads: any[] = [];
     let attachmentBytes = 0;
-    if (result.text.trim()) payloads.push({ text: result.text, markdown: schedule?.kind !== "reminder" });
+    if (result.text.trim()) payloads.push({ text: result.text, markdown: schedule?.action !== "message" });
     if ((result.files?.length ?? 0) > 4) throw new AppError(413, "A reply can contain at most four files.");
     for (const img of result.images) {
       const valid = image({ data: img.data, mime_type: img.mimeType })!;
@@ -650,11 +649,15 @@ export class Manager {
       payloads.push({ file: { data: file.data, mime_type: file.mimeType, filename: file.name } });
     }
     if (attachmentBytes > 16 * 1024 * 1024) throw new AppError(413, "Reply attachments exceed the 16 MiB delivery limit.");
+    const scope: ScheduledDelivery | undefined = schedule && {
+      id: schedule.id, version: schedule.version, agent_id: schedule.agent_id, room_id: schedule.room_id,
+      homeserver: schedule.homeserver, agent_matrix_id: schedule.agent_matrix_id, owner_matrix_id: schedule.owner_matrix_id,
+    };
     for (const [index, payload] of payloads.entries()) this.store.addOutbox(id, room,
-      { ...payload, ...thread, ...(schedule ? { schedule_scope: schedule } : {}) }, prefix ? `${prefix}-${index}` : undefined);
+      { ...payload, ...thread, schedule_scope: scope }, prefix ? `${prefix}-${index}` : undefined);
   }
 
-  /** Briefings share the Agent queue; immutable reminders deliver independently. */
+  /** Only model work shares the Agent queue. Fixed messages can deliver during a long reply. */
   async pollScheduled() {
     if (this.closing || this.transitioning || !this.gateway.ready) return;
     const operations: Promise<unknown>[] = [];
@@ -662,31 +665,31 @@ export class Manager {
       const { room_id: _, ...identity } = this.scope(agent, "");
       const due = this.schedules.dueForIdentity(identity);
       // A reminder does not depend on the model and must not wait behind a long reply.
-      for (const job of due.filter((job) => job.kind === "reminder")) {
+      for (const job of due.filter((job) => job.action === "message")) {
         if (this.reminderBusy.has(job.id)) continue;
         this.reminderBusy.add(job.id);
         operations.push((async () => {
           try { await this.validate(agent.id, job.room_id); }
           catch { return; }
           if (this.closing || this.transitioning || !this.currentScope(job)) return;
-          const claim = this.schedules.claim(job.id, job);
+          const claim = this.schedules.claim(job.id, job, job.version);
           if (claim) await this.deliverScheduled(claim);
           if (!this.closing && !this.transitioning) await this.flush(agent.id);
         })().finally(() => { this.reminderBusy.delete(job.id); }));
       }
-      if (!due.some((job) => job.kind === "briefing")) continue;
+      if (!due.some((job) => job.action === "agent") || !this.store.settings().model) continue;
       if (this.scheduleBusy.has(agent.id)) continue;
       this.scheduleBusy.add(agent.id);
       operations.push(this.serial.run(agent.id, async () => {
         if (this.closing || this.transitioning || !this.store.agent(agent.id).desired) return;
         const { room_id: _, ...identity } = this.scope(this.store.agent(agent.id), "");
-        for (const schedule of this.schedules.dueForIdentity(identity).filter((job) => job.kind === "briefing")) {
+        for (const schedule of this.schedules.dueForIdentity(identity).filter((job) => job.action === "agent")) {
           if (this.closing || this.transitioning) break;
           try { await this.validate(agent.id, schedule.room_id); }
           catch { this.schedules.hold(schedule, schedule.id, "This conversation is no longer an eligible owner direct message."); continue; }
           if (this.closing || this.transitioning) break;
           if (!this.currentScope(schedule)) continue;
-          const claim = this.schedules.claim(schedule.id, schedule);
+          const claim = this.schedules.claim(schedule.id, schedule, schedule.version);
           if (claim) await this.deliverScheduled(claim);
         }
         if (!this.closing && !this.transitioning) await this.flush(agent.id);
@@ -701,7 +704,6 @@ export class Manager {
     const run: Processing = {
       room_id: job.room_id, event_id: `scheduled:${claim.run_id}`, controller: new AbortController(),
     };
-    let stopFeedback: (() => Promise<void>) | undefined;
     try {
       if (this.closing || this.transitioning || !this.currentScope(job)) throw new AppError(409, "The scheduled operation was stopped because its routing changed.");
       // Scheduled tasks keep the route of the owner's durable request, including across restarts.
@@ -710,36 +712,43 @@ export class Manager {
         .get(job.agent_id, job.room_id, claim.source_event_id);
       run.thread = threadReply(typeof source?.root === "string" ? source.root : undefined, claim.source_event_id);
       if (run.thread) run.initialContext = threadContext(source?.body);
-      let result: RuntimeReply;
-      if (job.kind === "reminder") {
-        const late = (this.options.now?.() ?? Date.now()) - claim.occurrence_at > 60_000;
-        result = { text: `${late ? "Delayed reminder" : "Reminder"}: ${job.text}`, images: [] };
-      } else {
-        this.requireBriefingSearch();
-        stopFeedback = this.beginProcessing(job.agent_id, run);
-        const prompt = `Prepare the daily briefing explicitly subscribed to by the owner. Current time: ${new Date(this.options.now?.() ?? Date.now()).toISOString()}. Owner timezone: ${job.time_zone}. Request: ${JSON.stringify(job.text)}. Use live web tools for current information and include source names and HTTPS URLs. Use native search_query to locate sources, even when weather or financial tools are also useful. If current information cannot be verified, explain the failure; never invent current facts. Do not create, cancel, or modify schedules. Reply only with the briefing.`;
-        result = await this.runtimes.active.run(this.runtimeAgent(this.store.agent(job.agent_id), run, false), this.store.settings(), prompt);
-        if (!result.usedWebSearch || !result.text.trim()) throw new AppError(400, "Live sources could not be verified. This briefing is paused; cancel and recreate it after reconnecting native web search.");
+      let result: TaskResult | undefined;
+      if (job.action === "agent") {
+        if (job.source === "web") this.requireWebSearch();
+        const stopFeedback = this.beginProcessing(job.agent_id, run);
+        try {
+          const reply = await this.codex.run(this.runtimeAgent(this.store.agent(job.agent_id), run, job),
+            this.store.settings(), taskPrompt(job, this.options.now?.() ?? Date.now()));
+          run.controller.signal.throwIfAborted();
+          result = readTaskResult(job, reply);
+        } finally {
+          await stopFeedback();
+          // Let a cancellation admitted during this check invalidate the lease before
+          // either a result or a failure notice commits. Model turns remain serialized.
+          if (!run.controller.signal.aborted && this.store.pending(job.agent_id).some((item) => item.room_id === job.room_id))
+            await this.process(job.agent_id);
+        }
       }
-      await stopFeedback?.();
       run.controller.signal.throwIfAborted();
       await this.validate(job.agent_id, job.room_id);
       if (this.closing || this.transitioning || !this.currentScope(job)) throw new AppError(409, "The scheduled operation was stopped because its routing changed.");
-      this.schedules.complete(claim, (txn) => this.queueReply(job.agent_id, job.room_id, result, { thread: run.thread, prefix: txn, schedule: job }));
+      this.schedules.complete(claim, (txn, text) => this.queueReply(job.agent_id, job.room_id,
+        { text, images: [] }, { thread: run.thread, prefix: txn, schedule: job }), result);
     } catch (error) {
-      await stopFeedback?.();
-      const message = this.error(error).slice(0, 800);
-      if (job.kind === "reminder") {
+      const message = run.controller.signal.aborted
+        ? "The check was interrupted. Ask to reschedule the task."
+        : this.error(error).slice(0, 800);
+      if (job.action === "message") {
         // No outbox item was committed, so retrying this immutable reminder is safe.
         this.schedules.returnReminder(claim);
         return;
       }
       this.store.transaction(() => {
         if (this.schedules.fail(claim, message) && !this.closing && this.currentScope(job))
-          this.queueNotice(job.agent_id, job.room_id, `${claim.run_id}:failed`, `Scheduled ${job.kind} paused: ${message}`, run.thread);
+          this.queueReply(job.agent_id, job.room_id, { text: `Task ${job.id} paused. ${message}`, images: [] },
+            { thread: run.thread, prefix: claim.txn_id, schedule: job });
       });
     } finally {
-      await stopFeedback?.();
       await run.stopping;
     }
   }
@@ -764,8 +773,10 @@ export class Manager {
         started = true;
         run = {
           room_id: item.room_id, event_id: item.event_id, controller: new AbortController(),
+          hasAttachment: !!(e.media || e.document),
           thread, initialContext: thread ? threadContext(e.thread_root_body) : undefined,
         };
+        if (!this.store.settings().model) throw new AppError(400, "Configure a default model in Settings first.");
         stopFeedback = this.beginProcessing(id, run);
         let input = e.body;
         if (e.document) {
@@ -793,7 +804,7 @@ export class Manager {
           }
         }
         run.controller.signal.throwIfAborted();
-        const result = await this.runtimes.active.run(
+        const result = await this.codex.run(
           this.runtimeAgent(a, run),
           this.store.settings(),
           input,
@@ -817,7 +828,7 @@ export class Manager {
         await this.flush(id);
       } catch (e) {
         await stopFeedback?.();
-        const message = run?.controller.signal.aborted ? "Reply cancelled. Previously saved schedules are unchanged." : this.error(e);
+        const message = run?.controller.signal.aborted ? "Reply cancelled. Previously saved tasks are unchanged." : this.error(e);
         if (started) this.store.transaction(() => {
           this.store.mark(id, item.event_id, "failed");
           if (!this.closing) this.queueNotice(id, item.room_id, `${item.event_id}:failed`, message, run?.thread);
@@ -840,13 +851,15 @@ export class Manager {
     return this.deliverySerial.run(id, () => this.flushCurrent(id));
   }
   private async flushCurrent(id: string) {
-    const hadPending = this.store.outbox(id).length > 0;
-    for (const out of this.store.outbox(id)) {
+    const pending = this.store.outbox(id);
+    for (const out of pending) {
       try {
         const p = JSON.parse(out.payload);
-        if (p.schedule_scope && !this.currentScope(p.schedule_scope)) { this.store.sent(out.id); continue; }
+        if (!this.store.agent(id).desired) return false;
+        if (p.schedule_scope && !this.deliverable(id, out.room_id, p.schedule_scope)) { this.store.sent(out.id); continue; }
         await this.validate(id, out.room_id);
-        if (p.schedule_scope && !this.currentScope(p.schedule_scope)) { this.store.sent(out.id); continue; }
+        if (!this.store.agent(id).desired) return false;
+        if (p.schedule_scope && !this.deliverable(id, out.room_id, p.schedule_scope)) { this.store.sent(out.id); continue; }
         await this.gateway.request(p.media ? "send_media" : p.file ? "send_file" : "send_message", {
           agent_id: id,
           room_id: out.room_id,
@@ -857,15 +870,13 @@ export class Manager {
         });
         this.store.sent(out.id);
       } catch (e) {
-        this.store.status(
-          id,
-          "Error",
-          `Reply delivery pending: ${this.error(e)}`,
-        );
+        const prior = this.store.agent(id).error;
+        if (!prior || prior.startsWith("Reply delivery pending:"))
+          this.store.status(id, "Error", `Reply delivery pending: ${this.error(e)}`);
         return false;
       }
     }
-    if (hadPending && this.store.agent(id).error?.startsWith("Reply delivery pending:")) this.store.status(id, "Running");
+    if (pending.length && this.store.agent(id).error?.startsWith("Reply delivery pending:")) this.store.status(id, "Running");
     return true;
   }
   async proactive(id: string, body: any) {
@@ -908,7 +919,7 @@ export class Manager {
     clearInterval(this.retryTimer);
     clearInterval(this.scheduleTimer);
     for (const run of this.processing.values()) run.controller.abort();
-    await this.runtimes.close();
+    await this.codex.close();
     await this.settingsSerial.drain();
     await this.serial.drain();
     await Promise.allSettled([...this.scheduledOperations]);
@@ -923,67 +934,41 @@ export class Manager {
     const old = this.store.settings();
     if (old.version !== next.version)
       throw new AppError(409, "Settings changed in another browser. Reload before saving.");
-    const selected = runtimeId(next.runtime), target = this.runtimes.get(selected);
     try {
-      await target.initialize();
-      const selection = await target.selection(next);
-      next = { ...next, runtime: selected, thinking_level: selection.thinking_level };
-      await target.validate(next);
+      const selection = await this.codex.selection(next);
+      next = { ...next, thinking_level: selection.thinking_level };
+      await this.codex.validate(next);
     } catch (error) {
-      throw new AppError(error instanceof AppError ? error.status : 400, target.sanitizeError(this.pi.sanitizeError(error)));
+      throw new AppError(error instanceof AppError ? error.status : 400, this.error(error));
     }
     if (this.closing) throw new AppError(503, "The service is shutting down.");
-    const changedRuntime = selected !== this.runtimes.selected;
-    const changedServer = next.homeserver !== old.homeserver;
-    if (!changedRuntime && !changedServer) return this.store.saveSettings(next);
+    if (next.homeserver === old.homeserver) {
+      const saved = this.store.saveSettings(next);
+      if (!old.model) await this.refreshRuntimeAgents();
+      return saved;
+    }
 
     this.transitioning = true;
     let resume!: () => void;
     this.transitionDone = new Promise<void>((resolve) => { resume = resolve; });
-    const previous = this.runtimes.active;
-    let previousDeactivated = false;
     let timer: NodeJS.Timeout | undefined;
     try {
-      const drained = Promise.all([this.serial.drain(), this.deliverySerial.drain()]);
+      const drained = Promise.all([this.serial.drain(), this.deliverySerial.drain(), ...this.scheduledOperations]);
       const finished = await Promise.race([
         drained.then(() => true),
         new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), drainTimeoutMs); }),
       ]);
-      clearTimeout(timer);
       if (!finished) {
-        // Cancel without replaying an execution whose outcome may be unknown.
-        previousDeactivated = true;
-        await previous.deactivate();
+        await this.codex.deactivate();
         await drained;
       }
       if (this.closing) throw new AppError(503, "The service is shutting down.");
-      if (changedRuntime)
-        for (const a of this.store.agents().filter((a) => a.desired))
-          await target.initializeAgent(this.runtimeAgent(a), next);
-      if (changedRuntime && !previousDeactivated) {
-        previousDeactivated = true;
-        await previous.deactivate();
-      }
       const result = this.store.saveSettings(next);
-      this.runtimes.selected = selected;
-      // Keep old-server work isolated before any queued execution or delivery resumes.
-      if (changedServer) await this.reconnectAll();
-      for (const a of this.store.agents().filter((a) => a.desired))
-        if (this.matrixConnected.has(a.id)) this.store.status(a.id, "Running");
+      // Isolate old-server work before any queued execution or delivery resumes.
+      await this.reconnectAll();
       return result;
     } catch (error) {
-      await target.deactivate().catch(() => {});
-      if (previousDeactivated && !this.closing) {
-        for (const a of this.store.agents().filter((a) => a.desired)) {
-          try {
-            await previous.initializeAgent(this.runtimeAgent(a), old);
-            this.store.status(a.id, "Running");
-          } catch (restoreError) {
-            this.store.status(a.id, "Error", this.error(restoreError));
-          }
-        }
-      }
-      throw new AppError(400, target.sanitizeError(this.pi.sanitizeError(error)));
+      throw new AppError(error instanceof AppError ? error.status : 400, this.error(error));
     } finally {
       clearTimeout(timer);
       this.transitioning = false;

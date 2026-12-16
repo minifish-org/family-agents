@@ -8,6 +8,7 @@ const inputs = [
   ".gitignore",
   "AGENTS.md",
   "LICENSE",
+  "PLAN.md",
   "README.md",
   "VALIDATION.md",
   "Makefile",

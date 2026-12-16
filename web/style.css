@@ -487,28 +487,13 @@ footer {
   margin-bottom: 16px;
 }
 .settings-form > .actions {
-  margin-top: 25px;
+  margin-block: 25px;
 }
-.settings-form > .panel > label {
-  margin-top: 2px;
+.connection-actions + label {
+  margin-top: 16px;
 }
-.navigation-row {
-  width: 100%;
-  justify-content: space-between;
-  color: #526b90;
-  background: white;
-  border: 1px solid #d9e2ef;
-  font-weight: 500;
-  padding: 11px 14px;
-  font-size: 14px;
-}
-.navigation-row:hover {
-  background: #f6f9ff;
-  border-color: #b5c9e9;
-}
-.navigation-row > span {
-  font-size: 23px;
-  line-height: 1;
+.settings-form > .panel > .thinking-level {
+  margin-top: 18px;
 }
 .sr-only {
   position: absolute;
@@ -621,53 +606,13 @@ dialog::backdrop {
 .delete-confirm .actions {
   margin-top: 16px;
 }
-.provider-list {
-  margin-top: 18px;
-  max-height: 420px;
-  overflow: auto;
-  scrollbar-gutter: stable;
-}
-.provider-card {
-  padding: 17px 0;
-  border-top: 1px solid #edf0f7;
-}
-.provider-card:first-child {
-  border-top: 0;
-  padding-top: 0;
-}
-.provider-card:last-child {
-  padding-bottom: 0;
-}
-.provider-heading {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-.provider-heading .hint {
-  margin-top: 2px;
-  font-size: 11px;
-}
-.auth-status {
-  font-size: 10px;
-  color: #8b97aa;
-  background: #f1f4f8;
-  border-radius: 5px;
-  padding: 3px 7px;
-  flex-shrink: 0;
-  margin-top: 2px;
-}
-.auth-status.connected {
-  background: #edf8f2;
-  color: #3c8864;
-}
-.provider-actions {
+.connection-actions {
   display: flex;
   gap: 7px;
   flex-wrap: wrap;
   margin-top: 12px;
 }
-.provider-actions .text-button {
+.connection-actions .text-button {
   padding: 8px;
 }
 .codex-key {
@@ -687,67 +632,9 @@ dialog::backdrop {
   font-size: 12px;
   margin-top: 12px;
 }
-.oauth-flow form > button {
-  margin-top: 9px;
-}
 .oauth-flow > .text-button {
   display: block;
   margin-top: 12px;
-}
-details {
-  border: 1px solid #e3e9f2;
-  border-radius: 9px;
-  margin: 18px 0 23px;
-}
-summary {
-  padding: 12px 14px;
-  font-size: 13px;
-  font-weight: 550;
-  cursor: pointer;
-  color: #526b90;
-}
-.provider-advanced {
-  border: 0;
-  margin: 0;
-}
-.provider-advanced > summary {
-  padding: 0;
-  font-size: 14px;
-  font-weight: 600;
-}
-.provider-advanced[open] > summary {
-  margin-bottom: 15px;
-}
-.custom-provider {
-  padding: 3px 14px 15px;
-}
-.custom-provider label {
-  font-size: 12px;
-}
-.custom-provider label + label {
-  margin-top: 13px;
-}
-.custom-provider input {
-  padding: 10px 11px;
-  font-size: 12px;
-}
-.custom-provider > button {
-  margin-top: 15px;
-}
-.json-editor {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.6;
-  tab-size: 2;
-  white-space: pre;
-  min-height: 320px;
-}
-.search-label {
-  font-size: 12px;
-}
-.search-label input {
-  font-size: 13px;
-  padding: 10px 12px;
 }
 @media (min-width: 1000px) {
   main {
@@ -851,24 +738,7 @@ summary {
   .lifecycle .small {
     padding: 7px 10px;
   }
-  .provider-heading {
-    gap: 6px;
-  }
-  .provider-heading h3 {
-    font-size: 13px;
-  }
-  .auth-status {
-    font-size: 9px;
-    max-width: 47%;
-    overflow-wrap: anywhere;
-  }
-  .provider-list {
-    max-height: 470px;
-  }
-  .provider-actions .small {
-    font-size: 11px;
-  }
-  .json-editor {
+  .connection-actions .small {
     font-size: 11px;
   }
   .actions > button {

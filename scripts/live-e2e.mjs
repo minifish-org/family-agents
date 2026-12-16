@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
+import { DatabaseSync } from "node:sqlite";
 import {
   readFileSync,
   writeFileSync,
@@ -19,9 +19,9 @@ if (!recovery)
   throw new Error(
     "Set LIVE_RECOVERY_DIR to the private directory containing probe-owner.json, probe-agent.json, and probe-outsider.json.",
   );
-const { LIVE_API: base, LIVE_DATA_DIR: data, LIVE_CONTAINER: container, LIVE_FIXTURE_HOST: fixtureHost } = process.env;
-if (!base || !data || !container || !fixtureHost)
-  throw new Error("Set LIVE_API, LIVE_DATA_DIR, LIVE_CONTAINER and LIVE_FIXTURE_HOST for an isolated test deployment.");
+const { LIVE_API: base, LIVE_DATA_DIR: data, LIVE_CONTAINER: container } = process.env;
+if (!base || !data || !container)
+  throw new Error("Set LIVE_API, LIVE_DATA_DIR and LIVE_CONTAINER for an isolated test deployment.");
 const binary = join(root, "gateway", "target", "release", "matrix-probe");
 const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
@@ -150,15 +150,11 @@ function device(id) {
     readFileSync(join(data, "matrix", id, "session.json"), "utf8"),
   ).session.device_id;
 }
-function userTurns(id) {
-  const dir = join(data, "agents", id, "sessions");
-  return readdirSync(dir)
-    .filter((name) => name.endsWith(".jsonl"))
-    .flatMap((name) => readFileSync(join(dir, name), "utf8").trim().split("\n"))
-    .map((line) => JSON.parse(line))
-    .filter(
-      (entry) => entry.type === "message" && entry.message?.role === "user",
-    ).length;
+function admittedMessages(id) {
+  const db = new DatabaseSync(join(data, "application.sqlite"), { readOnly: true });
+  try {
+    return db.prepare("SELECT count(*) AS count FROM inbox WHERE agent_id=?").get(id).count;
+  } finally { db.close(); }
 }
 function sidecar() {
   const processes = execFileSync("sudo", ["-n", "docker", "top", container, "-eo", "pid,args"], { encoding: "utf8" })
@@ -187,8 +183,8 @@ async function waitRunning(id) {
   }, "Agent did not become Running.");
 }
 
-let owner, outsider, person, agent, room, outsiderRoom, groupRoom, server;
-let originalSettings, originalConfig, originalProfile;
+let owner, outsider, person, agent, room, outsiderRoom, groupRoom;
+let originalProfile;
 let failure;
 try {
   await until(async () => {
@@ -198,7 +194,7 @@ try {
       health.agents.every((agent) => agent.status === "Running")
     );
   }, "Main application not ready.");
-  originalSettings = await api("/settings");
+  assert.equal((await api("/health")).runtime, "codex");
   originalProfile = await profile();
   owner = new Probe(join(recovery, "probe-owner.json"));
   outsider = new Probe(join(recovery, "probe-outsider.json"));
@@ -218,7 +214,7 @@ try {
       person_id: person.id,
       matrix_id: botConfig.matrix_id,
       password: botConfig.password,
-      display_name: "Family Agents V2 validation",
+      display_name: "Family Agents validation",
       avatar: null,
       instructions:
         "You are a validation assistant. Follow the owner request concisely. Remember information across messages.",
@@ -246,7 +242,7 @@ try {
       result.members.length === 2
     );
   }, "Agent did not join owner direct conversation.");
-  const token = "V2-" + randomUUID();
+  const token = "Codex-" + randomUUID();
   let offset = owner.events.length;
   const sent = await owner.request("send_message", {
     room_id: room,
@@ -260,7 +256,7 @@ try {
     (event) => event.body.includes("STORED"),
   );
   assert.equal(first.encrypted, true);
-  record("Encrypted owner DM through real Pi provider");
+  record("Encrypted owner DM through Codex");
   console.log(JSON.stringify({ phase: "main-service-restart" }));
   execFileSync("sudo", ["-n", "docker", "restart", "--timeout", "35", "--", container]);
   await sleep(1500);
@@ -287,11 +283,10 @@ try {
   );
   assert.equal(restored.encrypted, true);
   record(
-    "Persistent Pi context and Matrix device continuity after service restart",
+    "Persistent Codex context and Matrix device continuity after service restart",
   );
-  originalConfig = await api("/providers/config");
 
-  const beforeNegatives = userTurns(agent.id);
+  const beforeNegatives = admittedMessages(agent.id);
   ({ room_id: outsiderRoom } = await outsider.request("create_dm", {
     invite: [botConfig.matrix_id],
   }));
@@ -321,7 +316,7 @@ try {
     text: "This conversation now has a third participant. Reply GROUP-UNSAFE.",
   });
   await sleep(7000);
-  assert.equal(userTurns(agent.id), beforeNegatives);
+  assert.equal(admittedMessages(agent.id), beforeNegatives);
   assert.equal(
     owner.events
       .slice(negativeOffset)
@@ -332,7 +327,7 @@ try {
     false,
   );
   record(
-    "Unauthorized sender and group membership ignored without Pi execution",
+    "Unauthorized sender and group membership ignored before inbox admission",
   );
   await until(
     () =>
@@ -350,7 +345,7 @@ try {
 
   const oldName = originalProfile.displayname ?? botConfig.matrix_id;
   agent = await api("/agents/" + agent.id);
-  const newName = "V2 validation " + randomUUID().slice(0, 8);
+  const newName = "Codex validation " + randomUUID().slice(0, 8);
   agent = await api("/agents/" + agent.id, "PUT", {
     version: agent.version,
     matrix_id: agent.matrix_id,
@@ -379,121 +374,18 @@ try {
     "Blank-password edit preserves credentials; Matrix name and avatar upload/clear synchronize",
   );
 
-  const requests = [];
-  server = createServer(async (request, response) => {
-    const chunks = [];
-    for await (const chunk of request) chunks.push(Buffer.from(chunk));
-    const body = JSON.parse(Buffer.concat(chunks).toString());
-    requests.push(body);
-    const last = body.messages.at(-1);
-    const forward =
-      last.role === "user" &&
-      JSON.stringify(last.content).includes("image_url");
-    const delta = forward
-      ? {
-          role: "assistant",
-          tool_calls: [
-            {
-              index: 0,
-              id: "call-live-forward",
-              type: "function",
-              function: {
-                name: "send_image",
-                arguments: '{"attachment_index":0}',
-              },
-            },
-          ],
-        }
-      : { role: "assistant", content: "Live vision fixture response." };
-    const event = {
-      id: "fixture-" + requests.length,
-      object: "chat.completion.chunk",
-      created: 1,
-      model: "vision-fixture",
-      choices: [{ index: 0, delta, finish_reason: null }],
-    };
-    response.writeHead(200, { "Content-Type": "text/event-stream" });
-    response.write("data: " + JSON.stringify(event) + "\n\n");
-    event.choices = [
-      { index: 0, delta: {}, finish_reason: forward ? "tool_calls" : "stop" },
-    ];
-    event.usage = {
-      prompt_tokens: 20,
-      completion_tokens: 10,
-      total_tokens: 30,
-    };
-    response.end("data: " + JSON.stringify(event) + "\n\ndata: [DONE]\n\n");
-  });
-  await new Promise((resolve) => server.listen(0, fixtureHost, resolve));
-  const port = server.address().port;
-  const config = structuredClone(originalConfig.config);
-  config.providers["live-vision-fixture"] = {
-    baseUrl: `http://${fixtureHost}:${port}/v1`,
-    apiKey: "local-fixture-key",
-    api: "openai-completions",
-    authHeader: true,
-    models: [
-      {
-        id: "vision-fixture",
-        name: "Live vision fixture",
-        reasoning: true,
-        thinkingLevelMap: {
-          minimal: null,
-          medium: null,
-          xhigh: null,
-          max: "maximum",
-        },
-        input: ["text", "image"],
-        contextWindow: 128000,
-        maxTokens: 4096,
-        compat: { maxTokensField: "max_tokens", supportsStore: false },
-      },
-      {
-        id: "without-max",
-        name: "No Max fixture",
-        reasoning: true,
-        thinkingLevelMap: { xhigh: null, max: null },
-        input: ["text"],
-        contextWindow: 128000,
-        maxTokens: 4096,
-      },
-    ],
-  };
-  await api("/providers/config", "PUT", {
-    config,
-    version: originalConfig.version,
-  });
-  const supported = await api("/model-selection", "POST", {
-    provider: "live-vision-fixture",
-    model: "vision-fixture",
-    thinking_level: "max",
-  });
-  assert.ok(supported.thinking_levels.includes("max"));
-  assert.equal(supported.thinking_level, "max");
-  const clamped = await api("/model-selection", "POST", {
-    provider: "live-vision-fixture",
-    model: "without-max",
-    thinking_level: "max",
-  });
-  assert.ok(!clamped.thinking_levels.includes("max"));
-  assert.equal(clamped.thinking_level, "high");
   const settings = await api("/settings");
-  await api("/settings", "PUT", {
-    ...settings,
-    provider: "live-vision-fixture",
-    model: "vision-fixture",
-    thinking_level: "max",
-  });
-  await api("/settings", "PUT", { ...settings, thinking_level: "off" }, 409);
-  record(
-    "Native custom provider, dynamic Max support, model clamping and stale settings conflict",
-  );
+  const supported = await api("/model-selection", "POST", settings);
+  assert.ok(!supported.thinking_levels.length || supported.thinking_levels.includes(supported.thinking_level));
+  await api("/settings", "PUT", { ...settings, version: settings.version - 1 }, 409);
+  record("Codex model selection and stale settings conflict");
+
   offset = owner.events.length;
   const imageSent = await owner.request("send_image", {
     room_id: room,
     data: png,
     mime_type: "image/png",
-    text: "Please forward this image back to me.",
+    text: "Use send_image to return this exact image without modification.",
   });
   assert.equal(imageSent.encrypted, true);
   const returned = await owner.message(
@@ -510,17 +402,9 @@ try {
       .digest("hex"),
     createHash("sha256").update(Buffer.from(png, "base64")).digest("hex"),
   );
-  assert.ok(
-    requests.some((request) =>
-      JSON.stringify(request.messages).includes("image_url"),
-    ),
-  );
-  assert.equal(requests.at(-1).reasoning_effort, "maximum");
-  record(
-    "Encrypted image input reaches Pi; safe tool returns byte-identical encrypted image",
-  );
+  record("The Codex image tool returns the original encrypted attachment");
 
-  const beforeCrashTurns = userTurns(agent.id),
+  const beforeCrashTurns = admittedMessages(agent.id),
     beforeCrashDevice = device(agent.id),
     oldSidecar = sidecar();
   process.kill(oldSidecar, "SIGKILL");
@@ -534,17 +418,17 @@ try {
     );
   }, "Matrix Gateway did not recover.");
   assert.equal(device(agent.id), beforeCrashDevice);
-  assert.equal(userTurns(agent.id), beforeCrashTurns);
+  assert.equal(admittedMessages(agent.id), beforeCrashTurns);
   offset = owner.events.length;
   await owner.request("send_message", {
     room_id: room,
-    text: "Gateway recovery validation.",
+    text: "Confirm gateway recovery by replying with exactly RECOVERED.",
   });
   await owner.message(room, botConfig.matrix_id, offset, (event) =>
-    event.body.includes("Live vision fixture response."),
+    event.body.includes("RECOVERED"),
   );
   record(
-    "Gateway crash supervision restores both accounts without duplicate Pi turns",
+    "Gateway crash supervision restores both accounts without duplicate inbox messages",
   );
 
   agent = await api("/agents/" + agent.id);
@@ -595,32 +479,6 @@ try {
   console.error(JSON.stringify({ status: "failed", message: error.message }));
 } finally {
   const cleanup = [];
-  if (originalConfig) {
-    try {
-      const current = await api("/providers/config");
-      await api("/providers/config", "PUT", {
-        config: originalConfig.config,
-        version: current.version,
-      });
-      cleanup.push("Original provider configuration restored");
-    } catch (error) {
-      cleanup.push("Provider restore failed: " + error.message);
-      failure ??= error;
-    }
-  }
-  if (originalSettings) {
-    try {
-      const current = await api("/settings");
-      await api("/settings", "PUT", {
-        ...originalSettings,
-        version: current.version,
-      });
-      cleanup.push("Original global settings restored");
-    } catch (error) {
-      cleanup.push("Settings restore failed: " + error.message);
-      failure ??= error;
-    }
-  }
   if (agent) {
     try {
       const current = await api("/agents/" + agent.id);
@@ -650,10 +508,6 @@ try {
           await probe.request("leave", { room_id: roomId });
         } catch {}
   await Promise.allSettled([owner?.close(), outsider?.close()]);
-  if (server) {
-    server.closeAllConnections();
-    await new Promise((resolve) => server.close(resolve));
-  }
   const report = {
     completed_at: new Date().toISOString(),
     status: failure ? "failed" : "passed",

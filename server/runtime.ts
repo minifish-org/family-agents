@@ -1,7 +1,5 @@
 /** Application-facing runtime behavior. Native SDK/protocol objects stay in adapters. */
-export type RuntimeId = "pi" | "codex";
 export interface RuntimeDefaults {
-  provider: string;
   model: string;
   thinking_level: string;
 }
@@ -12,6 +10,8 @@ export interface RuntimeAgent {
   /** Earlier root text supplied as background for a new conversation's first turn. */
   initialContext?: string;
   instructions?: string;
+  /** Present only for a scheduled model check. */
+  taskSource?: "web" | "owner";
   tools?: RuntimeTools;
 }
 export interface RuntimeToolDefinition {
@@ -33,6 +33,8 @@ export interface RuntimeToolResult {
 export interface RuntimeTools {
   /** Current application guidance, separate from the Agent's persistent instructions. */
   instructions?: string;
+  /** The trusted adapter has exposed external content during this turn. */
+  onRetrieval?(): void;
   definitions: RuntimeToolDefinition[];
   execute(name: string, args: unknown, context: { callId: string; signal: AbortSignal }): Promise<RuntimeToolResult>;
 }
@@ -47,9 +49,10 @@ export interface RuntimeReply {
   images: RuntimeImage[];
   files?: RuntimeFile[];
   usedWebSearch?: boolean;
+  /** Direct source URLs reported by the current turn's completed native searches. */
+  webSources?: string[];
 }
 export interface RuntimeModel {
-  provider: string;
   id: string;
   name: string;
   thinking_levels: readonly string[];

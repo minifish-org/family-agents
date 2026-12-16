@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { Manager } from "./manager.js";
-import { RuntimeManager } from "./runtime-manager.js";
 import { Store } from "./store.js";
 import type { AgentRuntime, RuntimeAgent, RuntimeReply } from "./runtime.js";
 
@@ -19,7 +18,7 @@ function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "family-manager-feedback-"));
   const store = new Store(directory), owner = store.addPerson("@owner:example.org", "Owner");
   store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('a',?,'@bot:example.org','Bot','Running')").run(owner.id);
-  store.saveSettings({ ...store.settings(), homeserver: "https://matrix.example.org", provider: "fixture", model: "fixture-model" });
+  store.saveSettings({ ...store.settings(), homeserver: "https://matrix.example.org", model: "fixture-model" });
   const calls = { runs: 0, stops: 0 };
   const sanitizeError = (value: unknown) => (value instanceof Error ? value.message : String(value)).replaceAll("fixture-private-key", "[redacted]");
   const adapter: AgentRuntime = {
@@ -40,9 +39,7 @@ function fixture() {
       return { is_direct: true, encrypted: true, members: [owner.matrix_id, "@bot:example.org"] };
     },
   });
-  const other: AgentRuntime = { ...adapter, close: async () => {} };
-  const manager = new Manager(store, { ready: Promise.resolve(), sanitizeError } as any, gateway as any,
-    new RuntimeManager({ pi: adapter, codex: other }));
+  const manager = new Manager(store, gateway as any, adapter as any);
   const event = (event_id = "$one", body = "Please help") => ({
     agent_id: "a", event_id, room_id: "!dm:example.org", sender: owner.matrix_id, body,
     is_direct: true, members: [owner.matrix_id, "@bot:example.org"],

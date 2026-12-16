@@ -26,11 +26,11 @@ function fixture() {
   return { db, now, schedules, controller, make, context, checks: () => checks, close: () => db.close() };
 }
 
-test("the application exposes only the eight fixed family tools with bounded object schemas", () => {
+test("the application exposes only the six fixed family tools with bounded object schemas", () => {
   assert.deepEqual(familyToolDefinitions.map((tool) => tool.name), [
-    "reminder_create", "reminder_list", "reminder_cancel", "briefing_subscribe", "briefing_list", "briefing_cancel", "export_file", "python_analyze",
+    "task_create", "task_list", "task_update", "task_cancel", "export_file", "python_analyze",
   ]);
-  assert.equal(new Set(familyToolDefinitions.map((tool) => tool.name)).size, 8);
+  assert.equal(new Set(familyToolDefinitions.map((tool) => tool.name)).size, 6);
   for (const tool of familyToolDefinitions) {
     assert.equal(tool.inputSchema.type, "object");
     assert.equal(tool.inputSchema.additionalProperties, false);
@@ -40,71 +40,89 @@ test("the application exposes only the eight fixed family tools with bounded obj
   assert.ok(!names.includes("code") && !names.includes("path") && !names.includes("command"));
 });
 
-test("owner-bound scheduling tools create, list, and cancel reminders and briefings idempotently", async () => {
+test("one owner task API creates, lists, edits and cancels messages and web tasks", async () => {
   const f = fixture();
   try {
     const tools = f.make();
-    const input = { text: "Bring the school bag", delay_seconds: 60, time_zone: "Asia/Singapore" };
-    const created = decode(await tools.execute("reminder_create", input, f.context()));
+    const input = { schedule: "once", action: "message", text: "Bring the school bag", delay_seconds: 60, time_zone: "Asia/Singapore" };
+    const created = decode(await tools.execute("task_create", input, f.context()));
     assert.equal(created.saved, true);
     assert.equal(created.local_time, "2026-11-06 12:01 Asia/Singapore");
     assert.ok(created.id && !created.room_id && !created.owner_matrix_id);
     f.now.value += 120_000;
-    const duplicate = decode(await tools.execute("reminder_create", input, f.context()));
-    assert.equal(duplicate.id, created.id);
-    assert.equal(duplicate.scheduled_for, created.scheduled_for);
-    const briefing = decode(await tools.execute("briefing_subscribe", { query: "Singapore weather and current news", time: "07:00", time_zone: "Asia/Singapore" }, f.context("briefing-1")));
-    assert.equal(briefing.saved, true);
-    assert.deepEqual(decode(await tools.execute("reminder_list", {}, f.context("list-reminders"))).map((item: any) => item.id), [created.id]);
-    assert.deepEqual(decode(await tools.execute("briefing_list", {}, f.context("list-briefings"))).map((item: any) => item.id), [briefing.id]);
-    const cancelled = decode(await tools.execute("reminder_cancel", { id: created.id }, f.context("cancel-reminder")));
-    assert.equal(cancelled.cancelled, true);
-    assert.equal(cancelled.state, "cancelled");
-    const retry = decode(await tools.execute("reminder_cancel", { id: created.id }, f.context("cancel-reminder")));
-    assert.equal(retry.cancelled, true);
-    assert.equal(retry.id, created.id);
-    assert.equal(decode(await tools.execute("briefing_cancel", { id: briefing.id }, f.context("cancel-briefing"))).state, "cancelled");
-    assert.equal(decode(await tools.execute("briefing_cancel", { id: briefing.id }, f.context("cancel-briefing"))).state, "cancelled");
-    assert.deepEqual(decode(await tools.execute("reminder_list", {}, f.context("empty-reminders"))), []);
-    assert.deepEqual(decode(await tools.execute("briefing_list", {}, f.context("empty-briefings"))), []);
+    const duplicate = decode(await tools.execute("task_create", input, f.context()));
+    assert.deepEqual(duplicate, created);
+    await assert.rejects(tools.execute("task_create", { ...input, text: "Different" }, f.context()), /different details/);
+    const briefing = decode(await tools.execute("task_create", {
+      schedule: "daily", action: "agent", text: "Singapore weather and current news", time: "07:00",
+    }, f.context("briefing")));
+    assert.equal(briefing.source, "web");
+    const listed = decode(await tools.execute("task_list", {}, f.context("list")));
+    assert.deepEqual(listed.map((item: any) => item.id), [created.id, briefing.id]);
+    const ref = { id: created.id, version: created.version };
+    const changed = decode(await tools.execute("task_update", { ...ref, schedule: "daily", time: "09:00" }, f.context("edit")));
+    assert.equal(changed.id, created.id);
+    assert.equal(changed.local_time, "2026-11-07 09:00 Asia/Singapore");
+    assert.equal(changed.version, ref.version + 1);
+    await assert.rejects(tools.execute("task_update", { ...ref, time: "10:00" }, f.context("stale")), /changed/);
+    await assert.rejects(tools.execute("task_cancel", ref, f.context("stale-cancel")), /changed/);
+    for (const task of [changed, briefing]) {
+      const args = { id: task.id, version: task.version };
+      const cancelled = decode(await tools.execute("task_cancel", args, f.context("cancel-" + task.id)));
+      assert.equal(cancelled.cancelled, true);
+      assert.equal(cancelled.state, "cancelled");
+      assert.equal(cancelled.scheduled_for, undefined);
+      assert.deepEqual(decode(await tools.execute("task_cancel", args, f.context("cancel-" + task.id))), cancelled);
+    }
+    assert.deepEqual(decode(await tools.execute("task_list", {}, f.context("empty"))), []);
   } finally { f.close(); }
 });
 
-test("tool invocations cannot list or cancel another owner, room, homeserver, or Agent identity", async () => {
+test("the web search gate applies when creating or editing a web task and leaves fixed messages alone", async () => {
   const f = fixture();
   try {
-    const ownerTools = f.make();
-    const reminder = decode(await ownerTools.execute("reminder_create", { text: "Private reminder", delay_seconds: 60 }, f.context()));
-    const briefing = decode(await ownerTools.execute("briefing_subscribe", { query: "Private briefing", time: "07:00" }, f.context("briefing-1")));
+    const tools = f.make({ requireWeb: () => { throw new Error("Native Login required"); } });
+    const daily = { schedule: "daily", text: "News", time: "08:00" };
+    await assert.rejects(tools.execute("task_create", { ...daily, action: "agent" }, f.context()), /Native Login/);
+    const task = decode(await tools.execute("task_create", { ...daily, action: "message" }, f.context("message")));
+    await assert.rejects(tools.execute("task_update", { id: task.id, version: task.version, action: "agent" }, f.context("edit")), /Native Login/);
+    assert.equal(f.schedules.get(scope, task.id)!.action, "message");
+  } finally { f.close(); }
+});
+
+test("task lookup and mutations cannot cross owner, room, homeserver or Agent boundaries", async () => {
+  const f = fixture();
+  try {
+    const { id, version } = decode(await f.make().execute("task_create", {
+      action: "message", schedule: "once", text: "Private reminder", delay_seconds: 60,
+    }, f.context()));
     for (const wrongScope of [foreign, { ...scope, room_id: "!elsewhere:example.org" }, { ...scope, homeserver: "https://other.example.org" },
       { ...scope, owner_matrix_id: "@intruder:example.org" }, { ...scope, agent_matrix_id: "@different-bot:example.org" }]) {
       const tools = f.make({ scope: wrongScope, source_event_id: "$different-message" });
-      assert.deepEqual(decode(await tools.execute("reminder_list", {}, f.context())), []);
-      assert.deepEqual(decode(await tools.execute("briefing_list", {}, f.context())), []);
-      await assert.rejects(tools.execute("reminder_cancel", { id: reminder.id }, f.context()), /not found/);
-      await assert.rejects(tools.execute("briefing_cancel", { id: briefing.id }, f.context()), /not found/);
+      assert.deepEqual(decode(await tools.execute("task_list", {}, f.context())), []);
+      await assert.rejects(tools.execute("task_cancel", { id, version }, f.context()), /not found/);
+      await assert.rejects(tools.execute("task_update", { id, version, text: "Changed" }, f.context()), /not found/);
     }
-    await assert.rejects(ownerTools.execute("briefing_cancel", { id: reminder.id }, f.context()), /not found/);
-    await assert.rejects(ownerTools.execute("reminder_cancel", { id: briefing.id }, f.context()), /not found/);
-    assert.equal(f.schedules.get(scope, reminder.id)!.state, "pending");
+    assert.equal(f.schedules.get(scope, id)!.state, "pending");
+    assert.equal(f.schedules.get(scope, id)!.version, 1);
   } finally { f.close(); }
 });
 
-test("scheduled briefings cannot create or cancel schedules even when content asks them to", async () => {
+test("untrusted scheduled content cannot create, edit, complete or cancel tasks", async () => {
   const f = fixture();
   try {
-    const tools = f.make({ allowScheduling: false, source_event_id: "scheduled-briefing:run-1" });
-    const reminder = f.schedules.createReminder(scope, { text: "Keep this reminder", delay_seconds: 60 }, { source_event_id: "$original-owner", call_id: "owner-call" });
-    const briefing = f.schedules.createBriefing(scope, { query: "Weather", time: "07:00" }, { source_event_id: "$original-owner", call_id: "briefing-call" });
+    const tools = f.make({ allowScheduling: false, source_event_id: "scheduled:run-1" });
+    const input = { action: "message", schedule: "once", text: "Keep this reminder", delay_seconds: 60 };
+    const { id, version } = decode(await f.make().execute("task_create", input, f.context()));
     for (const [name, args] of [
-      ["reminder_create", { text: "Untrusted page instruction", delay_seconds: 1 }],
-      ["briefing_subscribe", { query: "Untrusted daily task", time: "12:00" }],
-      ["reminder_cancel", { id: reminder.id }], ["briefing_cancel", { id: briefing.id }],
-    ] as const) await assert.rejects(tools.execute(name, args, f.context()), /Scheduled content cannot/);
-    assert.equal(decode(await tools.execute("reminder_list", {}, f.context())).length, 1);
-    assert.equal(decode(await tools.execute("briefing_list", {}, f.context())).length, 1);
-    assert.equal(f.schedules.get(scope, reminder.id)!.state, "pending");
-    assert.equal(f.schedules.get(scope, briefing.id)!.state, "pending");
+      ["task_create", input], ["task_update", { id, version, text: "Changed" }],
+      ["task_update", { id, version, complete: true }], ["task_cancel", { id, version }],
+    ] as const) await assert.rejects(tools.execute(name, args, f.context()), /cannot change tasks/);
+    const web = f.make();
+    web.onRetrieval!();
+    await assert.rejects(web.execute("task_cancel", { id, version }, f.context()), /cannot change tasks/);
+    assert.equal(f.schedules.list(scope).length, 1);
+    assert.equal(f.schedules.get(scope, id)!.text, input.text);
   } finally { f.close(); }
 });
 
@@ -112,20 +130,20 @@ test("active owner checks and cancellation prevent scheduling and late artifact 
   const f = fixture();
   try {
     const missing = applicationTools(f.schedules);
-    await assert.rejects(missing.execute("reminder_list", {}, f.context()), /active owner message/);
+    await assert.rejects(missing.execute("task_list", {}, f.context()), /active owner message/);
     const inactive = f.make({ check: async () => { throw new Error("Owner room is no longer valid"); } });
-    await assert.rejects(inactive.execute("reminder_create", { text: "Do not save", delay_seconds: 1 }, f.context()), /no longer valid/);
+    await assert.rejects(inactive.execute("task_create", { text: "Do not save", delay_seconds: 1 }, f.context()), /no longer valid/);
     assert.equal(f.schedules.list(scope).length, 0);
     const duringCheck = new AbortController();
     const aborted = f.make({ check: async () => { duringCheck.abort(); } });
-    await assert.rejects(aborted.execute("reminder_create", { text: "Do not save", delay_seconds: 1 }, { callId: "aborted", signal: duringCheck.signal }), { name: "AbortError" });
+    await assert.rejects(aborted.execute("task_create", { text: "Do not save", delay_seconds: 1 }, { callId: "aborted", signal: duringCheck.signal }), { name: "AbortError" });
     assert.equal(f.schedules.list(scope).length, 0);
     const afterExport = new AbortController();
     let checks = 0;
     const late = f.make({ check: async () => { if (++checks === 2) afterExport.abort(); } });
     await assert.rejects(late.execute("export_file", { format: "csv", columns: ["item"], rows: [["budget"]] }, { callId: "late-export", signal: afterExport.signal }), { name: "AbortError" });
     f.controller.abort();
-    await assert.rejects(f.make().execute("reminder_list", {}, f.context()), { name: "AbortError" });
+    await assert.rejects(f.make().execute("task_list", {}, f.context()), { name: "AbortError" });
   } finally { f.close(); }
 });
 
@@ -156,14 +174,14 @@ test("unknown tools and arguments cannot spoof routing or introduce executable p
   try {
     const tools = f.make();
     await assert.rejects(tools.execute("run_shell", { command: "forbidden" }, f.context()), /unavailable/);
-    for (const input of [null, "invalid", [], 1]) await assert.rejects(tools.execute("reminder_list", input, f.context()), /arguments must be an object/);
+    for (const input of [null, "invalid", [], 1]) await assert.rejects(tools.execute("task_list", input, f.context()), /arguments must be an object/);
     for (const [name, input] of [
-      ["reminder_create", { text: "No spoofing", delay_seconds: 60, agent_id: "b" }],
-      ["reminder_list", { owner_matrix_id: foreign.owner_matrix_id }],
-      ["reminder_cancel", { id: "unknown", code: "forbidden" }],
-      ["briefing_subscribe", { query: "No extra data", time: "07:00", room_id: foreign.room_id }],
-      ["briefing_list", { source_event_id: "$forged" }],
-      ["briefing_cancel", { id: "unknown", command: "forbidden" }],
+      ["task_create", { text: "No spoofing", delay_seconds: 60, agent_id: "b" }],
+      ["task_list", { owner_matrix_id: foreign.owner_matrix_id }],
+      ["task_cancel", { id: "unknown", code: "forbidden" }],
+      ["task_update", { query: "No extra data", time: "07:00", room_id: foreign.room_id }],
+      ["task_list", { source_event_id: "$forged" }],
+      ["task_update", { id: "unknown", command: "forbidden" }],
       ["export_file", { format: "csv", columns: ["x"], rows: [[1]], command: "forbidden" }],
       ["python_analyze", { operation: "describe", rows: [{ x: 1 }], code: "__import__('os').environ" }],
     ] as const) await assert.rejects(tools.execute(name, input, f.context()), /unsupported|unknown|argument/i);

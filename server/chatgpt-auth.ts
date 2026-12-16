@@ -58,7 +58,7 @@ type Options = {
   requestTimeoutMs?: number;
 };
 
-/** Public-client SIWC. Credentials belong to this app, independently of Pi and native Codex auth. */
+/** Public-client SIWC. Credentials belong to this app, independently of native Codex auth. */
 export class ChatGptAuth extends EventEmitter {
   private readonly path: string;
   private readonly hostId: string;

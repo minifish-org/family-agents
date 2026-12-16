@@ -113,7 +113,7 @@ class FakeAuthentication extends EventEmitter implements ChatGptAuthentication {
   async cancel() { if (this.state?.status === "pending") this.state = {...this.state, status: "cancelled"}; }
   async close() { await this.cancel(); }
 }
-const defaults = { provider: "codex", model: "codex-model", thinking_level: "ultra" };
+const defaults = { model: "codex-model", thinking_level: "ultra" };
 const generatedPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 function fixture(options: { turnTimeoutMs?: number; interruptTimeoutMs?: number; loginTimeoutMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "family-codex-runtime-"));
@@ -201,10 +201,10 @@ test("a reply bounds generated-image count without dropping earlier valid images
   } finally { await f.close(); }
 });
 
-test("Codex models and reasoning levels use native metadata without Pi assumptions", async () => {
+test("Codex models and reasoning levels use native metadata", async () => {
   const f = fixture();
   try {
-    assert.deepEqual(await f.runtime.models(), [{ provider: "codex", id: "codex-model", name: "Codex Model", thinking_levels: ["low", "ultra"], available: true }]);
+    assert.deepEqual(await f.runtime.models(), [{ id: "codex-model", name: "Codex Model", thinking_levels: ["low", "ultra"], available: true }]);
     assert.deepEqual(await f.runtime.selection({ ...defaults, thinking_level: "max" }), { thinking_level: "low", thinking_levels: ["low", "ultra"] });
     await assert.rejects(f.runtime.validate({ ...defaults, model: "invented" }), /available Codex model/);
     f.client.authenticated = false;
@@ -530,6 +530,10 @@ test("cached native ChatGPT credentials require explicit selection before author
     assert.equal((await f.runtime.account()).auth_method, "codex");
     assert.equal((await f.runtime.account()).authenticated, true);
     assert.equal(f.runtime.nativeWebSearchAvailable(), true);
+    f.client.onTurn = (params, turnId) => f.client.complete(params.threadId, turnId, "Response");
+    await f.runtime.run({ id: "a", taskSource: "web" }, defaults, "Web task");
+    assert.equal(f.client.calls.findLast(({ method }) => method === "thread/start")!.params.config.web_search, "live");
+    assert.equal(f.client.calls.findLast(({ method }) => method === "turn/start")!.params.outputSchema.type, "object");
   } finally { await f.close(); }
 });
 
@@ -543,10 +547,41 @@ test("briefing search evidence requires completed nonempty structured results ra
       f.client.complete(params.threadId, turnId, "Search handled.");
     };
     assert.equal((await f.runtime.run({ id: "a" }, defaults, "Denied search")).usedWebSearch, undefined);
-    results = [];
-    assert.equal((await f.runtime.run({ id: "a" }, defaults, "No results")).usedWebSearch, undefined);
+    for (const empty of [[], [null, {}, "", 0], [{ error: "Search denied" }]]) {
+      results = empty;
+      assert.equal((await f.runtime.run({ id: "a" }, defaults, "No results")).usedWebSearch, undefined);
+    }
     results = [{ url: "https://example.org/current-news", title: "Current source" }];
-    assert.equal((await f.runtime.run({ id: "a" }, defaults, "Search succeeded")).usedWebSearch, true);
+    let retrieved = false;
+    const reply = await f.runtime.run({ id: "a", tools: {
+      definitions: [], async execute() { return { text: "" }; }, onRetrieval() { retrieved = true; },
+    } }, defaults, "Search succeeded");
+    assert.equal(retrieved, true);
+    assert.equal(reply.usedWebSearch, true);
+    assert.deepEqual(reply.webSources, ["https://example.org/current-news"]);
+    results = null;
+    assert.equal((await f.runtime.run({ id: "a" }, defaults, "Another check")).webSources, undefined);
+  } finally { await f.close(); }
+});
+
+test("scheduled turns are scoped to the selected connection and restore ordinary chat capabilities afterward", async () => {
+  const f = fixture();
+  try {
+    await assert.rejects(f.runtime.run({ id: "a", taskSource: "web" }, defaults, "No access"), /Native Login/);
+    assert.equal(f.client.turnCounter, 0);
+    const active = { id: "a", taskSource: "owner" as const };
+    await assert.rejects(f.runtime.run({ ...active, tools: { definitions: [], async execute() { return { text: "" }; } } }, defaults, "Invalid"), /cannot register/);
+    const opened = () => f.client.calls.filter((call) => ["thread/start", "thread/resume"].includes(call.method)).at(-1)!.params;
+    f.client.onTurn = (params, turnId) => f.client.complete(params.threadId, turnId, "Response");
+    await f.runtime.run(active, defaults, "Check with me");
+    assert.equal(opened().config.web_search, "disabled");
+    assert.equal(opened().config.mcp_servers.family_app.enabled, false);
+    assert.equal(opened().config.features.image_generation, false);
+    assert.equal(f.client.calls.findLast(({ method }) => method === "turn/start")!.params.outputSchema.additionalProperties, false);
+    await f.runtime.run({ id: "a" }, defaults, "Ordinary chat");
+    assert.equal(opened().config.web_search, "live");
+    assert.equal(opened().config.features?.image_generation, undefined);
+    assert.equal(f.client.calls.findLast(({ method }) => method === "turn/start")!.params.outputSchema, undefined);
   } finally { await f.close(); }
 });
 

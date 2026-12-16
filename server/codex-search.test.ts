@@ -116,6 +116,8 @@ test("native Codex executes live search through the Responses Lite tool host wit
   const client = new CodexClient(directory, { binary });
   const requests: Array<{ path: string; body: any }> = [];
   const webItems = new Set<string>();
+  const sources = [{ url: "https://example.org/source", title: "Native search fixture" }];
+  let completedResults: unknown;
   let fixtureFailure: unknown;
   let responseCount = 0;
   const proof = "NATIVE_LIVE_SEARCH_PROOF";
@@ -127,7 +129,7 @@ test("native Codex executes live search through the Responses Lite tool host wit
       requests.push({ path: request.url!, body });
       if (request.url === "/v1/alpha/search") {
         response.writeHead(200, { "Content-Type": "application/json" });
-        response.end(JSON.stringify({ output: `${proof} https://example.org/source` }));
+        response.end(JSON.stringify({ output: `${proof} https://example.org/source`, results: sources }));
         return;
       }
       assert.equal(request.url, "/v1/responses");
@@ -159,6 +161,7 @@ test("native Codex executes live search through the Responses Lite tool host wit
   client.on("notification", (method, params) => {
     if ((method === "item/started" || method === "item/completed") && params.item?.type === "webSearch")
       webItems.add(params.item.id);
+    if (method === "item/completed" && params.item?.type === "webSearch") completedResults = params.item.results;
     if (method === "turn/completed") finish(params.turn);
   });
   try {
@@ -192,6 +195,7 @@ test("native Codex executes live search through the Responses Lite tool host wit
     assert.equal(turn.status, "completed");
     assert.deepEqual(requests.map((request) => request.path), ["/v1/responses", "/v1/alpha/search", "/v1/responses"]);
     assert.equal(webItems.size, 1);
+    assert.deepEqual(completedResults, sources);
     const search = requests[1].body;
     assert.deepEqual(search.commands.search_query, [{ q: "native integration fixture" }]);
     assert.equal(search.settings.external_web_access, true);

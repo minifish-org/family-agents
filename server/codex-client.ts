@@ -20,6 +20,17 @@ type Options = {
 };
 type RequestHandler = (method: string, params: any) => unknown | Promise<unknown>;
 
+// An App Server thread override replaces the features table. Keep every safety
+// setting when a scheduled turn also needs to turn off image generation.
+export const codexFeatures = {
+  shell_tool: false, shell_snapshot: false, view_image: false, browser_use: false, browser_use_external: false,
+  computer_use: false, apps: false, plugins: false, remote_plugin: false, multi_agent: false,
+  hooks: false, code_mode: false, memories: false, skill_search: false, skill_mcp_dependency_install: false,
+  workspace_dependencies: false, goals: false, sleep_tool: false, skip_host_skill_discovery: true,
+  // Responses Lite invokes native tools through the isolated Code Mode host.
+  code_mode_host: true,
+};
+
 /** One restartable stdio app-server connection, shared by all Codex Agent threads. */
 export class CodexClient extends EventEmitter {
   readonly homeDir: string;
@@ -72,12 +83,6 @@ export class CodexClient extends EventEmitter {
   }
 
   private arguments() {
-    const disabled = [
-      "shell_tool", "shell_snapshot", "view_image", "browser_use", "browser_use_external",
-      "computer_use", "apps", "plugins", "remote_plugin", "multi_agent",
-      "hooks", "code_mode", "memories", "skill_search",
-      "skill_mcp_dependency_install", "workspace_dependencies", "goals", "sleep_tool",
-    ];
     return [
       "app-server", "--listen", "stdio://",
       "-c", 'default_permissions="family_agent"',
@@ -85,17 +90,13 @@ export class CodexClient extends EventEmitter {
       "-c", "permissions.family_agent.network.enabled=false",
       "-c", 'approval_policy="on-request"',
       "-c", 'web_search="live"',
-      // Responses Lite invokes native tools through the isolated Code Mode host.
-      // Shell/browser/MCP discovery remain disabled; read-only permissions still apply.
-      "-c", "features.code_mode_host=true",
+      ...Object.entries(codexFeatures).flatMap(([name, enabled]) => ["-c", `features.${name}=${enabled}`]),
       // Native image generation remains subject to the SDK's account/model gates.
       // The new ChatGPT plan flow does not authorize that native endpoint.
       "-c", `features.image_generation=${!this.accessToken}`,
       "-c", "project_doc_max_bytes=0",
       "-c", 'cli_auth_credentials_store="file"',
       "-c", 'shell_environment_policy.inherit="none"',
-      ...disabled.flatMap((feature) => ["-c", `features.${feature}=false`]),
-      "-c", "features.skip_host_skill_discovery=true",
       // Saved threads retain their provider. Keep its public definition available
       // so native resume can report a provider mismatch and fork the saved history.
       // The credential environment variable is supplied only while SIWC is selected.

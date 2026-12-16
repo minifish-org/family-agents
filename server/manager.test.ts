@@ -39,9 +39,7 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
   const s = new Store(dir),
     g = new FakeGateway();
   let runs = 0;
-  const pi = {
-    ready: Promise.resolve(),
-    resolveModel: () => ({}),
+  const codex = {
     initializeAgent: async () => {},
     sanitizeError: (e: unknown) => String(e),
     run: async (_a: any, _s: any, text: string, images: any[]) => {
@@ -53,8 +51,9 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
     stopAgent: async () => {},
     close: async () => {},
   };
-  const m = new Manager(s, pi as any, g as any);
+  const m = new Manager(s, g as any, codex as any);
   try {
+    s.saveSettings({ ...s.settings(), homeserver: "https://matrix.example.org", model: "fixture-model" });
     const p = s.addPerson("@owner:example.org", "Owner");
     s.db
       .prepare(
@@ -122,13 +121,10 @@ function fixture() {
   store.saveSettings({
     ...store.settings(),
     homeserver: "https://matrix.example.org",
-    provider: "fixture",
     model: "fixture-model",
   });
   const calls = { runs: 0, stops: 0, initializations: 0 };
-  const pi = {
-    ready: Promise.resolve(),
-    resolveModel: () => ({}),
+  const codex = {
     sanitizeError: (error: unknown) => String(error),
     initializeAgent: async () => {
       calls.initializations++;
@@ -142,7 +138,7 @@ function fixture() {
     },
     close: async () => {},
   };
-  const manager = new Manager(store, pi as any, gateway as any);
+  const manager = new Manager(store, gateway as any, codex as any);
   const event = {
     event: "message",
     agent_id: "a",
@@ -157,7 +153,7 @@ function fixture() {
     dir,
     store,
     gateway,
-    pi,
+    codex,
     calls,
     manager,
     event,
@@ -189,13 +185,13 @@ test("rejected attachments are acknowledged and a fresh message can continue aft
           call.op === "ack_event" && call.args.event_id === "$unsupported",
       ),
     );
-    f.pi.run = async () => {
+    f.codex.run = async () => {
       f.calls.runs++;
       throw new Error("Model temporarily unavailable.");
     };
     await f.manager.receive({ ...f.event, event_id: "$failed" });
     assert.equal(f.store.agent("a").status, "Error");
-    f.pi.run = async () => {
+    f.codex.run = async () => {
       f.calls.runs++;
       return { text: "Recovered", images: [] };
     };
@@ -218,7 +214,7 @@ test("encrypted documents preserve the owner's request, extract bounded text, an
   try {
     let input = "";
     const validationsAtRun: number[] = [];
-    f.pi.run = async (...args: unknown[]) => {
+    f.codex.run = async (...args: unknown[]) => {
       f.calls.runs++;
       validationsAtRun.push(f.gateway.calls.filter((call) => call.op === "validate_room").length);
       input = args[2] as string;
@@ -282,7 +278,7 @@ test("document rejections are durably acknowledged without model execution or re
 
 test("Matrix reconnection restores processing after a transient transport failure", async () => {
   const f = fixture();
-  f.pi.sanitizeError = (error: unknown) => String(error).replaceAll("fixture-private-key", "[redacted]");
+  f.codex.sanitizeError = (error: unknown) => String(error).replaceAll("fixture-private-key", "[redacted]");
   try {
     f.gateway.emit("event", {
       event: "status", agent_id: "a", status: "reconnecting",
@@ -309,7 +305,7 @@ test("Matrix reconnection restores processing after a transient transport failur
 
 test("Matrix status failures retain useful details while redacting provider secrets", async () => {
   const f = fixture();
-  f.pi.sanitizeError = (error: unknown) => String(error).replaceAll("fixture-private-key", "[redacted]");
+  f.codex.sanitizeError = (error: unknown) => String(error).replaceAll("fixture-private-key", "[redacted]");
   try {
     f.gateway.emit("event", {
       event: "status", agent_id: "a", status: "error",
@@ -347,8 +343,8 @@ test("Matrix reconnection preserves unrelated Agent errors before and during a d
 test("Matrix running notifications preserve Agent errors until verified runtime recovery", async () => {
   const f = fixture();
   try {
-    const run = f.pi.run;
-    f.pi.run = async () => { throw new Error("Saved model session cannot be resumed."); };
+    const run = f.codex.run;
+    f.codex.run = async () => { throw new Error("Saved model session cannot be resumed."); };
     await f.manager.receive(f.event);
     for (const status of ["running", "Running"]) {
       f.gateway.emit("event", { event: "status", agent_id: "a", status });
@@ -358,19 +354,19 @@ test("Matrix running notifications preserve Agent errors until verified runtime 
     const health = await (await createApp(f.manager).request("/api/health")).json();
     assert.equal(health.agents[0].status, "Error");
     assert.match(health.agents[0].error, /Saved model session/);
-    f.pi.run = run;
+    f.codex.run = run;
     await f.manager.receive({ ...f.event, event_id: "$fresh" });
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.store.agent("a").error, null);
     assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$one'").get()!.state, "failed");
 
-    const initializeAgent = f.pi.initializeAgent;
-    f.pi.initializeAgent = async () => { throw new Error("Reconnect the model account."); };
+    const initializeAgent = f.codex.initializeAgent;
+    f.codex.initializeAgent = async () => { throw new Error("Reconnect the model account."); };
     await f.manager.refreshRuntimeAgents();
     f.gateway.emit("event", { event: "status", agent_id: "a", status: "Running" });
     assert.equal(f.store.agent("a").status, "Error");
     assert.match(f.store.agent("a").error ?? "", /Reconnect the model account/);
-    f.pi.initializeAgent = initializeAgent;
+    f.codex.initializeAgent = initializeAgent;
     await f.manager.refreshRuntimeAgents();
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.store.agent("a").error, null);
@@ -384,7 +380,7 @@ test("stale lifecycle and configuration edits never interrupt the active Agent",
   let entered!: () => void, release!: () => void;
   const began = new Promise<void>((resolve) => (entered = resolve)),
     gate = new Promise<void>((resolve) => (release = resolve));
-  f.pi.run = async () => {
+  f.codex.run = async () => {
     f.calls.runs++;
     entered();
     await gate;
@@ -499,7 +495,7 @@ test("homeserver changes isolate work and crypto stores for running and stopped 
   }
 });
 
-test("failed outbound delivery is visible and retry keeps the original transaction without rerunning Pi", async () => {
+test("failed outbound delivery is visible and retry keeps the original transaction without rerunning Codex", async () => {
   const f = fixture();
   try {
     f.gateway.failSend = true;
@@ -557,7 +553,7 @@ test("restart preserves interrupted-run warning without replaying the old Agent 
     f.store.mark("a", "$interrupted", "running");
     f.store.close();
     restored = new Store(f.dir);
-    manager = new Manager(restored, f.pi as any, f.gateway as any);
+    manager = new Manager(restored, f.gateway as any, f.codex as any);
     await manager.restore();
     assert.equal(restored.agent("a").status, "Running");
     assert.match(

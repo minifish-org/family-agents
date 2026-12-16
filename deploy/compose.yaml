@@ -17,7 +17,7 @@ services:
     environment:
       FAMILY_TIME_ZONE: ${FAMILY_TIME_ZONE:-Asia/Singapore}
       DATA_DIR: ${CONTAINER_DATA_DIR:-/var/lib/family-agents}
-      CODEX_BIN: ${CODEX_BIN:-codex}
+      CODEX_BIN: ${CODEX_BIN:-/opt/family-agents/codex/bin/codex}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
     volumes:
       - type: bind

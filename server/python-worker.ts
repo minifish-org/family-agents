@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AppError } from "./store.js";
+import { AppError } from "./validation.js";
 
 const MAX_OUTPUT = 12 * 1024 * 1024;
 const worker = String.raw`

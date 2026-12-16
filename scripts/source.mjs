@@ -7,6 +7,7 @@ import { resolve } from "node:path";
 const inputs = [
   ".gitignore",
   "AGENTS.md",
+  "ARCHITECTURE.md",
   "LICENSE",
   "PLAN.md",
   "README.md",

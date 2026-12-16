@@ -1,15 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { TaskResult } from "./task-execution.js";
-import { AppError, required } from "./store.js";
+import { AppError, required } from "./validation.js";
 
-export type ScheduleScope = {
-  agent_id: string;
-  room_id: string;
-  homeserver: string;
-  agent_matrix_id: string;
-  owner_matrix_id: string;
-};
+import { ActorHost, transaction, type Delivery } from "./actor-host.js";
+import type { FamilyMail, Route } from "./conversation.js";
+
+export const familyTimeZone = () => process.env.FAMILY_TIME_ZONE || "Asia/Singapore";
+export type ScheduleScope = Route;
 export type ScheduleIdentity = Omit<ScheduleScope, "room_id">;
 export type ScheduleState = "pending" | "running" | "needs_attention" | "done" | "cancelled";
 export type TaskTiming = "once" | "daily" | "adaptive";
@@ -27,6 +25,7 @@ export type TaskInput = {
   completion_criteria?: string;
 };
 export type TaskUpdate = Partial<TaskInput> & { complete?: boolean; owner_update?: string };
+export type DueTask = Schedule & { wake: Delivery<FamilyMail, "task"> };
 export type Schedule = ScheduleScope & {
   id: string;
   version: number;
@@ -219,20 +218,29 @@ function taskFields(input: TaskUpdate, now: number, defaultZone: string, prior?:
   return { kind: action === "message" ? "reminder" : "briefing", text, source, zone, time, next, criteria };
 }
 
-/** Durable jobs only; Manager owns serialized execution, room checks, and delivery. */
+/** Persistent task state, scoped mutations and occurrence leases. */
 export class ScheduleStore {
   private readonly now: () => number;
   private readonly defaultTimeZone: string;
   private readonly maximum: number;
-  private savepoint = 0;
+  private readonly host: ActorHost<FamilyMail>;
 
-  constructor(private readonly db: DatabaseSync, options: Options = {}) {
+  constructor(private readonly db: DatabaseSync, options: Options = {}, host?: ActorHost<FamilyMail>) {
     this.now = options.now ?? Date.now;
     this.defaultTimeZone = timeZone(options.defaultTimeZone ?? "Asia/Singapore");
     this.maximum = options.maxActivePerAgent ?? 20;
     if (!Number.isInteger(this.maximum) || this.maximum < 1 || this.maximum > 100) throw new Error("Invalid schedule limit.");
-    this.init();
-    if (options.recover !== false) this.recoverInterrupted();
+    this.host = host ?? new ActorHost<FamilyMail>(db, this.now);
+    transaction(db, () => {
+      this.init();
+      if (options.recover !== false) this.recoverInterrupted();
+      // Backfill existing tasks in a pre-host database. Identical pending wakes are idempotent.
+      if (db.prepare("PRAGMA user_version").get()!.user_version === 0) {
+        const pending = db.prepare("SELECT id,version,next_run FROM schedules WHERE state='pending' ORDER BY next_run,id");
+        for (const row of pending.iterate())
+          this.host.sendAt("task", String(row.id), "wake", { version: Number(row.version) }, Number(row.next_run));
+      }
+    });
   }
 
   init() {
@@ -263,11 +271,9 @@ export class ScheduleStore {
     }
   }
 
-  private atomic<T>(operation: () => T): T {
-    const name = `schedule_${++this.savepoint}`;
-    this.db.exec(`SAVEPOINT ${name}`);
-    try { const value = operation(); this.db.exec(`RELEASE ${name}`); return value; }
-    catch (error) { this.db.exec(`ROLLBACK TO ${name}`); this.db.exec(`RELEASE ${name}`); throw error; }
+  private arm(id: string, version: number, at: number) {
+    this.host.stop("task", id);
+    this.host.sendAt("task", id, "wake", { version }, at);
   }
 
   private record(row: unknown): Schedule | null {
@@ -295,7 +301,7 @@ export class ScheduleStore {
   create(scope: ScheduleScope, input: TaskInput, request: ScheduleRequest, requireWeb?: () => void): Schedule {
     const values = scopeValues(scope), event = required(request.source_event_id, "Source event", 2048), call = required(request.call_id, "Tool call", 1024);
     const hash = createHash("sha256").update(JSON.stringify(input, Object.keys(input).sort())).digest("hex");
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const existing = this.db.prepare("SELECT * FROM schedules WHERE agent_id=? AND source_event_id=? AND call_id=?").get(values[0], event, call) as StoredSchedule | undefined;
       if (existing) {
         if (existing.request_hash !== hash || scopeColumns.some((column, index) => existing[column] !== values[index]))
@@ -311,12 +317,13 @@ export class ScheduleStore {
         kind,text,time_zone,time,next_run,state,source_event_id,call_id,request_hash,created,updated,source,completion_criteria)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`)
         .run(id, ...values, fields.kind, fields.text, fields.zone, fields.time, fields.next, event, call, hash, now, now, fields.source, fields.criteria);
+      this.arm(id, 1, fields.next);
       return this.get(scope, id)!;
     });
   }
 
   update(scope: ScheduleScope, id: string, version: number, input: TaskUpdate, requireWeb?: () => void): Schedule {
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const task = this.get(scope, required(id, "Task ID", 100));
       if (!task) throw new AppError(404, "That task was not found in this conversation.");
       if (task.version !== version || (task.state !== "pending" && task.state !== "needs_attention"))
@@ -325,6 +332,7 @@ export class ScheduleStore {
       if (input.complete !== undefined) {
         if (input.complete !== true || task.schedule !== "adaptive" || Object.keys(input).length !== 1)
           throw new AppError(400, "Only use complete by itself when the owner confirms a follow-up is finished.");
+        this.host.stop("task", task.id);
         this.db.prepare("UPDATE schedules SET state='done',version=version+1,last_error=NULL,updated=? WHERE id=?").run(now, task.id);
         return this.get(scope, id)!;
       }
@@ -342,17 +350,19 @@ export class ScheduleStore {
       this.db.prepare(`UPDATE schedules SET kind=?,text=?,time_zone=?,time=?,next_run=?,source=?,completion_criteria=?,
         progress=?,checks=0,unchanged=0,version=version+1,state='pending',last_error=NULL,updated=? WHERE id=?`)
         .run(fields.kind, fields.text, fields.zone, fields.time, fields.next, fields.source, fields.criteria, progress, now, task.id);
+      this.arm(task.id, task.version + 1, fields.next);
       return this.get(scope, id)!;
     });
   }
 
   cancel(scope: ScheduleScope, id: string, version?: number): Schedule | null {
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const schedule = this.get(scope, required(id, "Task ID", 100));
       if (!schedule) return null;
       if (schedule.state !== "done" && schedule.state !== "cancelled") {
         if (version !== undefined && schedule.version !== version)
           throw new AppError(409, "This task changed. List tasks before cancelling it.");
+        this.host.stop("task", schedule.id);
         this.db.prepare("UPDATE schedules SET state='cancelled',version=version+1,active_run=NULL,last_error=NULL,updated=? WHERE id=?").run(this.now(), schedule.id);
         this.db.prepare("UPDATE schedule_runs SET state='cancelled',updated=? WHERE schedule_id=? AND state IN ('pending','running','needs_attention')").run(this.now(), schedule.id);
       }
@@ -363,8 +373,10 @@ export class ScheduleStore {
   /** Application lifecycle only: invalidate all prior jobs before changing an Agent identity. */
   cancelAgent(agentId: string): number {
     const id = required(agentId, "Agent ID", 256);
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const now = this.now();
+      for (const row of this.db.prepare("SELECT id FROM schedules WHERE agent_id=? AND state='pending'").all(id))
+        this.host.stop("task", String(row.id));
       this.db.prepare("UPDATE schedule_runs SET state='cancelled',updated=? WHERE state IN ('pending','running','needs_attention') AND schedule_id IN (SELECT id FROM schedules WHERE agent_id=?)")
         .run(now, id);
       return Number(this.db.prepare("UPDATE schedules SET state='cancelled',version=version+1,active_run=NULL,last_error=NULL,updated=? WHERE agent_id=? AND state IN ('pending','running','needs_attention')")
@@ -372,38 +384,39 @@ export class ScheduleStore {
     });
   }
 
-  due(limit = 50): Schedule[] {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new AppError(400, "The schedule batch limit is invalid.");
-    return this.db.prepare("SELECT * FROM schedules WHERE state='pending' AND next_run<=? ORDER BY next_run,id LIMIT ?")
-      .all(this.now(), limit).map((row) => this.record(row)!);
-  }
-
-  /** Scope each batch to a currently running identity so paused accounts cannot starve it. */
-  dueForIdentity(identity: ScheduleIdentity, limit = 20): Schedule[] {
-    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new AppError(400, "The schedule batch limit is invalid.");
-    const columns = scopeColumns.filter((column) => column !== "room_id");
-    const values = columns.map((column) => required(identity[column], "Schedule routing", 2048));
-    return this.db.prepare(`SELECT * FROM schedules WHERE ${columns.map((column) => `${column}=?`).join(" AND ")} AND state='pending' AND next_run<=? ORDER BY next_run,id LIMIT ?`)
-      .all(...values, this.now(), limit).map((row) => this.record(row)!);
+  due(limit?: number, identity?: ScheduleIdentity): DueTask[] {
+    if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 100)) throw new AppError(400, "The schedule batch limit is invalid.");
+    const columns = identity ? scopeColumns.filter((key) => key !== "room_id") : [];
+    const values = columns.map((key) => required(identity![key], "Schedule routing", 2048));
+    const due: DueTask[] = [];
+    const read = this.db.prepare(`SELECT * FROM schedules WHERE id=? AND version=? AND next_run=?
+      AND state='pending' ${columns.map((key) => `AND ${key}=?`).join(" ")}`);
+    for (const wake of this.host.ready("task")) {
+      const job = this.record(read.get(wake.target, wake.message.version, wake.at, ...values));
+      if (job) due.push({ ...job, wake });
+      if (due.length === limit) break;
+    }
+    return due;
   }
 
   /** Invalid routing is terminal until the owner reviews or replaces the schedule. */
-  hold(scope: ScheduleScope, id: string, message: string): boolean {
-    return this.atomic(() => {
+  hold(scope: ScheduleScope, id: string, message: string, version?: number): boolean {
+    return transaction(this.db, () => {
       const schedule = this.get(scope, id);
-      if (!schedule || schedule.state !== "pending") return false;
+      if (!schedule || schedule.state !== "pending" || (version !== undefined && version !== schedule.version)) return false;
       const error = required(message, "Schedule error", 1024);
+      this.host.stop("task", id);
       this.db.prepare("UPDATE schedules SET state='needs_attention',last_error=?,updated=? WHERE id=? AND state='pending'")
         .run(error, this.now(), schedule.id);
       return true;
     });
   }
 
-  claim(id: string, scope: ScheduleScope, version?: number): ScheduleClaim | null {
-    return this.atomic(() => {
-      const schedule = this.get(scope, id), now = this.now();
-      if (!schedule || schedule.state !== "pending" || schedule.next_run > now
-        || (version !== undefined && schedule.version !== version)) return null;
+  claim(id: string, scope: ScheduleScope, version?: number, wake = this.host.ready("task", id, 1)[0]): ScheduleClaim | null {
+    if (!wake || wake.target !== id || (version !== undefined && wake.message.version !== version)) return null;
+    const schedule = this.get(scope, id), now = this.now();
+    if (!schedule || schedule.state !== "pending" || schedule.next_run !== wake.at || schedule.version !== wake.message.version) return null;
+    return this.host.receive(wake, () => {
       const occurrence = createHash("sha256").update(`${schedule.id}:${schedule.next_run}`).digest("hex"), txn = `schedule-${occurrence}`, run = randomUUID();
       const row = this.db.prepare(`INSERT INTO schedule_runs VALUES(?,?,?,?,'running',NULL,?,?)
         ON CONFLICT(schedule_id,occurrence_at) DO UPDATE SET id=excluded.id,state='running',error=NULL,updated=excluded.updated
@@ -415,7 +428,7 @@ export class ScheduleStore {
       this.db.prepare("UPDATE schedules SET state='running',active_run=?,last_error=NULL,updated=? WHERE id=? AND state='pending'").run(run, now, schedule.id);
       const source = this.db.prepare("SELECT source_event_id FROM schedules WHERE id=?").get(id)!;
       return { schedule: this.get(scope, id)!, source_event_id: source.source_event_id as string, run_id: run, txn_id: String(row.txn_id), occurrence_at: schedule.next_run };
-    });
+    }) ?? null;
   }
 
   private leased(claim: ScheduleClaim) {
@@ -429,20 +442,21 @@ export class ScheduleStore {
 
   /** A reminder has no model execution to replay before its atomic outbox commit. */
   returnReminder(claim: ScheduleClaim): boolean {
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const current = this.leased(claim);
       if (current?.action !== "message") return false;
       const now = this.now();
       this.db.prepare("UPDATE schedule_runs SET state='pending',updated=? WHERE id=? AND state='running'").run(now, claim.run_id);
       this.db.prepare("UPDATE schedules SET state='pending',active_run=NULL,last_error=NULL,updated=? WHERE id=? AND active_run=?")
         .run(now, current.id, claim.run_id);
+      this.arm(current.id, current.version, current.next_run);
       return true;
     });
   }
 
   /** The callback must synchronously persist outbox delivery using this stable transaction ID. */
   complete(claim: ScheduleClaim, enqueue: (txnId: string, message: string) => unknown, result?: TaskResult): boolean {
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const current = this.leased(claim);
       if (!current) return false;
       const now = this.now();
@@ -483,12 +497,13 @@ Please tell me when to check again, or ask me to stop.`;
       this.db.prepare(`UPDATE schedules SET state=?,next_run=?,active_run=NULL,last_error=?,progress=?,checks=?,unchanged=?,updated=?
         WHERE id=?`).run(state, next, state === "needs_attention" ? message?.slice(0, 1024) ?? null : null,
           progress, checks, unchanged, now, current.id);
+      if (state === "pending") this.arm(current.id, current.version, next);
       return true;
     });
   }
 
   fail(claim: ScheduleClaim, message = "This scheduled operation did not complete. Review or cancel it before creating a replacement."): boolean {
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const current = this.leased(claim);
       if (!current) return false;
       const error = required(message, "Schedule error", 1024), now = this.now();
@@ -499,10 +514,12 @@ Please tell me when to check again, or ask me to stop.`;
   }
 
   recoverInterrupted() {
-    return this.atomic(() => {
+    return transaction(this.db, () => {
       const now = this.now(), message = "The Agent task was interrupted. It was not rerun automatically. Ask to reschedule it.";
       const reminders = this.db.prepare("UPDATE schedule_runs SET state='pending',updated=? WHERE state='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='reminder' AND state='running')").run(now).changes;
-      this.db.prepare("UPDATE schedules SET state='pending',active_run=NULL,last_error=NULL,updated=? WHERE kind='reminder' AND state='running'").run(now);
+      for (const row of this.db.prepare(`UPDATE schedules SET state='pending',active_run=NULL,last_error=NULL,updated=?
+        WHERE kind='reminder' AND state='running' RETURNING id,version,next_run`).all(now))
+        this.arm(String(row.id), Number(row.version), Number(row.next_run));
       const briefings = this.db.prepare("UPDATE schedule_runs SET state='needs_attention',error=?,updated=? WHERE state='running' AND schedule_id IN (SELECT id FROM schedules WHERE kind='briefing' AND state='running')").run(message, now).changes;
       this.db.prepare("UPDATE schedules SET state='needs_attention',active_run=NULL,last_error=?,updated=? WHERE kind='briefing' AND state='running'").run(message, now);
       return { reminders, briefings };

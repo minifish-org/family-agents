@@ -1,6 +1,6 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AppError } from "./store.js";
+import { AppError } from "./validation.js";
 import type { ImageGenerationItem } from "./generated/codex/ImageGenerationItem.js";
 import type { RuntimeImage } from "./runtime.js";
 

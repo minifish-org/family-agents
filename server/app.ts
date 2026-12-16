@@ -1,8 +1,9 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { serveStatic } from "@hono/node-server/serve-static";
-import { AppError, matrixId, required, type Settings } from "./store.js";
-import { Manager } from "./manager.js";
+import { AppError, matrixId, required } from "./validation.js";
+import type { Settings } from "./store.js";
+import type { FamilyAgents } from "./family.js";
 
 export function homeserver(value: unknown) {
   const raw = required(value, "Matrix Server", 2048);
@@ -42,7 +43,7 @@ export async function probe(server: string) {
   }
 }
 
-export function createApp(m: Manager) {
+export function createApp(m: FamilyAgents) {
   const app = new Hono();
   app.use("/api/*", async (c, next) => {
     if (m.closing)
@@ -107,14 +108,14 @@ export function createApp(m: Manager) {
   app.get("/api/health", (c) =>
     c.json(
       {
-        status: m.gateway.ready && !m.closing ? "ready" : "unavailable",
-        gateway: m.gateway.ready,
+        status: m.matrix.ready && !m.closing ? "ready" : "unavailable",
+        gateway: m.matrix.ready,
         runtime: "codex",
         agents: m.store
           .agents()
           .map((a) => ({ id: a.id, status: a.status, error: a.error })),
       },
-      m.gateway.ready && !m.closing ? 200 : 503,
+      m.matrix.ready && !m.closing ? 200 : 503,
     ),
   );
   app.get("/api/people", (c) => c.json(m.store.people()));
@@ -155,7 +156,7 @@ export function createApp(m: Manager) {
   app.put("/api/agents/:id", async (c) =>
     c.json(await m.edit(c.req.param("id"), await c.req.json())),
   );
-  for (const op of ["start", "stop", "restart"])
+  for (const op of ["start", "stop", "restart"] as const)
     app.post(`/api/agents/:id/${op}`, async (c) =>
       c.json(
         await m.lifecycle(c.req.param("id"), op, (await c.req.json()).version),
@@ -171,7 +172,7 @@ export function createApp(m: Manager) {
   app.get("/api/settings", (c) => c.json(m.store.settings()));
   app.put("/api/settings", async (c) => {
     const b = (await c.req.json()) as Settings;
-    return m.settingsSerial.run("global-settings", async () => {
+    return m.writeSettings(async () => {
       const old = m.store.settings();
       if (old.version !== b.version)
         throw new AppError(

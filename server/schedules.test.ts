@@ -181,10 +181,10 @@ test("due batches use the current Matrix identity and invalid rooms can be held 
     const invalidRoom = f.schedules.create(owner, { schedule: "once", action: "message", text: "Review the room", delay_seconds: 1 }, request(3));
     const validRoom = f.schedules.create(anotherRoom, { schedule: "once", action: "message", text: "Still deliver", delay_seconds: 1 }, request(4));
     f.now.value += 1000;
-    assert.deepEqual(new Set(f.schedules.dueForIdentity(owner).map((job) => job.id)), new Set([invalidRoom.id, validRoom.id]));
+    assert.deepEqual(new Set(f.schedules.due(20, owner).map((job) => job.id)), new Set([invalidRoom.id, validRoom.id]));
     assert.equal(f.schedules.hold(second, invalidRoom.id, "Invalid room"), false);
     assert.equal(f.schedules.hold(owner, invalidRoom.id, "The original room is no longer an encrypted owner-only direct message."), true);
-    assert.deepEqual(f.schedules.dueForIdentity(owner).map((job) => job.id), [validRoom.id]);
+    assert.deepEqual(f.schedules.due(20, owner).map((job) => job.id), [validRoom.id]);
     assert.equal(f.schedules.get(owner, invalidRoom.id)!.state, "needs_attention");
     assert.equal(f.schedules.claim(invalidRoom.id, owner), null);
     assert.equal(f.schedules.hold(owner, invalidRoom.id, "No second change"), false);

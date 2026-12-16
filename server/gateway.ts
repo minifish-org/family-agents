@@ -2,11 +2,14 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { AppError } from "./store.js";
+import { AppError } from "./validation.js";
+
+export class RoutingDenied extends AppError {}
 
 export class Gateway extends EventEmitter {
   child?: ChildProcessWithoutNullStreams;
   ready = false;
+  private readonly connections = new Map<string, string>();
   private pending = new Map<
     string,
     {
@@ -31,6 +34,7 @@ export class Gateway extends EventEmitter {
     let buffer = "";
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (data: string) => {
+      if (this.child !== child) return;
       buffer += data;
       if (Buffer.byteLength(buffer) > 32 * 1024 * 1024) {
         child.kill();
@@ -49,15 +53,15 @@ export class Gateway extends EventEmitter {
               clearTimeout(p.timer);
               this.pending.delete(msg.id);
               if (msg.ok) p.resolve(msg.result);
-              else
-                p.reject(
-                  new AppError(
-                    502,
-                    msg.error?.message ?? "Matrix operation failed.",
-                  ),
-                );
+              else {
+                const Failure = msg.error?.code === "routing_denied" ? RoutingDenied : AppError;
+                p.reject(new Failure(502, msg.error?.message ?? "Matrix operation failed."));
+              }
             }
-          } else this.emit("event", msg);
+          } else if (typeof msg.connection_id === "string" && this.connections.get(msg.agent_id) === msg.connection_id) {
+            delete msg.connection_id;
+            this.emit("event", msg);
+          }
         } catch {
           child.kill();
         }
@@ -69,6 +73,7 @@ export class Gateway extends EventEmitter {
       if (this.child !== child) return;
       this.ready = false;
       this.child = undefined;
+      this.connections.clear();
       for (const p of this.pending.values()) {
         clearTimeout(p.timer);
         p.reject(e ?? new Error("Matrix Gateway stopped."));
@@ -91,7 +96,7 @@ export class Gateway extends EventEmitter {
       this.ready = true;
     } catch (e) {
       child.kill("SIGKILL");
-      this.child = undefined;
+      exited();
       throw e;
     }
   }
@@ -106,14 +111,24 @@ export class Gateway extends EventEmitter {
         new AppError(503, "Matrix Gateway is unavailable."),
       );
     const id = randomUUID();
+    const agent = typeof args.agent_id === "string" ? args.agent_id : undefined;
+    if (agent && op === "start" && !this.connections.has(agent)) this.connections.set(agent, randomUUID());
+    const connection_id = agent ? this.connections.get(agent) : undefined;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new AppError(504, `Matrix ${op} timed out.`));
       }, timeout);
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, {
+        resolve: (value) => {
+          if (agent && op === "start" && value?.connection_id !== connection_id)
+            return reject(new AppError(502, "Install the matching Matrix Gateway before starting this Agent."));
+          if (agent && op === "stop" && this.connections.get(agent) === connection_id) this.connections.delete(agent);
+          resolve(value);
+        }, reject, timer,
+      });
       child.stdin.write(
-        JSON.stringify({ v: 1, id, op, ...args }) + "\n",
+        JSON.stringify({ v: 1, id, op, ...args, connection_id }) + "\n",
         (error) => {
           if (error) {
             clearTimeout(timer);

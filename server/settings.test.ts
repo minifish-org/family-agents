@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.js";
-import { Manager } from "./manager.js";
+import { FamilyAgents } from "./family.js";
 import { createApp } from "./app.js";
 import type { AgentRuntime } from "./runtime.js";
 
@@ -40,12 +40,12 @@ function fixture() {
       return { is_direct: true, encrypted: true, members: [owner.matrix_id, "@bot:example.org"] };
     },
   });
-  const manager = new Manager(store, gateway as any, codex.adapter as any);
+  const family = new FamilyAgents(store, gateway as any, codex.adapter as any);
   const event = (id: string) => ({ agent_id: "a", event_id: id, room_id: "!dm:example.org", sender: owner.matrix_id,
     body: id, is_direct: true, members: [owner.matrix_id, "@bot:example.org"] });
   const next = () => ({ ...store.settings(), model: "dynamic-model", thinking_level: "medium" });
-  return { dir, store, codex, gateway, manager, event, next,
-    close: async () => { await manager.close(); rmSync(dir, {recursive: true, force: true}); } };
+  return { dir, store, codex, gateway, family, event, next,
+    close: async () => { await family.close(); rmSync(dir, {recursive: true, force: true}); } };
 }
 test("model changes apply between turns without restarting Matrix or interrupting active work", async () => {
   const f = fixture(), entered = deferred(), finish = deferred();
@@ -57,18 +57,18 @@ test("model changes apply between turns without restarting Matrix or interruptin
     return { text: "Done", images: [] };
   };
   try {
-    const first = f.manager.receive(f.event("$one"));
+    const first = f.family.matrix.receive(f.event("$one"));
     await entered.promise;
-    await f.manager.configure(f.next());
+    await f.family.configure(f.next());
     finish.resolve();
     await first;
-    await f.manager.receive(f.event("$two"));
+    await f.family.matrix.receive(f.event("$two"));
     assert.deepEqual(models, ["original-model", "dynamic-model"]);
     assert.equal(f.codex.calls.deactivations, 0);
     assert.equal(f.gateway.calls.filter((c) => ["start", "stop"].includes(c.op)).length, 0);
     f.codex.adapter.validate = async () => { throw new Error("Unavailable model."); };
     const saved = f.store.settings();
-    await assert.rejects(f.manager.configure({ ...saved, model: "another-model" }), /Unavailable model/);
+    await assert.rejects(f.family.configure({ ...saved, model: "another-model" }), /Unavailable model/);
     assert.deepEqual(f.store.settings(), saved);
   } finally { finish.resolve(); await f.close(); }
 });
@@ -76,7 +76,7 @@ test("model changes apply between turns without restarting Matrix or interruptin
 test("the API exposes only Codex settings and rejects removed endpoints", async () => {
   const f = fixture();
   try {
-    const app = createApp(f.manager);
+    const app = createApp(f.family);
     for (const path of ["/api/providers", "/api/providers/config", "/api/oauth/old", "/api/runtime-defaults"]) {
       assert.equal((await app.request(path)).status, 404);
     }
@@ -99,12 +99,12 @@ test("a bounded homeserver change cancels an uncertain execution without replayi
   f.codex.adapter.run = async (_a, _s, text) => { f.codex.calls.runs.push(text); entered.resolve(); return active.promise; };
   f.codex.adapter.deactivate = async () => { f.codex.calls.deactivations++; active.reject(new Error("Turn cancelled.")); };
   try {
-    const first = f.manager.receive(f.event("$uncertain")); await entered.promise;
-    await f.manager.configure({ ...f.next(), homeserver: "https://new.example.org" }, 5); await first;
+    const first = f.family.matrix.receive(f.event("$uncertain")); await entered.promise;
+    await f.family.configure({ ...f.next(), homeserver: "https://new.example.org" }, 5); await first;
     assert.equal(f.codex.calls.deactivations, 1);
     assert.equal(f.store.pending("a").length, 0);
     f.codex.adapter.run = async (_a, _s, text) => { f.codex.calls.runs.push(text); return {text, images: []}; };
-    await f.manager.receive(f.event("$new"));
+    await f.family.matrix.receive(f.event("$new"));
     assert.deepEqual(f.codex.calls.runs, ["$uncertain", "$new"]);
   } finally { active.reject(new Error("closed")); await f.close(); }
 });
@@ -113,7 +113,7 @@ test("settings API rejects stale writes before touching a runtime", async () => 
   const f = fixture();
   let validations = 0; f.codex.adapter.validate = async () => { validations++; };
   try {
-    const app = createApp(f.manager);
+    const app = createApp(f.family);
     const response = await app.request("/api/settings", {method: "PUT", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({...f.next(), version: 999})});
     assert.equal(response.status, 409); assert.equal(validations, 0);
@@ -126,8 +126,8 @@ test("homeserver changes isolate old inbox and outbox before queues resume", asy
   try {
     f.store.enqueue("a", "$old-server", "!old:example.org", f.event("$old-server"));
     f.store.addOutbox("a", "!old:example.org", {text: "Old server reply"});
-    await f.manager.configure({...f.next(), homeserver: "https://new.example.org"});
-    await f.manager.serial.drain();
+    await f.family.configure({...f.next(), homeserver: "https://new.example.org"});
+    await f.family.store.host.drain();
     assert.equal(f.store.pending("a").length, 0);
     assert.equal(f.store.outbox("a").length, 0);
     assert.equal(f.codex.calls.runs.length, 0);
@@ -145,16 +145,45 @@ test("authentication recovery starts missing Matrix clients and preserves existi
     f.store.status("a", "Error", "Sign in with ChatGPT again.");
     f.store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('b',?,'@second:example.org','Second','Error')")
       .run(f.store.people()[0].id);
-    await f.manager.refreshRuntimeAgents();
+    await f.family.refreshRuntimeAgents();
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.store.agent("b").status, "Running");
     const starts = f.gateway.calls.filter((call) => call.op === "start");
     assert.deepEqual(starts.map((call) => call.args.agent_id), ["b"]);
     assert.equal(f.gateway.calls.filter((call) => call.op === "stop").length, 0);
     f.codex.adapter.initializeAgent = async () => { throw new Error("Sign in with ChatGPT again."); };
-    await f.manager.refreshRuntimeAgents();
+    await f.family.refreshRuntimeAgents();
     assert.equal(f.store.agent("a").status, "Error");
     assert.match(f.store.agent("a").error ?? "", /Sign in/);
     assert.equal(f.gateway.calls.filter((call) => call.op === "stop").length, 0);
   } finally { await f.close(); }
+});
+
+test("a stuck effect cannot hold the settings lock indefinitely or cross the homeserver change", async (t) => {
+  const f = fixture(), active = deferred<{ text: string; images: [] }>(), entered = deferred();
+  const previous = f.store.settings();
+  f.codex.adapter.run = async () => { entered.resolve(); return active.promise; };
+  const turn = f.family.matrix.receive(f.event("$busy"));
+  try {
+    await entered.promise;
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const changing = f.family.writeSettings(() => f.family.configure({ ...f.next(), homeserver: "https://new.example.org" }, 30));
+    const failed = assert.rejects(changing, /did not stop in time/);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    t.mock.timers.tick(30);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(f.codex.calls.deactivations, 1);
+    t.mock.timers.tick(30);
+    await failed;
+    assert.deepEqual(f.store.settings(), previous);
+    assert.equal(f.family.paused, false);
+    assert.equal(f.gateway.calls.some(({ op }) => op === "stop"), false);
+    await f.family.writeSettings(() => f.family.configure(f.next()));
+    assert.equal(f.store.settings().model, "dynamic-model");
+  } finally {
+    t.mock.timers.reset();
+    active.resolve({ text: "Finished", images: [] });
+    await turn;
+    await f.close();
+  }
 });

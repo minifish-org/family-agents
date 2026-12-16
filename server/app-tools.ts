@@ -1,5 +1,6 @@
-import { AppError } from "./store.js";
-import { ScheduleStore, scheduleLocalTime, scheduleReceipt, type ScheduleScope, type TaskInput, type TaskUpdate } from "./schedules.js";
+import { AppError } from "./validation.js";
+import { familyTimeZone, scheduleLocalTime, type ScheduleScope, type TaskInput, type TaskUpdate } from "./schedules.js";
+import type { TaskActor } from "./task-actor.js";
 import { exportFile, analyzeData } from "./artifacts.js";
 import type { RuntimeAgent, RuntimeToolDefinition, RuntimeToolResult } from "./runtime.js";
 
@@ -55,7 +56,6 @@ export const familyToolDefinitions: RuntimeToolDefinition[] = [
   },
 ];
 
-export const familyTimeZone = () => process.env.FAMILY_TIME_ZONE || "Asia/Singapore";
 export function familyToolInstructions(now = Date.now()) {
   const zone = familyTimeZone();
   return `Current local time is ${scheduleLocalTime(now, zone)}. UTC is ${new Date(now).toISOString()}. Resolve relative dates in the owner's requested timezone or ${zone}.
@@ -75,7 +75,7 @@ type Invocation = {
   requireWeb?(): void;
 };
 
-export function applicationTools(schedules: ScheduleStore, invocation?: Invocation): NonNullable<RuntimeAgent["tools"]> {
+export function applicationTools(tasks: TaskActor, invocation?: Invocation): NonNullable<RuntimeAgent["tools"]> {
   let retrieved = false;
   return {
     onRetrieval() { retrieved = true; },
@@ -92,25 +92,22 @@ export function applicationTools(schedules: ScheduleStore, invocation?: Invocati
       const properties = definition.inputSchema.properties as Record<string, unknown>;
       if (Object.keys(args).some((key) => !Object.hasOwn(properties, key))) throw new AppError(400, "The tool arguments contain unsupported fields.");
       const scope = invocation.scope;
-      const request = { source_event_id: invocation.source_event_id, call_id: context.callId };
-      if (name === "task_list") return { text: JSON.stringify(schedules.list(scope).map(scheduleReceipt)) };
+      if (name === "task_list") return { text: JSON.stringify(tasks.receive({ type: "list", scope })) };
       if (name.startsWith("task_") && (!invocation.allowScheduling || retrieved))
         throw new AppError(403, "Scheduled or retrieved content cannot change tasks. Ask the owner for a separate text message.");
       if (name === "task_create") {
-        const saved = schedules.create(scope, args as TaskInput, request, invocation.requireWeb);
-        return { text: JSON.stringify({ saved: true, ...scheduleReceipt(saved) }) };
+        const request = { source_event_id: invocation.source_event_id, call_id: context.callId };
+        const receipt = tasks.receive({ type: "create", scope, input: args as TaskInput, request }, invocation.requireWeb);
+        return { text: JSON.stringify(receipt) };
       }
       if (name === "task_update" || name === "task_cancel") {
         const { id, version, ...changes } = args;
         if (typeof id !== "string" || typeof version !== "number" || !Number.isSafeInteger(version) || version < 1)
           throw new AppError(400, "List tasks and use the exact task ID and version.");
-        if (name === "task_update") {
-          const saved = schedules.update(scope, id, version, changes as TaskUpdate, invocation.requireWeb);
-          return { text: JSON.stringify({ saved: true, ...scheduleReceipt(saved) }) };
-        }
-        const cancelled = schedules.cancel(scope, id, version);
-        if (!cancelled) throw new AppError(404, "That task was not found in this conversation.");
-        return { text: JSON.stringify({ cancelled: cancelled.state === "cancelled", ...scheduleReceipt(cancelled) }) };
+        const receipt = name === "task_cancel"
+          ? tasks.receive({ type: "cancel", scope, id, version })
+          : tasks.receive({ type: "update", scope, id, version, changes: changes as TaskUpdate }, invocation.requireWeb);
+        return { text: JSON.stringify(receipt) };
       }
       if (name === "export_file") {
         const file = await exportFile(args as unknown as Parameters<typeof exportFile>[0], context.signal);

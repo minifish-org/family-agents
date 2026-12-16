@@ -2,15 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
-import { CodexRuntime, type ChatGptAuthentication } from "./codex-runtime.js";
+import { CodexActor, type ChatGptAuthentication } from "./codex-actor.js";
 import { taskResultSchema } from "./task-execution.js";
-import { applicationTools, familyToolInstructions } from "./app-tools.js";
-import { ScheduleStore } from "./schedules.js";
+import { FamilyAgents } from "./family.js";
+import { Store } from "./store.js";
 import type { RuntimeTools } from "./runtime.js";
 
 test("native application tools upgrade existing history, rotate run capabilities, and isolate simultaneous Agents", {
@@ -25,6 +24,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     ["Cancel the parcel reminder.", 'const [{id,version}]=JSON.parse((await tools.mcp__family_app__task_list({})).content[0].text);text(await tools.mcp__family_app__task_cancel({id,version}));'],
   ]);
   let fixtureError: unknown;
+  let family: FamilyAgents | undefined;
   const server = createServer((request, response) => {
     void (async () => {
       let raw = "";
@@ -35,7 +35,7 @@ test("native application tools upgrade existing history, rotate run capabilities
       const label = user.content.find((item: any) => item.type === "input_text").text;
       const id = `response-${requests.length}`;
       let item: any = { type: "message", id: `answer-${requests.length}`, role: "assistant", content: [{ type: "output_text", text: `Finished ${label}` }] };
-      if (label === "OFFLINE TASK")
+      if (label === "OFFLINE TASK" || label.startsWith("Run only this previously authorized task."))
         item.content[0].text = JSON.stringify({ status: "ask", message: "Is it ready?", progress: null, next_check: null });
       if (label === "OFFLINE TASK" && !seen.has(label)) {
         seen.add(label);
@@ -74,7 +74,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     loginStatus: () => undefined, sanitizeError: (error: unknown) => error instanceof Error ? error.message : String(error),
     close: async () => {}, cancel: async () => {},
   }) as unknown as ChatGptAuthentication;
-  const runtime = new CodexRuntime(directory, { client, authentication });
+  const runtime = new CodexActor(directory, { client, authentication });
   const defaults = { model: "gpt-6.1-terra", thinking_level: "low" };
   const tools = (owner: string): RuntimeTools => ({
     definitions: [{ name: "export_file", description: "Create a fixture file.", inputSchema: {
@@ -164,31 +164,63 @@ test("native application tools upgrade existing history, rotate run capabilities
     const mainInput = JSON.stringify(requests.find((body) => JSON.stringify(body.input).includes("MAIN FOLLOWUP AFTER RESTART"))?.input);
     assert.match(mainInput, /ORIGINAL HISTORY PROOF/);
     assert.doesNotMatch(mainInput, /BUDGET ROOT|TRAVEL ROOT/);
-    const db = new DatabaseSync(":memory:");
-    try {
-      db.exec("CREATE TABLE agents(id TEXT PRIMARY KEY); INSERT INTO agents VALUES('a')");
-      const now = Date.parse("2026-11-06T04:00:00Z");
-      const schedules = new ScheduleStore(db, { now: () => now });
-      const scope = { agent_id: "a", room_id: "!dm:test", homeserver: "https://matrix.example.org",
-        agent_matrix_id: "@bot:test", owner_matrix_id: "@owner:test" };
-      let id: string | undefined;
-      for (const [index, text] of [...taskPrograms.keys()].entries()) {
-        const tools = applicationTools(schedules, {
-          scope, source_event_id: "$task-" + index, allowScheduling: true, check: async () => {},
-        });
-        await runtime.run({ id: "a", tools: { ...tools, instructions: familyToolInstructions(now) } }, defaults, text);
-        id ??= schedules.list(scope)[0]?.id;
-        assert.ok(id, "the native tool created a task");
-        const saved = schedules.get(scope, id)!;
-        assert.equal(saved.version, index + 1);
-        assert.equal(saved.next_run, now + (index ? 86400_000 : 3600_000));
-        assert.equal(saved.state, index === 2 ? "cancelled" : "pending");
-      }
-      assert.equal(mapping().threadId, original);
-    } finally { db.close(); }
+    // Exercise real Code Mode calls through owner admission, tool authorization, durable wakes and delivery.
+    let now = Date.parse("2026-11-06T04:00:00Z");
+    const store = new Store(directory, () => now);
+    const scope = { agent_id: "a", room_id: "!dm:test", homeserver: "https://matrix.example.org",
+      agent_matrix_id: "@bot:test", owner_matrix_id: "@owner:test" };
+    const owner = store.addPerson(scope.owner_matrix_id, "Owner");
+    store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('a',?,?,'Assistant','Running')")
+      .run(owner.id, scope.agent_matrix_id);
+    store.saveSettings({ ...store.settings(), ...defaults, homeserver: scope.homeserver });
+    const members = [scope.owner_matrix_id, scope.agent_matrix_id];
+    const deliveries: any[] = [];
+    const gateway = Object.assign(new EventEmitter(), {
+      ready: true, async close() {},
+      async request(op: string, args: any) {
+        if (op === "send_message") deliveries.push(args);
+        return { is_direct: true, encrypted: true, members };
+      },
+    });
+    family = new FamilyAgents(store, gateway as any, runtime);
+    const send = (event_id: string, body: string, thread_root_id?: string) => family!.matrix.receive({
+      agent_id: "a", sender: owner.matrix_id, room_id: scope.room_id, event_id, body, thread_root_id, is_direct: true, members,
+    });
+    let id: string | undefined;
+    for (const [index, text] of [...taskPrograms.keys()].entries()) {
+      await send("$task-" + index, text);
+      id ??= store.schedules.list(scope)[0]?.id;
+      assert.ok(id, "the native tool created a task");
+      const saved = store.schedules.get(scope, id)!;
+      assert.equal(saved.version, index + 1);
+      assert.equal(saved.next_run, now + (index ? 86400_000 : 3600_000));
+      assert.equal(saved.state, index === 2 ? "cancelled" : "pending");
+      assert.equal(deliveries.at(-1).text, "Finished " + text);
+    }
+    assert.equal(mapping().threadId, original);
+    const followUp = "Ask me in an hour if the parcel is ready.";
+    taskPrograms.set(followUp, 'text(await tools.mcp__family_app__task_create({text:"Collect the parcel",action:"agent",source:"owner",schedule:"adaptive",completion_criteria:"I confirm collection",delay_seconds:3600}));');
+    await send("$follow-up", followUp, "$parcel");
+    const [task] = store.schedules.list(scope);
+    assert.equal(task.schedule, "adaptive");
+    const before = configurations.length;
+    await runtime.deactivate();
+    now = task.next_run;
+    await family.pollScheduled();
+    assert.equal(configurations.length, before, "a cold scheduled check cannot register application tools");
+    assert.equal(store.schedules.get(scope, task.id)?.state, "needs_attention");
+    assert.deepEqual(requests.at(-1).text.format.schema, taskResultSchema);
+    const answer = deliveries.at(-1);
+    assert.equal(answer.text, "Is it ready?");
+    assert.equal(answer.thread_root_id, "$parcel");
+    assert.equal(answer.reply_to_event_id, "$follow-up");
+    assert.match(answer.txn_id, /^schedule-/);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM actor_messages").get()!.n, 0);
+    assert.equal(mapping().threadId, original);
     assert.ifError(fixtureError);
   } finally {
-    await runtime.close(); server.closeAllConnections();
+    if (family) await family.close(); else await runtime.close();
+    server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(directory, { recursive: true, force: true });
   }

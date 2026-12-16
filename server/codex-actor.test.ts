@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, unl
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexRuntime, type CodexConnection, type ChatGptAuthentication } from "./codex-runtime.js";
+import { CodexActor, type CodexConnection, type ChatGptAuthentication } from "./codex-actor.js";
 
 class FakeCodex extends EventEmitter implements CodexConnection {
   readonly homeDir: string;
@@ -116,8 +116,8 @@ class FakeAuthentication extends EventEmitter implements ChatGptAuthentication {
 const defaults = { model: "codex-model", thinking_level: "ultra" };
 const generatedPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 function fixture(options: { turnTimeoutMs?: number; interruptTimeoutMs?: number; loginTimeoutMs?: number } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), "family-codex-runtime-"));
-  const client = new FakeCodex(dir), authentication = new FakeAuthentication(), runtime = new CodexRuntime(dir, { client, authentication, ...options });
+  const dir = mkdtempSync(join(tmpdir(), "family-codex-actor-"));
+  const client = new FakeCodex(dir), authentication = new FakeAuthentication(), runtime = new CodexActor(dir, { client, authentication, ...options });
   authentication.beforeCommit = (reason) => (runtime as any).beforeCredentialCommit(reason);
   return { dir, client, authentication, runtime, async close() { await runtime.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
@@ -356,6 +356,29 @@ test("stopping one Agent interrupts only its turn while another Agent completes"
     assert.equal(f.client.closes, 0);
     f.client.complete("thread-2", "turn-2", "Still running");
     assert.equal((await b).text, "Still running");
+  } finally { await f.close(); }
+});
+
+test("a thread acknowledgement from a disconnected Codex process cannot start a turn on its successor", async () => {
+  const f = fixture();
+  const request = f.client.request.bind(f.client);
+  let disconnect = true;
+  f.client.request = async <T>(method: string, params?: unknown): Promise<T> => {
+    const reply = await request<T>(method, params);
+    if (method === "thread/start" && disconnect) {
+      disconnect = false;
+      f.client.emit("disconnect", new Error("Disconnected while opening the thread."));
+    }
+    return reply;
+  };
+  f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Fresh answer");
+  try {
+    await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Old"), /disconnect/i);
+    assert.equal(f.client.turnCounter, 0);
+    assert.equal((await f.runtime.run({ id: "a" }, defaults, "Fresh")).text, "Fresh answer");
+    assert.equal(f.client.threadCounter, 2);
+    assert.equal(f.client.turnCounter, 1);
+    assert.equal(f.client.calls.find((call) => call.method === "turn/start")!.params.threadId, "thread-2");
   } finally { await f.close(); }
 });
 
@@ -645,7 +668,7 @@ test("SIWC refresh drains existing turn leases before restarting and resuming na
   } finally { await f.close(); }
 });
 
-test("committed SIWC authorization notifies Manager without exposing the access token", async () => {
+test("committed SIWC authorization notifies the Agent host without exposing the access token", async () => {
   const f = fixture(); let changes = 0;
   f.runtime.onAuthenticationChanged = () => { changes++; };
   try {
@@ -778,13 +801,13 @@ test("all three connections coexist and sign out removes only the selected crede
 });
 
 test("saved authentication selection survives restart despite other configured connections", async () => {
-  const f = fixture(); let restarted: CodexRuntime | undefined;
+  const f = fixture(); let restarted: CodexActor | undefined;
   try {
     f.authentication.token = "fixture-siwc-token";
     await f.runtime.account();
     await f.runtime.login({type: "apiKey", apiKey: "fixture-selected-api-key", version: (await f.runtime.account()).version});
     await f.runtime.close();
-    restarted = new CodexRuntime(f.dir, {client: f.client, authentication: f.authentication});
+    restarted = new CodexActor(f.dir, {client: f.client, authentication: f.authentication});
     const account = await restarted.account();
     assert.equal(account.selected_auth_method, "apiKey");
     assert.equal(account.connections.siwc.configured, true);
@@ -1011,4 +1034,21 @@ test("model discovery never takes a second admission lease while SIWC completion
     await completion;
     assert.equal((await f.runtime.account()).selected_auth_method, "siwc");
   } finally {await f.close();}
+});
+
+test("late completion and denied approval before the next turn acknowledgement belong to the retired turn", async () => {
+  const f = fixture();
+  try {
+    f.client.onTurn = ({ threadId }, turnId) => f.client.complete(threadId, turnId, "First reply");
+    assert.equal((await f.runtime.run({ id: "a" }, defaults, "First")).text, "First reply");
+    f.client.onTurn = ({ threadId }, turnId) => {
+      f.client.emit("approval-denied", { threadId, turnId: "turn-1" });
+      f.client.complete(threadId, "turn-1", "Obsolete reply");
+      f.client.complete(threadId, turnId, "Current reply");
+      f.client.complete(threadId, turnId, "Duplicate completion");
+    };
+    assert.equal((await f.runtime.run({ id: "a" }, defaults, "Second")).text, "Current reply");
+    assert.equal(f.client.turnCounter, 2);
+    assert.equal(f.client.threadCounter, 1);
+  } finally { await f.close(); }
 });

@@ -132,11 +132,19 @@ test("Codex process crash rejects all work and a later request reconnects withou
   } finally { await f.close(); }
 });
 
-test("Codex invalid framing and timeouts disconnect safely instead of replaying requests", async () => {
-  const f = fixture({ requestTimeoutMs: 100 });
+test("Codex invalid framing and timeouts disconnect safely instead of replaying requests", async (t) => {
+  const f = fixture();
   try {
     await assert.rejects(f.client.request("invalid"), /invalid protocol/);
-    await assert.rejects(f.client.request("hang"), /timed out/);
+    await f.client.start();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      const timeout = assert.rejects(f.client.request("hang"), /timed out/);
+      // The peer read the hanging request before it could answer this one.
+      await f.client.request("echo", { value: "ready" });
+      t.mock.timers.tick(30_000);
+      await timeout;
+    } finally { t.mock.timers.reset(); }
     assert.deepEqual(await f.client.request("echo", { value: "new" }), { value: "new" });
   } finally { await f.close(); }
 });

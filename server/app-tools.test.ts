@@ -1,8 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Store } from "./store.js";
+import { TaskActor } from "./task-actor.js";
 import { applicationTools, familyToolDefinitions } from "./app-tools.js";
-import { ScheduleStore, type ScheduleScope } from "./schedules.js";
+import type { ScheduleScope } from "./schedules.js";
 import type { RuntimeToolResult } from "./runtime.js";
 
 const scope: ScheduleScope = {
@@ -13,17 +17,24 @@ const foreign = { ...scope, agent_id: "b", room_id: "!second-dm:example.org", ag
 const decode = (result: RuntimeToolResult) => JSON.parse(result.text);
 
 function fixture() {
-  const db = new DatabaseSync(":memory:");
-  db.exec("PRAGMA foreign_keys=ON; CREATE TABLE agents(id TEXT PRIMARY KEY); INSERT INTO agents VALUES('a'),('b')");
-  const now = { value: Date.parse("2026-11-06T04:00:00Z") }, schedules = new ScheduleStore(db, { now: () => now.value });
+  const dir = mkdtempSync(join(tmpdir(), "family-task-tools-"));
+  const now = { value: Date.parse("2026-11-06T04:00:00Z") };
+  const store = new Store(dir, () => now.value), tasks = new TaskActor(store);
+  store.saveSettings({ ...store.settings(), homeserver: scope.homeserver });
+  for (const identity of [scope, foreign]) {
+    const person = store.addPerson(identity.owner_matrix_id, "Owner");
+    store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name) VALUES(?,?,?,'Assistant')")
+      .run(identity.agent_id, person.id, identity.agent_matrix_id);
+  }
   const controller = new AbortController();
   let checks = 0;
-  const make = (overrides: Partial<Parameters<typeof applicationTools>[1]> = {}) => applicationTools(schedules, {
+  const make = (overrides: Partial<Parameters<typeof applicationTools>[1]> = {}) => applicationTools(tasks, {
     scope, source_event_id: "$owner-message", allowScheduling: true,
     check: async () => { checks++; }, ...overrides,
   });
   const context = (callId = "call-1") => ({ callId, signal: controller.signal });
-  return { db, now, schedules, controller, make, context, checks: () => checks, close: () => db.close() };
+  return { now, tasks, schedules: store.schedules, controller, make, context, checks: () => checks,
+    close() { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 test("the application exposes only the six fixed family tools with bounded object schemas", () => {
@@ -129,7 +140,7 @@ test("untrusted scheduled content cannot create, edit, complete or cancel tasks"
 test("active owner checks and cancellation prevent scheduling and late artifact results", async () => {
   const f = fixture();
   try {
-    const missing = applicationTools(f.schedules);
+    const missing = applicationTools(f.tasks);
     await assert.rejects(missing.execute("task_list", {}, f.context()), /active owner message/);
     const inactive = f.make({ check: async () => { throw new Error("Owner room is no longer valid"); } });
     await assert.rejects(inactive.execute("task_create", { text: "Do not save", delay_seconds: 1 }, f.context()), /no longer valid/);

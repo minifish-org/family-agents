@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.js";
-import { Manager } from "./manager.js";
+import { FamilyAgents } from "./family.js";
 import { createApp } from "./app.js";
 
 class FakeGateway extends EventEmitter {
@@ -35,7 +35,7 @@ class FakeGateway extends EventEmitter {
   async close() {}
 }
 test("owner-only DM routing, persistent duplicates, images and outbound transaction IDs", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "family-manager-"));
+  const dir = mkdtempSync(join(tmpdir(), "family-"));
   const s = new Store(dir),
     g = new FakeGateway();
   let runs = 0;
@@ -51,7 +51,7 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
     stopAgent: async () => {},
     close: async () => {},
   };
-  const m = new Manager(s, g as any, codex as any);
+  const m = new FamilyAgents(s, g as any, codex as any);
   try {
     s.saveSettings({ ...s.settings(), homeserver: "https://matrix.example.org", model: "fixture-model" });
     const p = s.addPerson("@owner:example.org", "Owner");
@@ -60,8 +60,9 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
         "INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('a',?,'@bot:example.org','Bot','Running')",
       )
       .run(p.id);
+    g.emit("event", { event: "status", agent_id: "a", status: "running" });
     const event = {
-      event: "message",
+      event: "message" as const,
       agent_id: "a",
       event_id: "$1",
       room_id: "!dm:example.org",
@@ -71,15 +72,15 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
       members: [p.matrix_id, "@bot:example.org"],
       media: { data: "aGVsbG8=", mime_type: "image/png" },
     };
-    await m.receive({ ...event, sender: "@stranger:example.org" });
-    await m.receive({
+    await m.matrix.receive({ ...event, sender: "@stranger:example.org" });
+    await m.matrix.receive({
       ...event,
       members: [...event.members, "@third:example.org"],
     });
-    await m.receive({ ...event, is_direct: false });
+    await m.matrix.receive({ ...event, is_direct: false });
     assert.equal(runs, 0);
-    await m.receive(event);
-    await m.receive(event);
+    await m.matrix.receive(event);
+    await m.matrix.receive(event);
     assert.equal(runs, 1);
     const sends = g.calls.filter((c) => c.op === "send_message");
     assert.equal(sends.length, 1);
@@ -87,7 +88,7 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
     assert.equal(sends[0].args.room_id, event.room_id);
     assert.equal(s.outbox("a").length, 0);
     g.safe = false;
-    await m.receive({ ...event, event_id: "$2" });
+    await m.matrix.receive({ ...event, event_id: "$2" });
     assert.equal(runs, 1);
     assert.equal(s.agent("a").status, "Error");
     const app = createApp(m);
@@ -126,6 +127,8 @@ function fixture() {
   const calls = { runs: 0, stops: 0, initializations: 0 };
   const codex = {
     sanitizeError: (error: unknown) => String(error),
+    selection: async () => ({ thinking_level: "low" }),
+    validate: async () => {},
     initializeAgent: async () => {
       calls.initializations++;
     },
@@ -138,9 +141,9 @@ function fixture() {
     },
     close: async () => {},
   };
-  const manager = new Manager(store, gateway as any, codex as any);
+  const family = new FamilyAgents(store, gateway as any, codex as any);
   const event = {
-    event: "message",
+    event: "message" as const,
     agent_id: "a",
     event_id: "$one",
     room_id: "!dm:example.org",
@@ -155,10 +158,10 @@ function fixture() {
     gateway,
     codex,
     calls,
-    manager,
+    family,
     event,
     close: async () => {
-      await manager.close();
+      await family.close();
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -167,7 +170,7 @@ function fixture() {
 test("rejected attachments are acknowledged and a fresh message can continue after a model error", async () => {
   const f = fixture();
   try {
-    await f.manager.receive({
+    await f.family.matrix.receive({
       ...f.event,
       event_id: "$unsupported",
       media: { data: "aGVsbG8=", mime_type: "image/svg+xml" },
@@ -189,16 +192,16 @@ test("rejected attachments are acknowledged and a fresh message can continue aft
       f.calls.runs++;
       throw new Error("Model temporarily unavailable.");
     };
-    await f.manager.receive({ ...f.event, event_id: "$failed" });
+    await f.family.matrix.receive({ ...f.event, event_id: "$failed" });
     assert.equal(f.store.agent("a").status, "Error");
     f.codex.run = async () => {
       f.calls.runs++;
       return { text: "Recovered", images: [] };
     };
-    await f.manager.receive({ ...f.event, event_id: "$fresh" });
+    await f.family.matrix.receive({ ...f.event, event_id: "$fresh" });
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.calls.runs, 2);
-    await f.manager.receive({ ...f.event, event_id: "$failed" });
+    await f.family.matrix.receive({ ...f.event, event_id: "$failed" });
     assert.equal(
       f.calls.runs,
       2,
@@ -225,10 +228,10 @@ test("encrypted documents preserve the owner's request, extract bounded text, an
       ...f.event, event_id: "$document", body: "Compare the amounts in this document.",
       document: { data: Buffer.from("Month,Amount\nJanuary,17\nFebruary,23\n").toString("base64"), mime_type: "text/csv", filename: "monthly.csv" },
     };
-    await f.manager.receive({ ...event, sender: "@stranger:example.org" });
+    await f.family.matrix.receive({ ...event, sender: "@stranger:example.org" });
     assert.equal(f.store.db.prepare("SELECT COUNT(*) AS count FROM inbox").get()!.count, 0);
-    await f.manager.receive(event);
-    await f.manager.receive(event);
+    await f.family.matrix.receive(event);
+    await f.family.matrix.receive(event);
     assert.equal(f.calls.runs, 1);
     assert.ok(input.startsWith(event.body));
     assert.match(input, /Filename: "monthly\.csv"/);
@@ -240,7 +243,7 @@ test("encrypted documents preserve the owner's request, extract bounded text, an
     assert.equal(validationsAtRun[0], 2,
       "membership is checked again after extraction and before model execution");
 
-    await f.manager.receive({ ...event, event_id: "$long-document", document: { ...event.document, data: Buffer.from("The document text.\n".repeat(5000)).toString("base64") } });
+    await f.family.matrix.receive({ ...event, event_id: "$long-document", document: { ...event.document, data: Buffer.from("The document text.\n".repeat(5000)).toString("base64") } });
     assert.equal(f.calls.runs, 2);
     assert.ok(input.startsWith(event.body));
     assert.ok(input.length <= 48_000);
@@ -259,7 +262,7 @@ test("document rejections are durably acknowledged without model execution or re
       { event_id: "$multiple-attachments", media: { data: "aGVsbG8=", mime_type: "image/png" }, document: { data: "aGVsbG8=", mime_type: "text/plain", filename: "notes.txt" } },
     ];
     for (const rejected of cases) {
-      await f.manager.receive({ ...f.event, ...rejected });
+      await f.family.matrix.receive({ ...f.event, ...rejected });
       const row = f.store.db.prepare("SELECT state,payload FROM inbox WHERE event_id=?").get(rejected.event_id)!;
       assert.equal(row.state, "rejected");
       const payload = JSON.parse(row.payload as string);
@@ -287,7 +290,7 @@ test("Matrix reconnection restores processing after a transient transport failur
     assert.equal(f.store.agent("a").status, "Stopped");
     assert.ok(f.store.agent("a").error);
     assert.ok(!f.store.agent("a").error?.includes("fixture-private-key"));
-    await f.manager.receive(f.event);
+    await f.family.matrix.receive(f.event);
     assert.equal(f.calls.runs, 0);
     assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$one'").get()!.state, "queued");
     f.gateway.emit("event", { event: "status", agent_id: "a", status: "reconnecting", error: "Matrix is still reconnecting." });
@@ -296,11 +299,47 @@ test("Matrix reconnection restores processing after a transient transport failur
     f.gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.store.agent("a").error, null);
-    await f.manager.serial.run("a", async () => {});
+    await f.family.store.host.drain();
     assert.equal(f.calls.runs, 1);
     assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$one'").get()!.state, "done");
     assert.equal(f.gateway.calls.filter((call) => call.op === "start").length, 0);
   } finally { await f.close(); }
+});
+
+test("a disconnect during owner validation keeps unclaimed input in order, including a parsed document", async () => {
+  for (const document of [false, true]) {
+    const f = fixture();
+    const validated = f.gateway.request.bind(f.gateway);
+    let validations = 0;
+    const inputs: string[] = [];
+    f.gateway.request = async (op, args) => {
+      const response = await validated(op, args);
+      if (op === "validate_room" && ++validations === (document ? 2 : 1)) {
+        f.gateway.emit("event", { event: "status", agent_id: "a", status: "reconnecting", error: "Sync interrupted." });
+        if (document) throw new Error("Membership read failed");
+      }
+      return response;
+    };
+    f.codex.run = async (...args) => {
+      inputs.push(String(args[2]).split("\n")[0]);
+      return { text: "Reply", images: [] };
+    };
+    try {
+      await f.family.matrix.receive({ ...f.event, ...(document && {
+        document: { data: Buffer.from("Notes").toString("base64"), mime_type: "text/plain", filename: "notes.txt" },
+      }) });
+      await f.family.matrix.receive({ ...f.event, event_id: "$two", body: "Next" });
+      assert.equal(f.store.agent("a").error, "Sync interrupted.");
+      assert.deepEqual(f.store.pending("a").map((item) => item.event_id), ["$one", "$two"]);
+      assert.deepEqual(inputs, []);
+      assert.equal(f.store.outbox("a").length, 0);
+      f.gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
+      await f.store.host.drain();
+      assert.deepEqual(inputs, ["Hello", "Next"]);
+      assert.equal(f.store.pending("a").length, 0);
+      assert.equal(f.store.agent("a").error, null);
+    } finally { await f.close(); }
+  }
 });
 
 test("Matrix status failures retain useful details while redacting provider secrets", async () => {
@@ -345,29 +384,29 @@ test("Matrix running notifications preserve Agent errors until verified runtime 
   try {
     const run = f.codex.run;
     f.codex.run = async () => { throw new Error("Saved model session cannot be resumed."); };
-    await f.manager.receive(f.event);
+    await f.family.matrix.receive(f.event);
     for (const status of ["running", "Running"]) {
       f.gateway.emit("event", { event: "status", agent_id: "a", status });
       assert.equal(f.store.agent("a").status, "Error");
       assert.match(f.store.agent("a").error ?? "", /Saved model session/);
     }
-    const health = await (await createApp(f.manager).request("/api/health")).json();
+    const health = await (await createApp(f.family).request("/api/health")).json();
     assert.equal(health.agents[0].status, "Error");
     assert.match(health.agents[0].error, /Saved model session/);
     f.codex.run = run;
-    await f.manager.receive({ ...f.event, event_id: "$fresh" });
+    await f.family.matrix.receive({ ...f.event, event_id: "$fresh" });
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.store.agent("a").error, null);
     assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$one'").get()!.state, "failed");
 
     const initializeAgent = f.codex.initializeAgent;
     f.codex.initializeAgent = async () => { throw new Error("Reconnect the model account."); };
-    await f.manager.refreshRuntimeAgents();
+    await f.family.refreshRuntimeAgents();
     f.gateway.emit("event", { event: "status", agent_id: "a", status: "Running" });
     assert.equal(f.store.agent("a").status, "Error");
     assert.match(f.store.agent("a").error ?? "", /Reconnect the model account/);
     f.codex.initializeAgent = initializeAgent;
-    await f.manager.refreshRuntimeAgents();
+    await f.family.refreshRuntimeAgents();
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.store.agent("a").error, null);
     assert.equal(f.gateway.calls.filter((call) => call.op === "start").length, 0);
@@ -387,16 +426,16 @@ test("stale lifecycle and configuration edits never interrupt the active Agent",
     return { text: "Completed before stale edit", images: [] };
   };
   try {
-    const receive = f.manager.receive(f.event);
+    const receive = f.family.matrix.receive(f.event);
     await began;
-    const staleStop = f.manager.lifecycle("a", "stop", 999);
+    const staleStop = f.family.lifecycle("a", "stop", 999);
     assert.equal(f.calls.stops, 0);
     release();
     await receive;
     await assert.rejects(staleStop, { status: 409 });
-    await assert.rejects(f.manager.delete("a", 999), { status: 409 });
+    await assert.rejects(f.family.delete("a", 999), { status: 409 });
     await assert.rejects(
-      f.manager.edit("a", {
+      f.family.edit("a", {
         version: 999,
         matrix_id: "@bot:example.org",
         display_name: "Changed",
@@ -431,7 +470,7 @@ test("changing a stopped Agent Matrix identity isolates old queued work and stor
     const oldStore = join(f.dir, "matrix", "a");
     mkdirSync(oldStore, { recursive: true });
     writeFileSync(join(oldStore, "old-device"), "old");
-    const agent = await f.manager.edit("a", {
+    const agent = await f.family.edit("a", {
       version: 1,
       matrix_id: "@replacement:example.org",
       password: "replacement-password",
@@ -471,11 +510,10 @@ test("homeserver changes isolate work and crypto stores for running and stopped 
       mkdirSync(path, { recursive: true });
       writeFileSync(join(path, "device"), "old");
     }
-    f.store.saveSettings({
+    await f.family.configure({
       ...f.store.settings(),
       homeserver: "https://new.example.org",
     });
-    await f.manager.reconnectAll();
     for (const id of ["a", "b"]) {
       assert.equal(f.store.pending(id).length, 0);
       assert.equal(f.store.outbox(id).length, 0);
@@ -499,14 +537,14 @@ test("failed outbound delivery is visible and retry keeps the original transacti
   const f = fixture();
   try {
     f.gateway.failSend = true;
-    await f.manager.receive(f.event);
+    await f.family.matrix.receive(f.event);
     assert.equal(f.calls.runs, 1);
     assert.equal(f.store.agent("a").status, "Error");
     assert.match(f.store.agent("a").error ?? "", /^Reply delivery pending:/);
     const pending = f.store.outbox("a");
     assert.equal(pending.length, 1);
     f.gateway.failSend = false;
-    await f.manager.lifecycle("a", "start", f.store.agent("a").version);
+    await f.family.lifecycle("a", "start", f.store.agent("a").version);
     assert.equal(f.store.agent("a").status, "Running");
     assert.equal(f.store.outbox("a").length, 0);
     assert.equal(f.calls.runs, 1);
@@ -514,13 +552,13 @@ test("failed outbound delivery is visible and retry keeps the original transacti
     assert.equal(sends.length, 2);
     assert.equal(sends[0].args.txn_id, pending[0].id);
     assert.equal(sends[1].args.txn_id, pending[0].id);
-    await f.manager.proactive("a", {
+    await f.family.proactive("a", {
       room_id: f.event.room_id,
       txn_id: "operator-one",
       text: "Proactive reply",
     });
     await assert.rejects(
-      f.manager.proactive("a", {
+      f.family.proactive("a", {
         room_id: f.event.room_id,
         txn_id: "operator-one",
         text: "Different reply",
@@ -530,7 +568,7 @@ test("failed outbound delivery is visible and retry keeps the original transacti
     const count = f.gateway.calls.filter(
       (call) => call.op === "send_message",
     ).length;
-    await f.manager.proactive("a", {
+    await f.family.proactive("a", {
       room_id: f.event.room_id,
       txn_id: "operator-one",
       text: "Proactive reply",
@@ -547,28 +585,85 @@ test("failed outbound delivery is visible and retry keeps the original transacti
 
 test("restart preserves interrupted-run warning without replaying the old Agent prompt", async () => {
   const f = fixture();
-  let restored: Store | undefined, manager: Manager | undefined;
+  let restored: Store | undefined, family: FamilyAgents | undefined;
   try {
     f.store.enqueue("a", "$interrupted", "!dm:example.org", f.event);
-    f.store.mark("a", "$interrupted", "running");
+    assert.ok(f.store.claim(f.store.pending("a")[0].mail));
     f.store.close();
     restored = new Store(f.dir);
-    manager = new Manager(restored, f.gateway as any, f.codex as any);
-    await manager.restore();
+    family = new FamilyAgents(restored, f.gateway as any, f.codex as any);
+    await family.restore();
     assert.equal(restored.agent("a").status, "Running");
     assert.match(
       restored.agent("a").error ?? "",
       /previous reply was interrupted/i,
     );
     assert.equal(f.calls.runs, 0);
-    await manager.receive({ ...f.event, event_id: "$interrupted" });
+    await family.matrix.receive({ ...f.event, event_id: "$interrupted" });
     assert.equal(f.calls.runs, 0);
-    await manager.receive({ ...f.event, event_id: "$new" });
+    await family.matrix.receive({ ...f.event, event_id: "$new" });
     assert.equal(f.calls.runs, 1);
     assert.equal(restored.agent("a").error, null);
   } finally {
-    if (manager) await manager.close();
+    if (family) await family.close();
     else restored?.close();
     rmSync(f.dir, { recursive: true, force: true });
   }
+});
+
+test("a failed identity change rolls back credentials, tasks and mailbox state and reconnects the original account", async () => {
+  const f = fixture();
+  try {
+    const scope = f.store.scope("a", f.event.room_id);
+    const task = f.store.schedules.create(scope, { schedule: "once", action: "message", text: "Original", delay_seconds: 5 },
+      { source_event_id: f.event.event_id, call_id: "original" });
+    f.store.db.exec(`CREATE TRIGGER fail_reset BEFORE INSERT ON matrix_resets BEGIN SELECT RAISE(ABORT, 'reset failure'); END`);
+    await assert.rejects(f.family.edit("a", {
+      version: 1, matrix_id: "@new:example.org", password: "new-password", display_name: "New",
+    }), /reset failure/);
+    assert.equal(f.store.password("a"), "matrix-password");
+    assert.deepEqual(f.store.scope("a", f.event.room_id), scope);
+    assert.equal(f.store.agent("a").version, 1);
+    assert.equal(f.store.agent("a").status, "Running");
+    assert.equal(f.store.schedules.get(scope, task.id)?.state, "pending");
+    assert.equal(f.store.db.prepare("SELECT count(*) n FROM actor_messages WHERE actor='task'").get()!.n, 1);
+    assert.equal(f.gateway.calls.find(({ op }) => op === "start")!.args.matrix_id, scope.agent_matrix_id);
+  } finally { await f.close(); }
+});
+
+test("a reset committed just before termination archives the old Matrix device before reconnecting", async () => {
+  const f = fixture();
+  const device = join(f.dir, "matrix", "a");
+  const spool = join(device, "pending-events.json");
+  mkdirSync(device, { recursive: true });
+  writeFileSync(spool, "retired");
+  let restored: FamilyAgents | undefined;
+  try {
+    const scope = f.store.scope("a", f.event.room_id);
+    const task = f.store.schedules.create(scope, { schedule: "once", action: "message", text: "Old", delay_seconds: 1 },
+      { source_event_id: f.event.event_id, call_id: "old" });
+    f.store.enqueue("a", "$old", f.event.room_id, f.event);
+    f.store.addOutbox("a", f.event.room_id, { text: "Old reply" });
+    f.store.transaction(() => {
+      f.store.isolate("a");
+      f.store.saveSettings({ ...f.store.settings(), homeserver: "https://new.example.org" });
+    });
+    await f.family.close();
+    const store = new Store(f.dir);
+    const request = f.gateway.request.bind(f.gateway);
+    let cleanAtStart = false;
+    f.gateway.request = async (op, args) => {
+      if (op === "start") cleanAtStart = !existsSync(spool) && args.homeserver === "https://new.example.org";
+      return request(op, args);
+    };
+    restored = new FamilyAgents(store, f.gateway as any, f.codex as any);
+    await restored.restore();
+    assert.ok(cleanAtStart);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM matrix_resets").get()!.n, 0);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM actor_messages").get()!.n, 0);
+    assert.equal(store.schedules.get(scope, task.id)?.state, "cancelled");
+    assert.equal(readdirSync(join(f.dir, "matrix-archives")).length, 1);
+    assert.equal(f.calls.runs, 0);
+    assert.equal(f.gateway.calls.some(({ op }) => op === "send_message"), false);
+  } finally { await restored?.close(); await f.close(); }
 });

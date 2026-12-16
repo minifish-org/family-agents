@@ -37,6 +37,8 @@ Only encrypted, invite-only, one-to-one direct messages between an Agent and its
 
 Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools are limited to task management, document export and fixed analysis operations. Codex denies native filesystem access and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
 
+The [actor host](ARCHITECTURE.md) keeps pending owner messages, task wakeups and outbound deliveries in SQLite. A slow model turn occupies one assistant. Other assistants and fixed reminders can continue independently. The panel stays available when Codex is unavailable.
+
 ## Requirements
 
 Before installing, prepare:
@@ -234,7 +236,7 @@ By default, private data lives in `data/`, which is excluded from Git. The appli
 
 | Location inside `DATA_DIR` | Contents |
 | --- | --- |
-| `application.sqlite` | People, Agent metadata, shared settings, encrypted Matrix passwords, durable inbox/outbox, saved tasks, progress and occurrence records. |
+| `application.sqlite` | People, Agent metadata, shared settings, encrypted Matrix passwords, inbox/outbox payloads and receipts, actor mailboxes, device reset markers, saved tasks, progress and occurrence records. |
 | `credentials.key` | Key needed to decrypt stored Matrix passwords. |
 | `pi/`, `agents/<id>/sessions/` | Preserved legacy data on installations upgraded from Pi. |
 | `codex/home/` | Codex-native credentials and persistent conversation state. |
@@ -246,9 +248,11 @@ By default, private data lives in `data/`, which is excluded from Git. The appli
 
 **Stop the application and back up the entire data directory together.** Restore it with its ownership and private permissions intact. A database without its credential key, Codex files and Matrix stores is not a complete backup. Protect backups because they contain credentials, conversation content and encryption keys.
 
+**Upgrading an existing installation** requires the Node application and Rust Gateway from the same release. Start them with the existing data directory. The first open migrates the database in one transaction, retaining pending messages, delivery IDs, task progress and deadlines. No account reset or conversation import is needed. If the migration fails, correct the reported problem and restart. To downgrade, restore the pre-upgrade backup together with the earlier release. See [recovery guarantees](ARCHITECTURE.md#recovery).
+
 Normal restarts preserve Matrix devices and conversation state. Do not delete Matrix stores to troubleshoot a login error. An account with an existing signing identity needs its original signing secrets to verify a replacement device; a password alone is insufficient. Family Agents preserves native signing secrets separately and does not replace an unknown account identity.
 
-Interrupted model executions are not replayed automatically; send a fresh message to continue. Completed replies awaiting delivery are retried without rerunning the model, after rechecking room membership.
+After an interrupted model execution, send a fresh message to continue. The application retries completed replies awaiting delivery with the original transaction ID after checking room membership again. A remote server may have accepted a send before a connection failed. Cancelling a task cannot retract a message the server already accepted.
 
 `ScheduleStore` commits each occurrence, progress, next check and any outbound message together. Delivery retries use the same Matrix transaction ID and revalidate routing and the task version. An interrupted fixed message can safely resume. A model check with an uncertain outcome pauses for owner review. Old work cannot be delivered under a replacement identity or homeserver.
 
@@ -279,10 +283,10 @@ The endpoint returns core readiness and individual Agent statuses. A ready Gatew
 
 ## Development
 
-The application has two components:
+See [the architecture diagram and execution guarantees](ARCHITECTURE.md) for the actor boundaries.
 
-- **Node.js/TypeScript** runs Hono, the React UI, SQLite metadata, task scheduling, Codex App Server supervision and the Gateway connection.
-- **Rust Gateway:** the official `matrix-rust-sdk` handles Agent authentication, sync, encryption, profiles, and media. Communication with Node uses versioned JSONL; see [`gateway/PROTOCOL.md`](gateway/PROTOCOL.md).
+- **Node.js/TypeScript** runs Hono, serves the React UI and hosts the Task, Agent, Matrix and Codex actors. The actor host provides synchronous SQLite transitions, immediate and delayed mail, and tracking of work in flight.
+- **The Rust Gateway** uses the official `matrix-rust-sdk` for Agent authentication, sync, encryption, profiles and media. Node communicates with it over [versioned JSONL](gateway/PROTOCOL.md).
 
 To work on the application after `npm ci` and `npm run gateway:build`, start the backend in one terminal:
 
@@ -309,7 +313,7 @@ cargo clippy --locked --manifest-path gateway/Cargo.toml --all-targets -- -D war
 cargo fmt --check --manifest-path gateway/Cargo.toml
 ```
 
-Tests cover storage, credential handling, owner-only routing, lifecycle operations, persistent Codex threads, task recovery, progress and cancellation, and Gateway policies. Read [`AGENTS.md`](AGENTS.md) before changing architecture or routing, and [`VALIDATION.md`](VALIDATION.md) for deployment acceptance results and remaining limitations.
+After building the Gateway, set `GATEWAY_BIN="$PWD/gateway/target/release/family-matrix-gateway"` for the local login rejection and credential privacy regression. Tests cover crashes on both sides of a transaction commit, migration, actor isolation, owner-only routing, lifecycle operations, persistent Codex threads, task recovery, progress, cancellation and Gateway policies. Read [`AGENTS.md`](AGENTS.md) before changing architecture or routing, and [`VALIDATION.md`](VALIDATION.md) for deployment acceptance results and remaining limitations.
 
 Regenerate version-matched Codex protocol types with `npm run codex:generate` after installing the target CLI version. Integration tests exercise a fake stdio server without model credentials. Set `CODEX_BIN` when running `npm test` to include isolated native checks with a local model/search peer, dummy credentials and the real App Server. Native startup, authentication, live model inference, image understanding, and live search depend on the service host's CLI, credentials, and model access. Do not claim those live checks passed without running them.
 

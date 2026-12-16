@@ -2,8 +2,9 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
 import { EventEmitter } from "node:events";
+import { effect, type Outcome } from "./actor-host.js";
 import { taskResultSchema } from "./task-execution.js";
-import { AppError } from "./store.js";
+import { AppError } from "./validation.js";
 import { CodexClient, codexFeatures } from "./codex-client.js";
 import { ChatGptAuth } from "./chatgpt-auth.js";
 import { generatedImage, MAX_GENERATED_IMAGE_BYTES } from "./codex-image.js";
@@ -41,13 +42,20 @@ export interface CodexConnection extends EventEmitter {
   close(): Promise<void>;
 }
 type Session = { agentId: string; conversationId?: string; threadId: string; instructions: string; cwd: string; submitted: boolean; taskSource?: RuntimeAgent["taskSource"]; applicationTools: boolean };
-type Message = { text: string; phase?: string | null; completed: boolean };
+type AssistantMessage = { text: string; phase?: string | null; completed: boolean };
+type Notification = { type: "notification"; method: string; params: any }
+  | { type: "denied"; params: { threadId?: string; turnId?: string } };
+type CodexEvent = Notification
+  | { type: "connectionLost" }
+  | { type: "credentials"; reason: string }
+  | { type: "submitted"; state: Active; answer: Outcome<TurnStartResponse> }
+  | { type: "timeout"; state: Active };
 type Active = {
   agentId: string;
   threadId: string;
   turnId?: string;
-  early: Array<[string, any]>;
-  messages: Map<string, Message>;
+  early: Notification[];
+  messages: Map<string, AssistantMessage>;
   inputImages: RuntimeImage[];
   outputImages: RuntimeImage[];
   outputFiles: RuntimeFile[];
@@ -98,8 +106,8 @@ const directory = (path: string) => {
   chmodSync(path, 0o700);
 };
 
-/** Codex owns conversation history, credentials, compaction, models, and web search. */
-export class CodexRuntime implements AgentRuntime {
+/** One process actor. Native events are reduced synchronously, multiplexed by thread and turn. */
+export class CodexActor implements AgentRuntime {
   readonly client: CodexConnection;
   readonly authentication: ChatGptAuthentication;
   onAuthenticationChanged?: () => void;
@@ -121,6 +129,7 @@ export class CodexRuntime implements AgentRuntime {
   private authQueue: Promise<unknown> = Promise.resolve();
   private authChanging = false;
   private preparing = 0;
+  private connection = 0;
   private revision = 0;
   private loginState?: LoginState;
   private nativeLogin?: { id?: string; early: any[]; checkpoint: NativeAuthCheckpoint; timer?: NodeJS.Timeout };
@@ -141,36 +150,67 @@ export class CodexRuntime implements AgentRuntime {
       beforeCommit: (reason) => this.beforeCredentialCommit(reason),
     });
     this.authState = new CodexAuthState(dataDir, this.client.homeDir);
-    this.authentication.on("changed", (reason: string) => {
-      this.ensureAuthState();
-      if (reason === "login") {
-        this.authState.select("siwc");
-        this.authState.clearNativeFile();
-      }
-      this.revision++;
-      this.catalog.clear();
-      if (reason === "login" || reason === "logout") this.notifyAuthenticationChanged();
-    });
+    this.authentication.on("changed", (reason: string) => this.receive({ type: "credentials", reason }));
     this.agentsDir = resolve(dataDir, "codex", "agents");
     directory(this.agentsDir);
     this.turnTimeoutMs = options.turnTimeoutMs ?? 10 * 60_000;
     this.interruptTimeoutMs = options.interruptTimeoutMs ?? 5000;
     this.loginTimeoutMs = options.loginTimeoutMs ?? 15 * 60_000;
-    this.client.on("notification", (method: string, params: any) => this.notification(method, params));
-    const disconnected = () => {
-      this.sessions.clear();
-      for (const state of [...this.active.values()])
-        this.finish(state, new AppError(503, "Codex App Server disconnected. The interrupted request was not replayed; send a new message to continue."));
-      if (this.nativeLogin?.id && !this.closed && !this.deactivating)
-        void this.completeNativeLogin(this.nativeLogin.id, false, "Codex disconnected during sign in. Start again.");
-    };
-    this.client.on("disconnect", disconnected);
-    this.client.on("exit", disconnected);
-    this.client.on("approval-denied", (params: any) => {
-      const state = this.active.get(params?.threadId);
-      if (state && (!state.turnId || !params.turnId || state.turnId === params.turnId)) state.approvalDenied = true;
-    });
+    this.client.on("notification", (method, params) => this.receive({ type: "notification", method, params }));
+    this.client.on("disconnect", () => this.receive({ type: "connectionLost" }));
+    this.client.on("exit", () => this.receive({ type: "connectionLost" }));
+    this.client.on("approval-denied", (params) => this.receive({ type: "denied", params }));
     this.client.setRequestHandler((method, params) => this.toolCall(method, params));
+  }
+
+  private receive(event: CodexEvent) {
+    switch (event.type) {
+      case "credentials":
+        this.ensureAuthState();
+        if (event.reason === "login") {
+          this.authState.select("siwc");
+          this.authState.clearNativeFile();
+        }
+        this.revision++;
+        this.catalog.clear();
+        if (event.reason === "login" || event.reason === "logout") this.notifyAuthenticationChanged();
+        return;
+      case "connectionLost":
+        this.connection++;
+        this.sessions.clear();
+        for (const state of this.active.values())
+          this.finish(state, new AppError(503, "Codex App Server disconnected. The interrupted request was not replayed; send a new message to continue."));
+        if (this.nativeLogin?.id && !this.closed && !this.deactivating)
+          void this.completeNativeLogin(this.nativeLogin.id, false, "Codex disconnected during sign in. Start again.");
+        return;
+      case "notification": case "denied":
+        return this.notification(event);
+      case "submitted": {
+        const { state, answer } = event;
+        if (this.active.get(state.threadId) !== state) return;
+        if (answer.type === "failed") return this.finish(state, this.failure(answer.error));
+        const { turn } = answer.result;
+        if (!turn?.id) return this.finish(state, new AppError(502, "Codex did not start a turn."));
+        state.turnId = turn.id;
+        state.acknowledge();
+        for (const item of state.early.splice(0)) this.handleTurnNotification(state, item);
+        if (this.active.get(state.threadId) !== state) return;
+        if (turn.status !== "inProgress") return this.completed(state, turn);
+        if (state.cancelled) void this.interrupt(state).catch(() => {});
+        else {
+          state.timer = setTimeout(() => this.receive({ type: "timeout", state }), this.turnTimeoutMs);
+          state.timer.unref();
+        }
+        return;
+      }
+      case "timeout":
+        if (this.active.get(event.state.threadId) === event.state && !event.state.cancelled)
+          void this.interrupt(event.state, "Codex took too long to finish. The request was cancelled; send a new message to continue.").catch(() => {});
+    }
+  }
+
+  private failure(error: unknown) {
+    return new AppError(error instanceof AppError ? error.status : 400, this.sanitizeError(error));
   }
 
   async initialize() {
@@ -190,10 +230,21 @@ export class CodexRuntime implements AgentRuntime {
     return this.authState.selected === "codex" && this.authState.configured("codex");
   }
 
-  private async request<T = unknown>(method: string, params?: unknown): Promise<T> {
+  private checkConnection(connection: number) {
+    if (connection !== this.connection)
+      throw new AppError(503, "Codex App Server disconnected. Send a fresh message to continue.");
+  }
+
+  private async request<T = unknown>(method: string, params?: unknown, connection = this.connection): Promise<T> {
+    this.checkConnection(connection);
     await this.initialize();
+    this.checkConnection(connection);
     if (this.closed || this.deactivating) throw new AppError(503, "The Codex runtime is stopping.");
-    try { return await this.client.request<T>(method, params); }
+    try {
+      const result = await this.client.request<T>(method, params);
+      this.checkConnection(connection);
+      return result;
+    }
     catch (error) {
       const safe = new AppError(error instanceof AppError ? error.status : 502, this.sanitizeError(error));
       if (error instanceof Error && (error as Error & { reason?: string }).reason === "modelProviderMismatch")
@@ -223,11 +274,10 @@ export class CodexRuntime implements AgentRuntime {
 
   private async lockAdmission() {
     const previous = this.admission.catch(() => {});
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => { release = resolve; });
-    this.admission = previous.then(() => held);
+    const held = Promise.withResolvers<void>();
+    this.admission = previous.then(() => held.promise);
     await previous;
-    return release;
+    return held.resolve;
   }
 
   private notifyAuthenticationChanged() {
@@ -363,7 +413,7 @@ export class CodexRuntime implements AgentRuntime {
         this.catalog.clear();
         return result;
       } catch (error) {
-        throw new AppError(error instanceof AppError ? error.status : 400, this.sanitizeError(error));
+        throw this.failure(error);
       } finally { this.authChanging = false; }
     });
     this.authQueue = next;
@@ -442,7 +492,7 @@ export class CodexRuntime implements AgentRuntime {
         await this.client.close();
         this.authState.snapshot();
         this.sessions.clear();
-        const login: NonNullable<CodexRuntime["nativeLogin"]> = { early: [], checkpoint: this.authState.checkpoint() };
+        const login: NonNullable<CodexActor["nativeLogin"]> = { early: [], checkpoint: this.authState.checkpoint() };
         this.nativeLogin = login;
         this.loginState = { status: "pending", method: "codex" };
         try {
@@ -788,7 +838,9 @@ export class CodexRuntime implements AgentRuntime {
           throw new AppError(409, "This Agent already has an active Codex turn.");
         const dir = this.conversationDirectory(agent);
         release = await this.acquireLease();
+        const connection = this.connection;
         await this.validateCurrent(defaults);
+        this.checkConnection(connection);
         if (agent.taskSource && agent.tools) throw new AppError(400, "Scheduled turns cannot register application tools.");
         if (agent.taskSource === "web" && !this.nativeWebSearchAvailable())
           throw new AppError(400, "Web tasks require Codex Native Login with working live search.");
@@ -810,7 +862,9 @@ export class CodexRuntime implements AgentRuntime {
           },
           sanitize: (error) => this.sanitizeError(error),
         });
+        this.checkConnection(connection);
         const session = await this.ensureSession(agent, dir, defaults, toolLease?.config);
+        this.checkConnection(connection);
         if (generation !== (this.generations.get(agent.id) ?? 0)) throw new AppError(409, "The Agent request was cancelled.");
         if (this.active.has(session.threadId)) throw new AppError(409, "This Agent already has an active Codex turn.");
         // A turn can finish before turn/start's response is read. Register before sending it.
@@ -847,21 +901,11 @@ export class CodexRuntime implements AgentRuntime {
           this.saveMapping(dir, session.threadId, true, agent.conversationId);
           session.submitted = true;
         }
-        const response = await this.request<TurnStartResponse>("turn/start", params);
-        if (!response.turn.id) throw new AppError(502, "Codex did not start a turn.");
-        state.turnId = response.turn.id;
-        state.acknowledge();
-        for (const [method, notification] of state.early.splice(0)) this.handleTurnNotification(state, method, notification);
-        if (this.active.get(state.threadId) === state && response.turn.status !== "inProgress") this.completed(state, response.turn);
-        if (this.active.get(state.threadId) === state) {
-          if (state.cancelled) void this.interrupt(state).catch(() => {});
-          else {
-            state.timer = setTimeout(() => { void this.interrupt(state!, "Codex took too long to finish. The request was cancelled; send a new message to continue.").catch(() => {}); }, this.turnTimeoutMs);
-            state.timer.unref();
-          }
-        }
+        const active = state;
+        await effect(() => this.request<TurnStartResponse>("turn/start", params, connection),
+          (answer) => this.receive({ type: "submitted", state: active, answer }));
       } catch (error) {
-        if (state) this.finish(state, new AppError(error instanceof AppError ? error.status : 400, this.sanitizeError(error)));
+        if (state) this.finish(state, this.failure(error));
         else { toolController.abort(); toolLease?.revoke(); release?.(); throw error; }
       } finally { this.preparing--; }
       try { return await state!.done; } finally {
@@ -871,13 +915,15 @@ export class CodexRuntime implements AgentRuntime {
           void state.terminal.then(() => release?.());
         else release?.();
       }
-    }).catch((error) => { throw new AppError(error instanceof AppError ? error.status : 400, this.sanitizeError(error)); });
+    }).catch((error) => { throw this.failure(error); });
     this.pending.set(agent.id, operation);
     void operation.finally(() => { if (this.pending.get(agent.id) === operation) this.pending.delete(agent.id); }).catch(() => {});
     return operation;
   }
 
-  private notification(method: string, params: any) {
+  private notification(event: Notification) {
+    const method = event.type === "notification" ? event.method : undefined;
+    const { params } = event;
     if (method === "account/login/completed" && this.nativeLogin && typeof params?.loginId === "string") {
       if (!this.nativeLogin.id) {
         if (this.nativeLogin.early.length < 16) this.nativeLogin.early.push(params);
@@ -888,15 +934,21 @@ export class CodexRuntime implements AgentRuntime {
     const state = this.active.get(params?.threadId);
     if (!state) return;
     if (!state.turnId) {
-      if (state.early.length < 10_000) state.early.push([method, params]);
+      if (state.early.length < 10_000) state.early.push(event);
       else this.finish(state, new AppError(502, "Codex sent too many events before acknowledging the turn."));
       return;
     }
-    this.handleTurnNotification(state, method, params);
+    this.handleTurnNotification(state, event);
   }
 
-  private handleTurnNotification(state: Active, method: string, params: any) {
-    if (this.active.get(state.threadId) !== state || (params?.turnId ?? params?.turn?.id) !== state.turnId) return;
+  private handleTurnNotification(state: Active, event: Notification) {
+    if (this.active.get(state.threadId) !== state) return;
+    if (event.type === "denied") {
+      if (!event.params.turnId || event.params.turnId === state.turnId) state.approvalDenied = true;
+      return;
+    }
+    const { method, params } = event;
+    if ((params?.turnId ?? params?.turn?.id) !== state.turnId) return;
     if (method === "item/agentMessage/delta" && typeof params.itemId === "string" && typeof params.delta === "string") {
       const message = state.messages.get(params.itemId) ?? { text: "", completed: false };
       if (!message.completed) message.text += params.delta;
@@ -1019,12 +1071,18 @@ export class CodexRuntime implements AgentRuntime {
   }
 
   private createActive(agentId: string, threadId: string, images: RuntimeImage[]): Active {
-    let resolve!: Active["resolve"], reject!: Active["reject"], acknowledge!: () => void, terminate!: () => void;
-    const done = new Promise<RuntimeReply>((yes, no) => { resolve = yes; reject = no; });
-    const acknowledged = new Promise<void>((yes) => { acknowledge = yes; });
-    const terminal = new Promise<void>((yes) => { terminate = yes; });
-    void done.catch(() => {});
-    const state: Active = { agentId, threadId, early: [], messages: new Map(), inputImages: images, outputImages: [], outputFiles: [], toolController: new AbortController(), generatedItems: new Set(), generatedBytes: 0, imageDeliveryFailed: false, usedWebSearch: false, done, resolve, reject, acknowledged, acknowledge, terminal, terminate, cancelled: false, approvalDenied: false };
+    const done = Promise.withResolvers<RuntimeReply>();
+    const acknowledged = Promise.withResolvers<void>();
+    const terminal = Promise.withResolvers<void>();
+    void done.promise.catch(() => {});
+    const state: Active = {
+      agentId, threadId, early: [], messages: new Map(), inputImages: images, outputImages: [], outputFiles: [],
+      toolController: new AbortController(), generatedItems: new Set(), generatedBytes: 0, imageDeliveryFailed: false,
+      usedWebSearch: false, cancelled: false, approvalDenied: false,
+      done: done.promise, resolve: done.resolve, reject: done.reject,
+      acknowledged: acknowledged.promise, acknowledge: acknowledged.resolve,
+      terminal: terminal.promise, terminate: terminal.resolve,
+    };
     this.active.set(threadId, state);
     return state;
   }

@@ -1,6 +1,6 @@
-# Deployment validation
+# Validation records
 
-Historical validation results from the previous deployment, starting 5 November 2026. See the [current deployment instructions](README.md#docker-deployment) for installation and updates.
+See the [actor host verification](#actor-host-verification) for the current local results and the [deployment instructions](README.md#docker-deployment) for installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
 
 ## Architecture and deployment
 
@@ -233,3 +233,44 @@ These results cover the first three phases in [the development plan](PLAN.md). T
 - Chromium exercised the loopback service on desktop and mobile with the real Gateway. With a fresh data directory, the panel offered three Codex connections and no runtime selector. Mocked catalog and settings responses exercised unavailable model handling, selection, thinking level changes and saving.
 
 No production deployment, remote account sign-in, live model inference, external search entitlement check or encrypted owner message was performed for this change.
+
+## Actor host verification
+
+Verified locally on 16 December 2026 UTC against `68606c6`. The [architecture guide](ARCHITECTURE.md) describes ordering, transaction boundaries, restart behavior and upgrade precautions.
+
+### Before and after
+
+The previous 987-line Manager coordinated three Serial queues, separate due scans, busy sets, active turns and the Gateway. The new host has one pending-message table for immediate requests, scheduled wakes and outbound work. A 107-line kernel implements delivery, synchronous transactions and tracking of external work. The 201-line application entry point connects the actors and serializes settings changes. Each task owns its schedule and occurrence state. Each busy Agent owns one model slot. Matrix delivery and native Codex sessions progress independently.
+
+| Physical source lines | Previous | Actor host | Change |
+| --- | ---: | ---: | ---: |
+| Server TypeScript, excluding tests | 5,278 | 5,633 | +355 (6.7%) |
+| Server TypeScript tests | 5,080 | 6,007 | +927 (18.2%) |
+| Gateway implementation before the test module | 1,402 | 1,490 | +88 |
+| Gateway main file including tests | 2,143 | 2,334 | +191 |
+
+Counts include blank lines and comments in direct `server/*.ts` files and `gateway/src/main.rs`. They exclude generated bindings, UI, probes and build output. Server implementation files increased from 18 to 25. The split reduces the number of responsibilities in one component, with additional code for atomic migration, lifecycle recovery, stale reply checks and protocol validation. The deployment still uses one Node process, SQLite and the two existing children. Removing the direct Rust tracing subscriber dependency also removed three unused locked packages.
+
+### Automated checks and packaging
+
+- Node 24.22.0, npm 11.19.1, Rust 1.100.1, Codex CLI and Code Mode host 0.177.3, Python 3.13.5 with the pinned PDF and plotting dependencies, and Poppler 25.03.0 were used.
+- A clean `npm ci`, `npm run check`, strict TypeScript checking of the test files with unused locals and parameters flagged, `npm test` and `npm run build` passed. The baseline passed 173 Node tests. The actor host passed 202 with no skips, including the native binary fixtures enabled by `CODEX_BIN` and `GATEWAY_BIN`. Repeats with test file concurrency set to 2, 6 and 12 also passed.
+- All 30 Rust tests passed. Formatting, Clippy across all targets with warnings denied, the locked release build of both binaries and `git diff --check` passed.
+- Faults included real process kills before and after SQLite commit, a failed migration, failed outbox inserts, stale task leases, cancellation while preparing a document, shutdown during typing cleanup, delayed Codex acknowledgements, reconnects and identity replacement. Controllable clocks exercised scheduled checks and bounded drain timeouts.
+- Reopened three synthetic installations built with the actual previous stores at `6da8f19` (Pi and Codex) and `68606c6` (Codex with adaptive progress). Encrypted credentials, legacy files, settings, device and history fixtures, pending work, task progress, occurrence IDs and transaction IDs survived. Interrupted fixed reminders obtained a new lease. Uncertain model work paused. SQLite integrity and foreign key checks passed.
+- The downloadable source archive contained 266 allowlisted files. Each matched its source. A clean rebuild outside Git reproduced the manifest. The Compose template passed `docker compose config --quiet`. The staged release started with and without Codex, served the expected archive and health endpoint, retained a stopped Agent across restart and released its process lock on SIGTERM. Chromium checked the panel and Settings at 1440 × 960 and 390 × 844.
+- A loopback login rejection reflected a synthetic password in the old Gateway's diagnostics. The new Gateway suppresses raw SDK tracing and reports a safe login error. The regression checks both stderr and IPC. The staged service also kept the value out of the HTTP API and logs.
+
+### Isolated encrypted acceptance
+
+An additional disposable Linux network namespace contained only loopback. It ran Synapse 1.167.0 with synthetic accounts, the compiled Matrix probe and Gateway, the application actors, and the pinned native App Server and Code Mode host. A local Responses peer supplied deterministic replies and tool calls. The Matrix traffic, encryption, native thread storage, tool calls, SQLite commits and child process failures were real. This fixture adds no production dependency.
+
+- Started the Node and Rust code from `68606c6`, created two Agents and exchanged encrypted owner messages. Upgraded with two unacknowledged spool entries, one pending reply, one queued request and a threaded reminder. The saved reply arrived first. Both events retained their original thread targets, each model input ran once, and both device IDs, credential bytes, conversation history and task deadline survived.
+- Delivered the restored reminder during a held native turn, cancelled that turn, and confirmed a personal follow-up only after an encrypted owner response. A lost acknowledgement after Matrix accepted a send led to a retry with the same transaction ID, one visible event and no repeated inference.
+- Killed the Gateway and sent an encrypted message during recovery. Both devices resumed. Killed Codex during a thread turn, verified the encrypted failure notice and confirmed that only fresh input restarted it.
+- Verified existing-DM discovery and repair of missing direct account data, outsider and group exclusion, rejection during a pending third-party invitation, avatar changes, byte-identical encrypted image return, and delivery of a CSV and Python chart in the original thread.
+- Replaced an Agent account with both an unacknowledged event and a future task. Neither crossed identities. A damaged disposable crypto database was archived and recovered once using the saved signing identity. A second fault stopped the client as expected.
+
+### Limits
+
+This was local verification. No production container, family account or external Tuwunel service was changed. The destructive Docker driver, remote sign-in, paid or hosted inference, remote image generation and search entitlement were not exercised. SQLite commits are atomic, while external delivery relies on Matrix transaction deduplication. A blocked head delivery can delay later deliveries for that account. Cancellation cannot retract an accepted send. An uncertain model execution requires fresh owner input.

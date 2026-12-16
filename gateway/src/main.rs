@@ -41,10 +41,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -96,6 +93,7 @@ impl<'de> Deserialize<'de> for AvatarUpdate {
 #[derive(Clone, Deserialize)]
 struct Start {
     agent_id: String,
+    connection_id: Option<String>,
     homeserver: String,
     matrix_id: String,
     password: String,
@@ -131,9 +129,9 @@ impl Account {
     }
 }
 
-fn emit_status(out: &Output, agent: &str, status: &str, error: Option<String>) {
+fn emit_status(out: &Output, config: &Start, status: &str, error: Option<String>) {
     let _ = out
-        .try_send(json!({"v":1,"event":"status","agent_id":agent,"status":status,"error":error}));
+        .try_send(json!({"v":1,"event":"status","agent_id":config.agent_id,"connection_id":config.connection_id,"status":status,"error":error}));
 }
 
 async fn private_dir(path: &Path) -> Result<()> {
@@ -169,6 +167,24 @@ fn event_sequence(event: &Value) -> u64 {
         .as_u64()
         .or_else(|| event["timestamp"].as_u64())
         .unwrap_or(0)
+}
+
+// Only a missing file permits a fresh start. Never print malformed private JSON.
+async fn read_state<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("Invalid saved Matrix state")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+async fn restore_pending(config: &Start) -> Result<BTreeMap<String, Value>> {
+    Ok(read_state(&config.store_path.join("pending-events.json"))
+        .await
+        .context("Cannot read the Matrix event spool")?
+        .unwrap_or_default())
 }
 
 async fn persist_pending(config: &Start, pending: &BTreeMap<String, Value>) -> Result<()> {
@@ -534,6 +550,32 @@ async fn profile(client: &Client, name: Option<&str>, avatar: &AvatarUpdate) -> 
     Ok(())
 }
 
+// Matrix error messages are supplied by the homeserver. Keep the status and
+// actionable protocol codes without copying reflected credentials into IPC.
+fn diagnostic(error: &anyhow::Error) -> String {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    let response = error
+        .downcast_ref::<matrix_sdk::Error>()
+        .and_then(|e| e.as_client_api_error())
+        .or_else(|| {
+            error
+                .downcast_ref::<matrix_sdk::HttpError>()
+                .and_then(|e| e.as_client_api_error())
+        });
+    if let Some(response) = response {
+        let reason = match response.error_kind() {
+            Some(ErrorKind::Forbidden) => "M_FORBIDDEN",
+            Some(ErrorKind::UnknownToken(_)) => "M_UNKNOWN_TOKEN",
+            Some(ErrorKind::MissingToken) => "M_MISSING_TOKEN",
+            Some(ErrorKind::LimitExceeded(_)) => "M_LIMIT_EXCEEDED",
+            Some(ErrorKind::NotFound) => "M_NOT_FOUND",
+            _ => "request failed",
+        };
+        return format!("Matrix HTTP {} ({reason})", response.status_code.as_u16());
+    }
+    error.to_string().chars().take(1024).collect()
+}
+
 fn unauthorized(error: &str) -> bool {
     error.contains("M_UNKNOWN_TOKEN")
         || error.contains("M_MISSING_TOKEN")
@@ -579,15 +621,14 @@ async fn build_client(config: &Start) -> Result<Client> {
 async fn restore_or_login(config: &Start, client: &Client) -> Result<()> {
     let session_path = config.store_path.join("session.json");
     let device_path = config.store_path.join("device-id.json");
-    let mut saved_device: Option<String> = tokio::fs::read(&device_path)
+    let mut saved_device = None;
+    if let Some(stored) = read_state::<Value>(&session_path)
         .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    if let Ok(bytes) = tokio::fs::read(&session_path).await {
-        let stored: Value = serde_json::from_slice(&bytes)
-            .context("Saved Matrix authentication state is corrupt")?;
+        .context("Cannot read saved Matrix authentication state")?
+    {
         if stored["homeserver"].as_str() == Some(config.homeserver.as_str()) {
-            let session: MatrixSession = serde_json::from_value(stored["session"].clone())?;
+            let session: MatrixSession = serde_json::from_value(stored["session"].clone())
+                .map_err(|_| anyhow::anyhow!("Invalid saved Matrix session"))?;
             if session.meta.user_id.as_str() != config.matrix_id {
                 bail!("Stored Matrix identity does not match the configured account");
             }
@@ -617,6 +658,11 @@ async fn restore_or_login(config: &Start, client: &Client) -> Result<()> {
         bail!("Matrix password is required to authenticate this agent");
     }
     if saved_device.is_none() {
+        saved_device = read_state(&device_path)
+            .await
+            .context("Cannot read the saved Matrix device ID")?;
+    }
+    if saved_device.is_none() {
         let device = format!("FA-{}", uuid::Uuid::new_v4());
         atomic_write(&device_path, &serde_json::to_vec(&device)?).await?;
         saved_device = Some(device);
@@ -628,7 +674,14 @@ async fn restore_or_login(config: &Start, client: &Client) -> Result<()> {
     if let Some(device) = saved_device.as_deref() {
         login = login.device_id(device);
     }
-    let response = login.send().await?;
+    // A homeserver can echo login data in an error body. Keep it out of IPC and diagnostics.
+    let response = login.send().await.map_err(|error| {
+        if unauthorized(&error.to_string()) {
+            anyhow::anyhow!("Matrix login rejected. Check the account and password.")
+        } else {
+            anyhow::anyhow!("Matrix login failed. Check the homeserver and account settings.")
+        }
+    })?;
     if response.user_id.as_str() != config.matrix_id {
         bail!("Homeserver returned a different Matrix account");
     }
@@ -856,7 +909,18 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
             .as_ref()
             .is_some_and(|task| !task.is_finished())
     {
-        return Ok(json!({"status":"running"}));
+        let current = account
+            .config
+            .as_ref()
+            .context("Missing Matrix configuration")?;
+        if current.connection_id != config.connection_id
+            || current.matrix_id != config.matrix_id
+            || current.homeserver != config.homeserver
+            || current.owner_id != config.owner_id
+        {
+            bail!("Stop the existing Matrix account before changing its identity");
+        }
+        return Ok(json!({"status":"running","connection_id":config.connection_id}));
     }
     if account.client.is_some() {
         account.stop().await;
@@ -870,22 +934,25 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
         bail!("Owner and agent must be different Matrix accounts");
     }
     account.config = Some(config.clone());
-    emit_status(&out, &config.agent_id, "starting", None);
+    emit_status(&out, &config, "starting", None);
     let client = authenticated(&config).await?;
+    let cursor_path = config.store_path.join("sync-token.json");
+    let mut cursor: Option<String> = read_state(&cursor_path)
+        .await
+        .context("Cannot read the Matrix sync position")?;
     verify_identity(&client, &config).await?;
     profile(&client, config.display_name.as_deref(), &config.avatar).await?;
-    let pending_path = config.store_path.join("pending-events.json");
-    if pending_path.exists() {
-        *account.pending.lock().await =
-            serde_json::from_slice(&tokio::fs::read(pending_path).await?)?;
-    }
+    // A replacement account can use the same Agent ID and a newly archived device directory.
+    // Never reuse the previous client's in-memory spool or its event handlers' references.
+    account.pending = Arc::new(Mutex::new(restore_pending(&config).await?));
     let mut replay: Vec<Value> = account.pending.lock().await.values().cloned().collect();
     replay.sort_by_key(event_sequence);
-    for event in replay {
+    for mut event in replay {
+        event["connection_id"] = json!(config.connection_id);
         out.send(event).await?;
     }
     let pending = account.pending.clone();
-    let failure = Arc::new(AtomicBool::new(false));
+    let failure = Arc::new(Mutex::new(None));
     let message_config = config.clone();
     let message_out = out.clone();
     let handler_failure = failure.clone();
@@ -942,15 +1009,18 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
                 let mut pending = pending.lock().await;
                 let key = event.event_id.to_string();
                 let sequence = pending.values().map(event_sequence).max().unwrap_or(0).saturating_add(1);
-                let message = pending.entry(key).or_insert_with(|| { message["sequence"]=json!(sequence); message }).clone();
-                // Persist on duplicate delivery too: a previous filesystem failure may have left only an in-memory entry.
+                let mut message = pending.entry(key).or_insert_with(|| { message["sequence"]=json!(sequence); message }).clone();
                 persist_pending(&config, &pending).await?;
+                message["connection_id"] = json!(config.connection_id);
                 out.send(message).await?;
                 Ok::<(), anyhow::Error>(())
             }.await;
             if let Err(error) = process {
-                failure.store(true, Ordering::SeqCst);
-                emit_status(&out, &config.agent_id, "reconnecting", Some(format!("Inbound delivery failed: {error}")));
+                // A terminal storage or authorization error takes precedence over a temporary read failure.
+                let mut failed = failure.lock().await;
+                if failed.is_none() || error.is::<std::io::Error>() || unauthorized(&diagnostic(&error)) {
+                    *failed = Some(error);
+                }
             }
         }
     });
@@ -976,32 +1046,21 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
     let task_config = config.clone();
     let task_out = out.clone();
     let task = tokio::spawn(async move {
-        let cursor_path = task_config.store_path.join("sync-token.json");
-        let mut cursor: Option<String> = tokio::fs::read(&cursor_path)
-            .await
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         let mut sync_failures = 0u32;
-        let mut inbound_failures = 0u32;
         loop {
             let settings = SyncSettings::new()
                 .token(SyncToken::from_optional_token(cursor.clone()))
                 .timeout(Duration::from_secs(20));
-            match task_client.sync_once(settings).await {
+            let mut result = task_client
+                .sync_once(settings)
+                .await
+                .map_err(anyhow::Error::from);
+            if let Some(error) = failure.lock().await.take() {
+                result = Err(error);
+            }
+            match result {
                 Ok(response) => {
                     sync_failures = 0;
-                    if failure.swap(false, Ordering::SeqCst) {
-                        inbound_failures = inbound_failures.saturating_add(1);
-                        if inbound_failures >= 8 {
-                            emit_status(&task_out, &task_config.agent_id, "error", Some("Inbound delivery failed repeatedly; reconnect after correcting the reported error".to_string()));
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_secs(
-                            (1u64 << inbound_failures.min(5)).min(30),
-                        ))
-                        .await;
-                        continue;
-                    }
                     for room in task_client.joined_rooms() {
                         let candidate = room.members(RoomMemberships::ACTIVE).await;
                         if let Ok(members) = candidate
@@ -1015,9 +1074,12 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
                         {
                             emit_status(
                                 &task_out,
-                                &task_config.agent_id,
+                                &task_config,
                                 "reconnecting",
-                                Some(format!("Cannot discover owner conversation: {error}")),
+                                Some(format!(
+                                    "Cannot discover owner conversation: {}",
+                                    diagnostic(&error)
+                                )),
                             );
                         }
                     }
@@ -1030,28 +1092,29 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
                     {
                         emit_status(
                             &task_out,
-                            &task_config.agent_id,
+                            &task_config,
                             "error",
                             Some(format!("Cannot persist sync position: {error}")),
                         );
                         break;
                     }
                     cursor = Some(response.next_batch);
-                    inbound_failures = 0;
-                    emit_status(&task_out, &task_config.agent_id, "running", None);
+                    emit_status(&task_out, &task_config, "running", None);
                 }
                 Err(error) => {
-                    let text = error.to_string();
-                    let Some(delay) = sync_retry_delay(&text, &mut sync_failures) else {
+                    let text = diagnostic(&error);
+                    let Some(delay) = sync_retry_delay(&text, &mut sync_failures)
+                        .filter(|_| !error.is::<std::io::Error>())
+                    else {
                         emit_status(
                             &task_out,
-                            &task_config.agent_id,
+                            &task_config,
                             "error",
                             Some(format!("Matrix synchronization failed: {text}")),
                         );
                         break;
                     };
-                    emit_status(&task_out, &task_config.agent_id, "reconnecting", Some(text));
+                    emit_status(&task_out, &task_config, "reconnecting", Some(text));
                     tokio::time::sleep(delay).await;
                 }
             }
@@ -1060,7 +1123,7 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
     let device = client.device_id().map(|device| device.to_string());
     account.client = Some(client);
     account.task = Some(task);
-    Ok(json!({"status":"running","device_id":device}))
+    Ok(json!({"status":"running","device_id":device,"connection_id":config.connection_id}))
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -1194,6 +1257,13 @@ async fn command_inner(request: &Value, accounts: &Accounts, out: &Output) -> Re
         .or_insert_with(|| Arc::new(Mutex::new(Account::new())))
         .clone();
     let mut account = account.lock().await;
+    // Check after acquiring the account lock. A timed-out command may outlive a stop/start.
+    if !matches!(op, "start" | "status")
+        && let Some(config) = &account.config
+        && request["connection_id"].as_str() != config.connection_id.as_deref()
+    {
+        bail!("The Matrix connection changed");
+    }
     match op {
         "start" => {
             start(
@@ -1205,7 +1275,9 @@ async fn command_inner(request: &Value, accounts: &Accounts, out: &Output) -> Re
         }
         "stop" => {
             account.stop().await;
-            emit_status(out, agent_id, "stopped", None);
+            if let Some(config) = &account.config {
+                emit_status(out, config, "stopped", None);
+            }
             Ok(json!({"status":"stopped"}))
         }
         "reconnect" => {
@@ -1220,13 +1292,25 @@ async fn command_inner(request: &Value, accounts: &Accounts, out: &Output) -> Re
             json!({"status":if account.task.as_ref().is_some_and(|task| !task.is_finished()) { "running" } else if account.client.is_some() { "error" } else { "stopped" },"device_id":account.client.as_ref().and_then(Client::device_id).map(ToString::to_string)}),
         ),
         "ack_event" => {
+            account.client.as_ref().context("Agent is stopped")?;
             let config = account
                 .config
                 .as_ref()
                 .context("Agent has not been configured")?;
             let mut pending = account.pending.lock().await;
-            pending.remove(string(request, "event_id")?);
-            persist_pending(config, &pending).await?;
+            let id = string(request, "event_id")?;
+            if let Some(event) = pending.remove(id)
+                && let Err(error) = persist_pending(config, &pending).await
+            {
+                pending.insert(id.to_owned(), event);
+                drop(pending);
+                let error = error.context("Cannot persist the Matrix event acknowledgement");
+                account.stop().await;
+                if let Some(config) = &account.config {
+                    emit_status(out, config, "error", Some(diagnostic(&error)));
+                }
+                return Err(error);
+            }
             Ok(json!({}))
         }
         "update_profile" => {
@@ -1322,10 +1406,7 @@ async fn command_inner(request: &Value, accounts: &Accounts, out: &Output) -> Re
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(std::io::stderr)
-        .init();
+    // SDK traces can include remote response bodies. Use the bounded IPC diagnostics instead.
     let (out, mut receiver) = mpsc::channel::<Value>(128);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -1375,13 +1456,20 @@ async fn main() -> Result<()> {
             let response = match command(&request, &accounts, &out).await {
                 Ok(result) => json!({"v":1,"id":id,"ok":true,"result":result}),
                 Err(error) => {
-                    let message = error.to_string();
-                    if request["op"] != "set_typing"
+                    let message = diagnostic(&error);
+                    // For managed clients the request error is correlated by id. Only
+                    // sync/transport events should change the connection's status.
+                    if request["op"] != "set_typing" && request.get("connection_id").is_none()
                         && let Some(agent) = request["agent_id"].as_str()
                     {
-                        emit_status(&out, agent, "error", Some(message.clone()));
+                        let _ = out.try_send(json!({"v":1,"event":"status","agent_id":agent,"status":"error","error":message}));
                     }
-                    json!({"v":1,"id":id,"ok":false,"error":{"code":"matrix_error","message":message}})
+                    let code = if error.is::<RoutingDenied>() {
+                        "routing_denied"
+                    } else {
+                        "matrix_error"
+                    };
+                    json!({"v":1,"id":id,"ok":false,"error":{"code":code,"message":message}})
                 }
             };
             let _ = out.send(response).await;
@@ -1403,6 +1491,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     async fn typing_fixture(
         member_delay: Duration,
@@ -1521,6 +1610,7 @@ mod tests {
         let mut account = Account::new();
         account.client = Some(client);
         account.config = Some(Start {
+            connection_id: None,
             agent_id: "typing-test".into(),
             homeserver,
             matrix_id: "@bot:example.org".into(),
@@ -1566,7 +1656,8 @@ mod tests {
         assert_eq!(requests.lock().await.len(), 3);
         unsafe_room.store(false, Ordering::SeqCst);
         status.store(503, Ordering::SeqCst);
-        assert!(command(&request(true), &accounts, &out).await.is_err());
+        let error = command(&request(true), &accounts, &out).await.unwrap_err();
+        assert_eq!(diagnostic(&error), "Matrix HTTP 503 (request failed)");
         assert_eq!(
             requests.lock().await.len(),
             4,
@@ -2052,11 +2143,106 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn stale_commands_cannot_use_a_replacement_matrix_connection() {
+        let (accounts, out, requests, _, _, server) = typing_fixture(Duration::ZERO).await;
+        let account = accounts.lock().await["typing-test"].clone();
+        account.lock().await.config.as_mut().unwrap().connection_id = Some("new".into());
+        for op in [
+            "ack_event",
+            "validate_room",
+            "set_typing",
+            "send_message",
+            "send_file",
+            "stop",
+        ] {
+            let result = command(
+                &json!({"v":1,"agent_id":"typing-test","op":op,"connection_id":"old"}),
+                &accounts,
+                &out,
+            )
+            .await;
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("connection changed")
+            );
+        }
+        assert!(account.lock().await.client.is_some());
+        assert!(requests.lock().await.is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_cursor_is_never_treated_as_a_first_sync() {
+        let directory =
+            std::env::temp_dir().join(format!("family-cursor-{}", uuid::Uuid::new_v4()));
+        private_dir(&directory).await.unwrap();
+        let path = directory.join("sync-token.json");
+        assert_eq!(read_state::<String>(&path).await.unwrap(), None);
+        atomic_write(&path, br#""saved-position""#).await.unwrap();
+        assert_eq!(
+            read_state::<String>(&path).await.unwrap().as_deref(),
+            Some("saved-position")
+        );
+        atomic_write(&path, br#"{"private-value":true}"#)
+            .await
+            .unwrap();
+        let error = read_state::<String>(&path).await.unwrap_err();
+        assert!(!diagnostic(&error).contains("private-value"));
+        tokio::fs::remove_file(&path).await.unwrap();
+        tokio::fs::create_dir(&path).await.unwrap();
+        assert!(read_state::<String>(&path).await.is_err());
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_ack_persistence_stops_the_client_and_preserves_the_event() {
+        let (accounts, _, _, _, _, server) = typing_fixture(Duration::ZERO).await;
+        let (out, mut events) = mpsc::channel(8);
+        let directory = std::env::temp_dir().join(format!("family-ack-{}", uuid::Uuid::new_v4()));
+        private_dir(&directory).await.unwrap();
+        let agent = accounts.lock().await["typing-test"].clone();
+        {
+            let mut account = agent.lock().await;
+            account.config.as_mut().unwrap().store_path = directory.clone();
+            let mut pending = account.pending.lock().await;
+            pending.insert("$owner".into(), json!({"event_id":"$owner"}));
+            persist_pending(account.config.as_ref().unwrap(), &pending)
+                .await
+                .unwrap();
+        }
+        tokio::fs::create_dir(directory.join("pending-events.tmp"))
+            .await
+            .unwrap();
+        let ack = json!({"v":1,"op":"ack_event","agent_id":"typing-test","event_id":"$owner"});
+        assert!(command(&ack, &accounts, &out).await.is_err());
+        let status = events.try_recv().unwrap();
+        assert_eq!(status["status"], "error");
+        assert!(
+            status["error"]
+                .as_str()
+                .unwrap()
+                .contains("acknowledgement")
+        );
+        let account = agent.lock().await;
+        assert!(account.client.is_none());
+        let saved = restore_pending(account.config.as_ref().unwrap())
+            .await
+            .unwrap();
+        assert!(saved.contains_key("$owner"));
+        assert_eq!(*account.pending.lock().await, saved);
+        server.abort();
+        tokio::fs::remove_dir_all(directory).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn spool_commit_and_ack_are_private_and_durable() {
         let directory =
             std::env::temp_dir().join(format!("family-gateway-test-{}", uuid::Uuid::new_v4()));
         private_dir(&directory).await.unwrap();
         let config = Start {
+            connection_id: None,
             agent_id: "test".into(),
             homeserver: "https://example.org".into(),
             matrix_id: "@bot:example.org".into(),
@@ -2073,9 +2259,14 @@ mod tests {
         );
         persist_pending(&config, &pending).await.unwrap();
         let path = directory.join("pending-events.json");
-        let restored: BTreeMap<String, Value> =
-            serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+        let restored = restore_pending(&config).await.unwrap();
         assert_eq!(restored["$test"]["body"], "private text");
+        let archive = directory.join("retired.json");
+        tokio::fs::rename(&path, &archive).await.unwrap();
+        assert!(restore_pending(&config).await.unwrap().is_empty());
+        tokio::fs::write(&path, b"broken").await.unwrap();
+        assert!(restore_pending(&config).await.is_err());
+        tokio::fs::rename(&archive, &path).await.unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

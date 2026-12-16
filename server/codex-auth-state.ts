@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import { AppError } from "./store.js";
+import { AppError } from "./validation.js";
 
 export type CodexAuthMethod = "siwc" | "codex" | "apiKey";
 export type CodexAccount = { type: string; email?: string | null; planType?: string };

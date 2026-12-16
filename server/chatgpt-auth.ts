@@ -4,7 +4,7 @@ import { createServer, type Server } from "node:http";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
-import { AppError } from "./store.js";
+import { AppError } from "./validation.js";
 
 const ISSUER = "https://auth.openai.com";
 const AUTHORIZE = `${ISSUER}/api/accounts/authorize`;

@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store, Serial, matrixId, AppError } from "./store.js";
+import { Store } from "./store.js";
+import { matrixId, AppError } from "./validation.js";
 import { DatabaseSync } from "node:sqlite";
 
 test("metadata transactions, protected credentials, deduplication and version conflicts", () => {
@@ -41,7 +42,7 @@ test("metadata transactions, protected credentials, deduplication and version co
       }),
     );
     assert.equal(s.people().length, 1);
-    s.mark("a", "$one", "running");
+    assert.ok(s.claim(s.pending("a")[0].mail));
     s.close();
     const restored = new Store(dir);
     assert.equal(restored.password("a"), "private-password");
@@ -54,27 +55,6 @@ test("metadata transactions, protected credentials, deduplication and version co
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
-test("per-agent work serializes while other agents make progress", async () => {
-  const s = new Serial(),
-    order: string[] = [];
-  let release!: () => void;
-  const wait = new Promise<void>((r) => (release = r));
-  const a = s.run("a", async () => {
-    order.push("a1");
-    await wait;
-    order.push("a2");
-  });
-  const b = s.run("a", async () => {
-    order.push("a3");
-  });
-  await s.run("b", async () => {
-    order.push("b");
-  });
-  assert.deepEqual(order, ["a1", "b"]);
-  release();
-  await Promise.all([a, b]);
-  assert.deepEqual(order, ["a1", "b", "a2", "a3"]);
 });
 test("Matrix identities reject incomplete and unsafe input", () => {
   assert.equal(matrixId("@owner:example.org"), "@owner:example.org");

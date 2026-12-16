@@ -1,0 +1,132 @@
+import assert from "node:assert/strict";
+import { createCipheriv, randomBytes } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { Store } from "./store.js";
+
+const pending = JSON.stringify({ body: "Check the budget", thread_root_id: "$root" });
+const reply = JSON.stringify({ text: "Budget ready", thread_root_id: "$root", reply_to_event_id: "$request" });
+
+// The previous installation had no actor tables. Do not build this fixture with the current Store.
+function previous(dir: string) {
+  const key = randomBytes(32), iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  cipher.setAAD(Buffer.from("a"));
+  const secret = Buffer.concat([iv, cipher.update("fixture-password"), cipher.final(), cipher.getAuthTag()]);
+  writeFileSync(join(dir, "credentials.key"), key, { mode: 0o600 });
+  const db = new DatabaseSync(join(dir, "application.sqlite"));
+  db.exec(`CREATE TABLE settings(id INTEGER PRIMARY KEY,version INTEGER,homeserver TEXT,provider TEXT,model TEXT,thinking_level TEXT);
+    INSERT INTO settings VALUES(1,9,'https://matrix.example.org','codex','saved-model','high');
+    CREATE TABLE people(id TEXT PRIMARY KEY,matrix_id TEXT,display_name TEXT);
+    INSERT INTO people VALUES('p','@owner:example.org','Owner');
+    CREATE TABLE agents(id TEXT PRIMARY KEY,person_id TEXT REFERENCES people(id),matrix_id TEXT,display_name TEXT,
+      avatar TEXT,instructions TEXT,status TEXT,error TEXT,version INTEGER,desired INTEGER);
+    INSERT INTO agents VALUES('a','p','@bot:example.org','Bot',NULL,'Keep it brief','Running',NULL,7,1);
+    CREATE TABLE credentials(agent_id TEXT PRIMARY KEY REFERENCES agents(id),secret BLOB);
+    CREATE TABLE inbox(agent_id TEXT REFERENCES agents(id),event_id TEXT,room_id TEXT,payload TEXT,state TEXT,created INTEGER,
+      PRIMARY KEY(agent_id,event_id));
+    CREATE TABLE outbox(id TEXT PRIMARY KEY,agent_id TEXT REFERENCES agents(id),room_id TEXT,payload TEXT,sent INTEGER,created INTEGER);
+    CREATE TABLE schedules(id TEXT PRIMARY KEY,agent_id TEXT REFERENCES agents(id),room_id TEXT,homeserver TEXT,
+      agent_matrix_id TEXT,owner_matrix_id TEXT,kind TEXT,text TEXT,time_zone TEXT,time TEXT,next_run INTEGER,
+      state TEXT,active_run TEXT,last_error TEXT,source_event_id TEXT,call_id TEXT,request_hash TEXT,created INTEGER,updated INTEGER,
+      version INTEGER,source TEXT,completion_criteria TEXT,progress TEXT,checks INTEGER,unchanged INTEGER,
+      UNIQUE(agent_id,source_event_id,call_id));
+    CREATE TABLE schedule_runs(id TEXT PRIMARY KEY,schedule_id TEXT REFERENCES schedules(id),occurrence_at INTEGER,
+      txn_id TEXT UNIQUE,state TEXT,error TEXT,created INTEGER,updated INTEGER,UNIQUE(schedule_id,occurrence_at));
+    INSERT INTO schedules VALUES('goal','a','!dm','https://matrix.example.org','@bot:example.org','@owner:example.org',
+      'briefing','Check my refund','Asia/Singapore',NULL,5000,'pending',NULL,NULL,'$request','call','hash',1,2,
+      4,'owner','I confirm receipt','Merchant approved',2,1);
+    INSERT INTO schedule_runs VALUES('run','goal',2000,'previous-txn','done',NULL,1,2);
+    INSERT INTO schedules VALUES('reminder','a','!dm','https://matrix.example.org','@bot:example.org','@owner:example.org',
+      'reminder','School bag','Asia/Singapore',NULL,3000,'running','interrupted',NULL,'$request','call2','hash2',1,2,
+      1,NULL,NULL,NULL,0,0);
+    INSERT INTO schedule_runs VALUES('interrupted','reminder',3000,'reuse-me','running',NULL,1,2);`);
+  db.prepare("INSERT INTO credentials VALUES('a',?)").run(secret);
+  for (const [id, state] of [["$request", "done"], ["$running", "running"], ["$z", "queued"], ["$a", "queued"]])
+    db.prepare("INSERT INTO inbox VALUES('a',?,'!dm',?,?,1)").run(id, pending, state);
+  for (const [id, sent] of [["sent", 1], ["z", 0], ["a", 0]] as const)
+    db.prepare("INSERT INTO outbox VALUES(?,'a','!dm',?,?,1)").run(id, reply, sent);
+  return db;
+}
+
+test("migration preserves prior credentials, private files, routes, ordering, progress and transaction IDs across reopen", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  previous(dir).close();
+  const files = ["matrix/a/session.json", "matrix/a/identity-secrets.json", "codex/agents/a/thread.json",
+    "codex/agents/a/threads/topic/thread.json", "codex/home/history.jsonl", "codex/auth-connections/state.json",
+    "codex/siwc/credentials.json", "pi/auth.json", "agents/a/sessions/old.jsonl"];
+  for (const file of files) {
+    mkdirSync(dirname(join(dir, file)), { recursive: true });
+    writeFileSync(join(dir, file), "fixture-" + file);
+  }
+  let now = 2999;
+  for (const pass of [1, 2]) {
+    const store = new Store(dir, () => now);
+    try {
+      assert.equal(store.db.prepare("PRAGMA integrity_check").get()!.integrity_check, "ok");
+      assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), []);
+      assert.equal(store.password("a"), "fixture-password");
+      assert.equal(store.agent("a").version, 7);
+      assert.equal(store.agent("a").instructions, "Keep it brief");
+      assert.equal(store.settings().model, "saved-model");
+      assert.equal(store.settings().version, 9);
+      assert.equal(store.db.prepare("SELECT state FROM inbox WHERE event_id='$running'").get()!.state, "interrupted");
+      assert.deepEqual(store.pending("a").map((item) => item.event_id), ["$z", "$a"]);
+      assert.deepEqual(store.outbox("a").map((item) => item.id), ["z", "a"]);
+      assert.equal(store.pending("a")[0].payload, pending);
+      assert.equal(store.outbox("a")[0].payload, reply);
+      const scope = store.scope("a", "!dm");
+      assert.deepEqual(store.outbox("a")[0].mail.message, scope);
+      const goal = store.schedules.get(scope, "goal")!;
+      assert.deepEqual([goal.next_run, goal.version, goal.progress, goal.checks, goal.unchanged], [5000, 4, "Merchant approved", 2, 1]);
+      assert.equal(store.db.prepare("SELECT txn_id FROM schedule_runs WHERE id='run'").get()!.txn_id, "previous-txn");
+      assert.equal(store.schedules.due().length, 0);
+      assert.equal(store.db.prepare("SELECT count(*) n FROM actor_messages").get()!.n, 6);
+      if (pass === 2) {
+        now++;
+        assert.equal(store.schedules.claim("reminder", scope)!.txn_id, "reuse-me");
+        now = 5000;
+        assert.equal(store.schedules.claim("goal", scope)!.source_event_id, "$request");
+      }
+    } finally { store.close(); }
+  }
+  for (const file of files) assert.equal(readFileSync(join(dir, file), "utf8"), "fixture-" + file);
+});
+
+test("a failed migration rolls back all DDL, recovery and mail and can safely be retried", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-upgrade-failure-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = previous(dir);
+  db.exec("CREATE TRIGGER fault BEFORE UPDATE ON schedules BEGIN SELECT RAISE(ABORT, 'migration fault'); END;");
+  db.close();
+  assert.throws(() => new Store(dir), /migration fault/);
+  const original = new DatabaseSync(join(dir, "application.sqlite"));
+  assert.equal(original.prepare("SELECT 1 FROM sqlite_schema WHERE name='actor_messages'").get(), undefined);
+  assert.equal(original.prepare("SELECT state FROM inbox WHERE event_id='$running'").get()!.state, "running");
+  assert.equal(original.prepare("SELECT state FROM schedule_runs WHERE id='interrupted'").get()!.state, "running");
+  assert.equal(original.prepare("PRAGMA user_version").get()!.user_version, 0);
+  original.exec("DROP TRIGGER fault");
+  original.close();
+  const repaired = new Store(dir);
+  try { assert.equal(repaired.pending("a").length, 2); } finally { repaired.close(); }
+});
+
+test("a newer schema is rejected before changing any pending or running state", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-newer-schema-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = previous(dir);
+  db.exec("PRAGMA user_version=2");
+  db.close();
+  assert.throws(() => new Store(dir), /requires a newer version/);
+  const saved = new DatabaseSync(join(dir, "application.sqlite"), { readOnly: true });
+  try {
+    assert.equal(saved.prepare("PRAGMA user_version").get()!.user_version, 2);
+    assert.equal(saved.prepare("SELECT state FROM inbox WHERE event_id='$running'").get()!.state, "running");
+    assert.equal(saved.prepare("SELECT status FROM agents WHERE id='a'").get()!.status, "Running");
+    assert.equal(saved.prepare("SELECT 1 FROM sqlite_schema WHERE name='actor_messages'").get(), undefined);
+  } finally { saved.close(); }
+});

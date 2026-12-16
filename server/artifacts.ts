@@ -1,4 +1,4 @@
-import { AppError } from "./store.js";
+import { AppError } from "./validation.js";
 import { runPython } from "./python-worker.js";
 
 export type ArtifactFile = { data: string; mimeType: string; name: string };

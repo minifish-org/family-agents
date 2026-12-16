@@ -4,7 +4,7 @@ import { resolve, join } from "node:path";
 import { lock } from "proper-lockfile";
 import { Store } from "./store.js";
 import { Gateway } from "./gateway.js";
-import { Manager } from "./manager.js";
+import { FamilyAgents } from "./family.js";
 import { createApp } from "./app.js";
 
 process.umask(0o077);
@@ -17,7 +17,7 @@ const release = await lock(dir, {
 });
 const store = new Store(dir),
   gateway = new Gateway(),
-  manager = new Manager(store, gateway);
+  family = new FamilyAgents(store, gateway);
 let server: ReturnType<typeof serve> | undefined,
   closing = false;
 async function close() {
@@ -26,7 +26,7 @@ async function close() {
   const deadline = setTimeout(() => process.exit(1), 25_000);
   deadline.unref();
   server?.close();
-  await manager.close();
+  await family.close();
   await release();
   clearTimeout(deadline);
   process.exit(0);
@@ -34,10 +34,10 @@ async function close() {
 process.on("SIGINT", () => void close());
 process.on("SIGTERM", () => void close());
 try {
-  await manager.init();
+  await family.init();
   server = serve(
     {
-      fetch: createApp(manager).fetch,
+      fetch: createApp(family).fetch,
       hostname: process.env.HOST ?? "127.0.0.1",
       port: Number(process.env.PORT ?? 18090),
     },
@@ -49,7 +49,7 @@ try {
     "Family Agents startup failed:",
     e instanceof Error ? e.message : "Unknown error",
   );
-  await manager.close();
+  await family.close();
   await release();
   process.exit(1);
 }

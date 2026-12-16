@@ -4,7 +4,11 @@ The first three phases let the owner say “Follow up on my refund next week and
 
 Keep the single service, SQLite, the Rust Matrix gateway and the private Tailscale panel without login. Use natural language in existing encrypted Matrix conversations for all task management. Keep the panel for configuration. Defer a task editor, Calendar, Gmail writes, mailbox mirroring, push infrastructure, arbitrary cron, custom memory and workflow engines.
 
-Phases 1–3 are implemented in the application. Phase 4 is future work. Deployment and live account acceptance are separate release steps.
+Product phases 1–3 are implemented. Product phase 4 concerns a future Gmail integration. Deployment and live account acceptance are separate release steps.
+
+## Actor host refactoring
+
+All four implementation phases are complete. Task state and wakeups use the existing schedule tables and shared SQLite mailbox. Agent actors own conversational execution. The Codex and Matrix actors handle the shared processes and external results. See [architecture and recovery](ARCHITECTURE.md) and [validation records](VALIDATION.md).
 
 ## 1. Simplify to Codex
 

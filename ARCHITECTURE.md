@@ -58,6 +58,16 @@ Before inference and every send, revalidate routing and membership. Repeat valid
 
 Changing accounts or homeservers invalidates old work, cancels old tasks, and records a `matrix_resets` marker in the same transaction as the identity change. The next client can start only after archiving the previous device directory and clearing that marker. During a server change Node keeps admitting events, pauses new model work and waits up to 30 seconds for active work to drain. It then requests Codex deactivation and allows another bounded wait. A timeout leaves the server setting unchanged.
 
+## Read-only Gmail
+
+[Gmail authorization](server/gmail.ts) belongs to a Person. The panel starts a ten-minute, browser-bound OAuth exchange with state and PKCE. A successful offline refresh and profile read produce a one-time confirmation for that browser. The Matrix actor admits only a digest of the code. After authoritative DM validation the Agent consumes that event, writes the encrypted grant and queues confirmation in one transaction. Unconfirmed exchanges expire on restart. Tokens stay inside Node. There is no public mail-reading API.
+
+The grant binds the Person, Agent, both Matrix IDs, homeserver and room. A new grant has a fresh binding ID. Owner text turns in that scope get two read-only tools. Lookup results are untrusted and prevent subsequent task mutations on the same turn. Every request uses Google’s fixed `users/me` resource. Lifecycle isolation removes old grants. Disconnect cancels just the related tasks. Both ordinary mail replies and scheduled summaries carry the binding ID in the private outbox for revalidation before delivery.
+
+Mail checks use the existing Task wake, lease and Agent slot. The optional `schedules.gmail` column contains the binding ID, filter and checkpoint. This keeps the original `source` constraint intact. `interval_minutes` selects a fixed cadence and skips missed ticks. [Gmail lookup](server/gmail-messages.ts) pages through the bounded window before submitting any summaries. A successful empty check bypasses Codex. Nonempty batches use a fresh ephemeral thread without history, web search, image generation or application tools. The validated result, latest successful check time, IDs for the overlap, next wake and optional outbox item commit together. A partial or failed lookup leaves the previous checkpoint intact.
+
+An invalid refresh grant disables access and removes the local credential. Reconnection checks the encrypted mailbox address, original Matrix identity and room before issuing a new binding. It preserves task checkpoints, increments task versions, retires old wakes and leaves the tasks paused for explicit resumption.
+
 ## Recovery
 
 | Interruption point | Action after recovery |
@@ -78,6 +88,6 @@ Only SQLite changes are atomic. There is no exactly-once guarantee for external 
 
 ## Upgrade and operation
 
-Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades schema version 0 to 1 in one transaction, including legacy schedule columns, recovery and mailbox backfill. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Pending tasks keep their original deadlines and progress. The migration leaves credential files, Matrix device and crypto stores, native history, thread mappings and legacy Pi files in place. A failed migration rolls back. For a downgrade restore the matching pre-upgrade backup, since an older executable would bypass the mailbox.
+Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades versions 0 and 1 to version 2 in one transaction. Only version 0 needs a mailbox backfill. Version 2 adds encrypted Gmail connections and nullable mail and interval fields to tasks. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Pending tasks keep their original deadlines and progress. The migration leaves credential files, Matrix device and crypto stores, native history, thread mappings and legacy Pi files in place. A failed migration rolls back. For a downgrade restore the matching pre-upgrade backup.
 
 See [installation and backup instructions](README.md#data-and-backups), [contributor constraints](AGENTS.md) and [verification records](VALIDATION.md).

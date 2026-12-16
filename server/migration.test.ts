@@ -97,6 +97,40 @@ test("migration preserves prior credentials, private files, routes, ordering, pr
   for (const file of files) assert.equal(readFileSync(join(dir, file), "utf8"), "fixture-" + file);
 });
 
+test("the Gmail upgrade leaves a version 1 actor mailbox and its outstanding lease data intact", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-actor-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = previous(dir);
+  db.exec(`CREATE TABLE actor_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,target TEXT NOT NULL,
+    key TEXT NOT NULL,at INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(actor,target,key));
+    INSERT INTO actor_messages VALUES(42,'task','goal','wake',5000,'{"version":4}');
+    UPDATE schedules SET state='pending',active_run=NULL WHERE id='reminder';
+    UPDATE schedule_runs SET state='pending' WHERE id='interrupted';
+    INSERT INTO actor_messages VALUES(81,'task','reminder','wake',3000,'{"version":1}');
+    PRAGMA user_version=1`);
+  const route = JSON.stringify({ agent_id: "a", room_id: "!dm", homeserver: "https://matrix.example.org",
+    owner_matrix_id: "@owner:example.org", agent_matrix_id: "@bot:example.org" });
+  for (const [actor, keys] of [["agent", ["$z", "$a"]], ["matrix", ["z", "a"]]] as const)
+    for (const key of keys) db.prepare("INSERT INTO actor_messages(actor,target,key,at,body) VALUES(?,'a',?,0,?)").run(actor, key, route);
+  const mailbox = db.prepare("SELECT * FROM actor_messages ORDER BY seq").all();
+  db.close();
+  const store = new Store(dir, () => 5000);
+  try {
+    assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 2);
+    assert.deepEqual(store.db.prepare("SELECT * FROM actor_messages ORDER BY seq").all(), mailbox);
+    assert.equal(store.password("a"), "fixture-password");
+    const scope = store.scope("a", "!dm");
+    assert.equal(store.gmailBinding(scope), undefined);
+    const [reminder, goal] = store.schedules.due();
+    assert.equal(goal.gmail, null);
+    assert.equal(goal.interval_minutes, null);
+    assert.equal(goal.progress, "Merchant approved");
+    assert.equal(goal.wake.seq, 42);
+    assert.equal(store.schedules.claim(reminder.id, scope, 1, reminder.wake)?.txn_id, "reuse-me");
+    assert.deepEqual(store.db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally { store.close(); }
+});
+
 test("a failed migration rolls back all DDL, recovery and mail and can safely be retried", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "family-upgrade-failure-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -119,12 +153,12 @@ test("a newer schema is rejected before changing any pending or running state", 
   const dir = mkdtempSync(join(tmpdir(), "family-newer-schema-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = previous(dir);
-  db.exec("PRAGMA user_version=2");
+  db.exec("PRAGMA user_version=3");
   db.close();
   assert.throws(() => new Store(dir), /requires a newer version/);
   const saved = new DatabaseSync(join(dir, "application.sqlite"), { readOnly: true });
   try {
-    assert.equal(saved.prepare("PRAGMA user_version").get()!.user_version, 2);
+    assert.equal(saved.prepare("PRAGMA user_version").get()!.user_version, 3);
     assert.equal(saved.prepare("SELECT state FROM inbox WHERE event_id='$running'").get()!.state, "running");
     assert.equal(saved.prepare("SELECT status FROM agents WHERE id='a'").get()!.status, "Running");
     assert.equal(saved.prepare("SELECT 1 FROM sqlite_schema WHERE name='actor_messages'").get(), undefined);

@@ -1,10 +1,10 @@
 # Family Agents development plan
 
-The first three phases let the owner say “Follow up on my refund next week and keep checking until I confirm the money arrived.” A future read-only Gmail connection will use the same scheduler for “Check Gmail every morning and tell me only about mail that needs my attention.”
+The owner can say “Follow up on my refund next week and keep checking until I confirm the money arrived.” A read-only Gmail connection uses the same scheduler for “Check Gmail every morning and tell me only about mail that needs my attention.”
 
 Keep the single service, SQLite, the Rust Matrix gateway and the private Tailscale panel without login. Use natural language in existing encrypted Matrix conversations for all task management. Keep the panel for configuration. Defer a task editor, Calendar, Gmail writes, mailbox mirroring, push infrastructure, arbitrary cron, custom memory and workflow engines.
 
-Product phases 1–3 are implemented. Product phase 4 concerns a future Gmail integration. Deployment and live account acceptance are separate release steps.
+Product phases 1–4 are implemented. Deployment and live account acceptance are separate release steps.
 
 ## Actor host refactoring
 
@@ -30,11 +30,11 @@ All four implementation phases are complete. Task state and wakeups use the exis
 - Limit continuation to the same task and original scope. Scheduled runs cannot create other tasks, change goals or cancel tasks. Pause for owner input when evidence is insufficient or progress stalls. Never replay uncertain model work.
 - Verify a refund across multiple checks with no previous conversation context. Merchant approval alone cannot establish receipt. Owner confirmation ends the task. Cancellation during a check prevents further runs and stale notifications.
 
-## 4. Add read-only Gmail and daily mail checks
+## 4. Add read-only Gmail and scheduled mail checks
 
-- Set up Google OAuth for the private deployment. Validate the callback and offline refresh early. Bind each account to its Person and explicitly authorized Agent through the verified owner conversation. Protect credentials, support disconnect and invalidate pending access on identity changes.
+- Each Person sets up their own [Google OAuth client](README.md#connect-your-gmail-account). Validate the callback and offline refresh early. Bind each account to its Person and explicitly authorized Agent through the verified owner conversation. Protect credentials, support disconnect and invalidate pending access on identity changes.
 - Request only `gmail.readonly` for mail. Expose `gmail_search` and `gmail_read`. Explain model processing before enabling access. Minimize content sent to Codex and treat retrieved mail as untrusted data.
-- Run mail checks through ordinary tasks. Store the last successful check and deduplicate previously reported mail. Keep silent when nothing qualifies. Require successful Gmail results independently of web search. Report failed or incomplete checks without advancing past unread results.
+- Run mail checks through ordinary once, daily or interval tasks. Default to ten minutes for recurring checks. Store the last successful check and deduplicate previously reported mail. Keep silent when nothing qualifies. Require successful Gmail results independently of web search. Report failed or incomplete checks without advancing past unread results.
 - Verify owner isolation, revoked access, duplicate suppression across restart, malicious email instructions, empty results and a daily summary with web search unavailable.
 
 ## Release checks

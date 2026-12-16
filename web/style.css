@@ -211,7 +211,7 @@ main {
 .person-picker {
   margin-bottom: 34px;
 }
-.person-picker label {
+.person-picker .section-heading {
   margin-bottom: 9px;
 }
 .person-picker select {
@@ -635,6 +635,55 @@ dialog::backdrop {
 .oauth-flow > .text-button {
   display: block;
   margin-top: 12px;
+}
+.gmail {
+  overflow-wrap: anywhere;
+}
+.gmail a {
+  color: #2964d6;
+}
+.gmail .count {
+  white-space: nowrap;
+  padding: 3px 9px;
+  border-radius: 6px;
+}
+.gmail .oauth-flow {
+  margin-bottom: 18px;
+}
+.gmail code {
+  display: block;
+  margin-top: 8px;
+  user-select: all;
+}
+.gmail .consent {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: 16px;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.55;
+}
+.gmail .consent input {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin: 2px 0 0;
+  accent-color: #2964d6;
+}
+@media (max-width: 520px) {
+  .gmail .agent-runtime {
+    padding-bottom: 12px;
+    margin-bottom: 14px;
+  }
+  .gmail .oauth-flow {
+    padding: 10px 12px;
+    margin: 11px 0 13px;
+  }
+  .gmail .actions {
+    margin-top: 18px;
+    flex-wrap: wrap;
+  }
 }
 @media (min-width: 1000px) {
   main {

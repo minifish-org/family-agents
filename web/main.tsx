@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import "./style.css";
 import familyIcon from "./icon.svg";
 import { InstallApp } from "./install-app";
+import { api, ApiError, errorText } from "./api";
+import { GmailSettings } from "./gmail";
 
 type Person = { id: string; matrix_id: string; display_name: string };
 type Agent = {
@@ -54,44 +56,6 @@ type CodexAccount = {
   };
 };
 
-class ApiError extends Error {
-  constructor(
-    message: string,
-    public status: number,
-  ) {
-    super(message);
-  }
-}
-async function api<T>(
-  path: string,
-  method = "GET",
-  body?: unknown,
-): Promise<T> {
-  const response = await fetch(`/api${path}`, {
-    method,
-    headers:
-      body === undefined ? undefined : { "Content-Type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const value = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    const message =
-      response.status === 409
-        ? "This item changed in another browser. Reload the latest version before saving. Your edits are still here."
-        : (typeof value.error === "string"
-            ? value.error
-            : value.error?.message) ||
-          value.message ||
-          `Request failed (${response.status}).`;
-    throw new ApiError(message, response.status);
-  }
-  return value as T;
-}
-function errorText(error: unknown) {
-  return error instanceof Error
-    ? error.message
-    : "Something went wrong. Please try again.";
-}
 const mxidPattern = "^@[^:\\s]+:[^\\s]+$";
 const levelLabel = (level: string) =>
   level === "xhigh"
@@ -1099,6 +1063,7 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
             <h2>Tasks in Matrix</h2>
             <p className="hint">Ask your Agent to remind you once or daily, check the web on a schedule, or follow a topic until a specific event. Describe the task to change or cancel it.</p>
             <p className="hint">Web checks need Codex Native Login and working live search. Saved text reminders work even when model access is unavailable.</p>
+            <p className="hint">Connect Gmail under Person to request read-only mail checks. Recurring checks default to every 10 minutes.</p>
             <p className="hint">Send “cancel” to stop the current reply. Saved tasks stay in place.</p>
           </section>
           <section className="panel">
@@ -1114,10 +1079,13 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
 }
 
 function App() {
+  const [gmailReturn] = useState(() => new URLSearchParams(window.location.search).get("gmail"));
+  const [gmailOpen, setGmailOpen] = useState(!!gmailReturn);
   const [people, setPeople] = useState<Person[]>([]);
   const [personId, setPersonId] = useState(
-    () => localStorage.getItem("family-agents.person") || "",
+    () => (gmailReturn !== "expired" && gmailReturn) || localStorage.getItem("family-agents.person") || "",
   );
+  const person = people.find((entry) => entry.id === personId);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [settings, setSettings] = useState(false);
   const [addPerson, setAddPerson] = useState(false);
@@ -1167,6 +1135,7 @@ function App() {
     }
   }
   useEffect(() => {
+    if (gmailReturn) window.history.replaceState(null, "", "/");
     void loadPeople();
   }, []);
   useEffect(() => {
@@ -1241,7 +1210,16 @@ function App() {
               <p>A little help, one Matrix conversation away.</p>
             </div>
             <section className="person-picker">
-              <label htmlFor="person">Person</label>
+              <div className="section-heading">
+                <label htmlFor="person">Person</label>
+                {person && <button className="text-button" onClick={() => setGmailOpen(true)}>
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+                    <rect x="2.5" y="4.5" width="19" height="15" rx="3" />
+                    <path d="m3 6 9 7 9-7" />
+                  </svg>
+                  Gmail
+                </button>}
+              </div>
               <select
                 id="person"
                 value={personId}
@@ -1366,6 +1344,12 @@ function App() {
           onClose={() => setEditor(null)}
           onChanged={() => void loadAgents()}
         />
+      )}
+      {gmailOpen && person && (
+        <Modal title="Gmail" onClose={() => setGmailOpen(false)}>
+          <GmailSettings key={person.id} person={person} agents={agents.filter((a) => a.person_id === person.id)}
+            loading={loadingAgents} expired={gmailReturn === "expired"} onClose={() => setGmailOpen(false)} />
+        </Modal>
       )}
     </div>
   );

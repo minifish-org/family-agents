@@ -676,7 +676,9 @@ export class CodexActor implements AgentRuntime {
     const existing = this.sessions.get(dir);
     const instructions = agent.instructions ?? "";
     if (existing?.instructions === instructions && !toolConfig && !agent.taskSource && !existing.taskSource) return existing;
-    const saved = this.readMapping(dir, agent.conversationId);
+    // Scheduled email snippets have no reason to enter the owner's persistent conversation.
+    const ephemeral = agent.taskSource === "gmail";
+    const saved = ephemeral ? undefined : this.readMapping(dir, agent.conversationId);
     if (agent.conversationId) {
       // Keep only the most recently used Matrix thread loaded for each Agent.
       // Its native history and mapping survive unsubscription.
@@ -687,7 +689,7 @@ export class CodexActor implements AgentRuntime {
     const cwd = join(dir, "workspace");
     directory(dir);
     directory(cwd);
-    let threadId = existing?.submitted ? existing.threadId : saved?.submitted ? saved.threadId : undefined;
+    let threadId = !ephemeral && existing?.submitted ? existing.threadId : saved?.submitted ? saved.threadId : undefined;
     if (existing) await this.unloadSession(dir);
     else if ((toolConfig || agent.taskSource) && threadId) {
       // Retire any loaded configuration before installing a fresh per-message capability.
@@ -697,7 +699,7 @@ export class CodexActor implements AgentRuntime {
       cwd, runtimeWorkspaceRoots: [cwd] as string[], model: defaults.model, modelProvider: this.processToken ? "openai_chatgpt_plan" : "openai", approvalPolicy: "on-request", permissions: "family_agent",
       developerInstructions: [assistantInstructions, instructions].filter(Boolean).join("\n\n"),
       config: {
-        web_search: agent.taskSource === "owner" ? "disabled" : "live",
+        web_search: agent.taskSource && agent.taskSource !== "web" ? "disabled" : "live",
         ...(agent.taskSource ? { features: { ...codexFeatures, image_generation: false } } : {}),
         project_doc_max_bytes: 0, thread_unload_delay_secs: 0,
         // Disabled entries still require a valid native transport configuration.
@@ -731,8 +733,8 @@ export class CodexActor implements AgentRuntime {
       }
     } else {
       const params: ThreadStartParams = {
-        ...common, ephemeral: false, allowProviderModelFallback: false,
-        dynamicTools: [{
+        ...common, ephemeral, allowProviderModelFallback: false,
+        dynamicTools: ephemeral ? [] : [{
           type: "function", name: "send_image",
           description: "Send one image attached to the current message back to its owner. attachment_index is zero-based. Cannot read files or fetch URLs.",
           inputSchema: { type: "object", properties: { attachment_index: { type: "integer", minimum: 0 } }, required: ["attachment_index"], additionalProperties: false },
@@ -741,10 +743,10 @@ export class CodexActor implements AgentRuntime {
       response = await this.request<ThreadStartResponse>("thread/start", params);
       threadId = response.thread.id;
       if (typeof threadId !== "string" || !threadId) throw new AppError(502, "Codex did not create a conversation.");
-      this.saveMapping(dir, threadId, false, agent.conversationId);
+      if (!ephemeral) this.saveMapping(dir, threadId, false, agent.conversationId);
     }
     const session = { agentId: agent.id, conversationId: agent.conversationId, threadId, instructions, cwd,
-      submitted: !!(existing?.submitted || saved?.submitted), taskSource: agent.taskSource, applicationTools: !!toolConfig };
+      submitted: !ephemeral && !!(existing?.submitted || saved?.submitted), taskSource: agent.taskSource, applicationTools: !!toolConfig };
     if ([...this.sessions.entries()].some(([otherDir, other]) => otherDir !== dir && other.threadId === threadId))
       throw new AppError(400, "Two conversations have the same saved Codex thread. Restore the correct mapping before continuing.");
     this.sessions.set(dir, session);
@@ -874,7 +876,7 @@ export class CodexActor implements AgentRuntime {
         state.onRetrieval = agent.tools?.onRetrieval;
         const levels = model.supportedReasoningEfforts.map((option) => option.reasoningEffort);
         const message = text || (images.length ? "Please describe this image." : "");
-        const initialContext = agent.conversationId && !session.submitted ? agent.initialContext : undefined;
+        const initialContext = agent.conversationId && !session.submitted && agent.taskSource !== "gmail" ? agent.initialContext : undefined;
         const params: TurnStartParams = {
           threadId: session.threadId, model: defaults.model, cwd: session.cwd,
           approvalPolicy: "on-request", permissions: "family_agent",
@@ -896,7 +898,7 @@ export class CodexActor implements AgentRuntime {
             ...images.map((image) => ({ type: "image" as const, url: `data:${image.mimeType};base64,${image.data}` })),
           ],
         };
-        if (!session.submitted) {
+        if (!session.submitted && agent.taskSource !== "gmail") {
           // Persist before submitting: a process failure must not forget an uncertain execution.
           this.saveMapping(dir, session.threadId, true, agent.conversationId);
           session.submitted = true;
@@ -913,7 +915,13 @@ export class CodexActor implements AgentRuntime {
         // Keep its process lease until Codex reports the actual terminal event.
         if (state && this.active.get(state.threadId) === state)
           void state.terminal.then(() => release?.());
-        else release?.();
+        else {
+          if (agent.taskSource === "gmail" && state) {
+            const dir = this.conversationDirectory(agent);
+            if (this.sessions.get(dir)?.threadId === state.threadId) await this.unloadSession(dir).catch(() => {});
+          }
+          release?.();
+        }
       }
     }).catch((error) => { throw this.failure(error); });
     this.pending.set(agent.id, operation);

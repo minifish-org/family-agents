@@ -8,6 +8,7 @@ Give each family member their own assistants, each with a dedicated Matrix accou
 - **Persistent conversations.** Codex manages history and automatic context compaction separately for each Agent and Matrix thread.
 - **Three independent connections.** Choose Sign in with ChatGPT, Codex Native Login or an API key. Capabilities depend on the selected model and account.
 - **Tasks in plain language.** Set reminders, request daily briefings and follow ongoing events. A task keeps its goal, progress and next check across restarts and conversation compaction.
+- **Optional read-only Gmail.** Each Person connects their own Google OAuth client to one Agent in a verified DM. Search and read mail on demand or ask for a recurring check.
 - **Documents and data:** summarize encrypted attachments, export CSV/PDF files, and calculate local Python statistics with bar, line, scatter, and histogram charts.
 - **Text and images:** send images to a model that accepts them; use native Codex image generation where the connection, model, and account support it.
 - **Installable control panel:** open the panel in a standalone Chrome app window while conversations stay in Matrix.
@@ -35,7 +36,7 @@ Private web control panel
 
 Only encrypted, invite-only, one-to-one direct messages between an Agent and its owner are accepted. Group chats, outsiders, and self messages do not trigger replies. Existing eligible direct conversations are discovered automatically.
 
-Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools are limited to task management, document export and fixed analysis operations. Codex denies native filesystem access and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
+Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools cover task management, authorized Gmail reads, document export and fixed analysis operations. Codex denies native filesystem access and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
 
 The [actor host](ARCHITECTURE.md) keeps pending owner messages, task wakeups and outbound deliveries in SQLite. A slow model turn occupies one assistant. Other assistants and fixed reminders can continue independently. The panel stays available when Codex is unavailable.
 
@@ -143,6 +144,28 @@ Thread history persists on disk and resumes on demand. Stopping the Agent or res
 
 Open an Agent in the web panel to edit its details or use **Start**, **Stop**, and **Restart**. Leave the password blank while editing to keep the stored password.
 
+### Connect your Gmail account
+
+This is optional. Each Person supplies their own Google Cloud client and authorizes their own mailbox. There is no shared Google client to configure in the deployment. One grant covers **one Agent in the encrypted owner DM where you confirm it**, including threads in that room.
+
+**Before connecting**, review the shared Codex connection in Settings. Matching sender names, subjects, timestamps, snippets and requested message text go to OpenAI for processing. Interactive reads can remain in the Agent’s Codex history. Scheduled checks use a separate temporary model session. Replies can remain in Matrix and the private delivery records. The panel has no login. Anyone with panel access can disconnect a grant. The panel offers no mailbox viewer.
+
+1. Open the private panel over HTTPS, for example through Tailscale Serve, or use `http://127.0.0.1:18090` on the same machine or through a tunnel. For a TLS reverse proxy, set `PUBLIC_ORIGIN` to the exact browser origin, including the scheme and any nonstandard port, without a trailing slash. Keep callback query strings out of proxy logs.
+2. Select **Person → Gmail**. Choose a started Agent and copy the displayed redirect URI. It ends in `/api/gmail/oauth/callback`. Google requires an [exact registered redirect URI](https://developers.google.com/identity/protocols/oauth2/web-server). The browser returns to this private address.
+3. With your own Google account, open [Google Cloud Personal mode](https://console.cloud.google.com/auth/overview/personal). A [Personal project](https://support.google.com/cloud/answer/15544987?hl=en) is limited to its creator. Create a **Web application** client, register the URI from the panel and select the [AI agent option](https://support.google.com/cloud/answer/15549257?hl=en). Download the client JSON when Google displays it. Enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) in that project. Workspace accounts may need approval from their organization.
+4. Select that JSON file in the panel, review the processing notice and choose **Continue to Google**. Approve only [Gmail read-only access](https://developers.google.com/workspace/gmail/api/auth/scopes) (`https://www.googleapis.com/auth/gmail.readonly`). The service verifies offline refresh and the mailbox address. Keep the JSON file private and outside the checkout.
+5. Check the mailbox and Matrix IDs in the browser. Send just the displayed one-time code in your existing encrypted DM with that Agent. Complete setup within ten minutes in the same browser. Never paste a Google password, OAuth callback URL or client secret into chat.
+
+Ask “Find the last three messages about my booking” and then “Read the latest one.” Searches return up to ten summaries. Individual reads return up to 16,000 characters of inline text. The Agent skips attachments, never opens email resources and cannot send, modify, mark as read or delete mail. Calendar is outside this integration.
+
+**Checking for new mail** starts with an explicit request in Matrix. The default is every **10 minutes** in the inbox. Choose a different interval of 1–1,440 whole minutes, a daily local time, or a single future check. Interval checks start at task creation. The first daily or single check covers the previous 24 hours or the time since creation, whichever is longer. Later checks include a ten-minute overlap to catch late indexing. The task deduplicates Gmail IDs across restarts. A mailbox import or indexing delay beyond that window can require a direct search.
+
+The service checks Gmail first. An empty check requires no model turn. For up to 40 new matches per check the Agent evaluates summaries against your notification request. Nothing qualifying means no message. A failed lookup, incomplete result or larger batch pauses the task without moving its checkpoint. Narrow the search or restore access, then ask the Agent to resume the task. A scheduled summary does not need web search.
+
+If Google revokes access, choose **Gmail → Reconnect**. Authorize the original Google account and confirm in the same Agent DM. Tasks retain their checkpoints and remain paused until you ask the Agent to resume them. Give one-time checks a new time.
+
+Choose **Gmail → Disconnect** to remove the local credentials, cancel that grant’s mail tasks and request revocation at Google. If necessary, remove the grant under [Google Account connections](https://myaccount.google.com/connections). Disconnecting preserves existing conversations. Changing the Agent’s Matrix identity or homeserver also invalidates the local connection. After a disconnect, set up the grant and request new checks for the new identity.
+
 ### Tasks in your Matrix conversation
 
 Describe the task in the encrypted direct message. You can manage it by description without an ID, slash command or separate task screen.
@@ -153,19 +176,22 @@ Describe the task in the encrypted direct message. You can manage it by descript
 | “Remind me every morning at 08:00 to water the plants.” | A daily message follows local time. |
 | “Tomorrow at 10:00, write a poem for our family.” | Codex runs once when the task is due. |
 | “At 07:00 every day, send a briefing about local transport. Only tell me if there is a disruption.” | A daily web check can stay silent. |
+| “Check Gmail for mail from school. Only notify me when I need to act.” | A recurring Gmail task checks every ten minutes by default. |
+| “Change the school mail check to every 30 minutes.” | The existing task keeps its checkpoint. |
+| “Summarize new order confirmations in Gmail every day at 08:00.” | A daily mail task uses the same scheduler. |
 | “Start checking now for the stable release. Notify me when it ships.” | An ongoing check can schedule its next check or finish with current evidence. |
 | “Ask me next Friday at 18:00 whether my refund arrived. Keep following up until I confirm receipt.” | A personal follow-up pauses for your answer. |
 | “It was approved, but hasn't arrived. Ask me again in seven days.” | The same follow-up keeps the new information and next check. |
 | “The refund arrived. We're done.” | Your confirmation completes the follow-up. |
 | “What are you checking for me?” “Move the plant reminder to 09:00.” “Cancel the bread reminder.” | The Agent looks up saved tasks and asks for clarification if necessary. |
 
-The Node service polls SQLite every second. Codex only runs when a task needs model work or the owner sends a request. Fixed messages continue while Codex is busy or unauthenticated if Matrix is connected. Web tasks require **Codex Native Login** and successful native search results for each check. Personal check-ins run without web access. Gmail and Calendar are outside this release.
+The Node service polls SQLite every second. Codex only runs when a task needs model work or the owner sends a request. Fixed messages continue while Codex is busy or unauthenticated if Matrix is connected. Web tasks require **Codex Native Login** and successful native search results for each check. Personal check-ins and mail summaries run with web search disabled.
 
 **Timing and progress.** Tasks use `Asia/Singapore` by default. Ask for another IANA timezone such as `Europe/London` as needed. Initial checks and one-time tasks can be 1 second to 365 days ahead. Daily tasks use a local `HH:mm` and follow daylight-saving changes. The service decides the next daily occurrence. An Agent can have up to 20 active tasks, including paused ones.
 
 An ongoing task keeps one ID and one record per check. Its goal, completion criteria, progress and next check live in SQLite. Every check receives this information even when the conversation history has been compacted. Codex may suggest a check 1 hour to 365 days later, ask you a question or propose completion. The service verifies the result and decides whether to send a message. Automatic completion of a public event requires a link from that check's native search results. A personal follow-up needs your explicit confirmation. After three consecutive checks without a progress change or 30 automatic checks, the task pauses for your direction.
 
-**Control and recovery.** The Agent confirms committed changes with the task ID and saved local time when scheduled. Changes require a direct request. After a web lookup or a message with an attachment, send a separate text confirmation. Checks have no task-management tools. Send `cancel` or `取消` in the same room and thread to stop the active reply. To cancel a saved task, describe that task.
+**Control and recovery.** The Agent confirms committed changes with the task ID and saved local time when scheduled. Changes require a direct request. After a web or email lookup or a message with an attachment, send a separate text confirmation. Checks have no task-management tools. Send `cancel` or `取消` in the same room and thread to stop the active reply. To cancel a saved task, describe that task.
 
 Tasks stay bound to the original homeserver, Agent account, owner and room. The owner can list and manage them across threads in that room. Delivery stays in the original thread. **Stop** pauses work and **Start** resumes it. Late reminders are marked and missed daily runs do not produce a burst of messages. A failed search, invalid result or interrupted model check pauses the task for review. Ask to list paused tasks, then give a new check time or ask to resume a daily task. No uncertain model execution is automatically replayed.
 
@@ -176,6 +202,7 @@ Ask the Agent to export a household budget as a CSV, create a PDF summary or cal
 | Application tools | Purpose |
 | --- | --- |
 | `task_create`, `task_list`, `task_update`, `task_cancel` | Manage fixed messages, model checks and ongoing follow-ups in the current owner conversation. |
+| `gmail_search`, `gmail_read` | Search or read the authorized mailbox during an owner text turn in the confirmed conversation. |
 | `export_file` | Create a CSV table or a PDF containing text and tables. |
 | `python_analyze` | Calculate descriptive statistics, grouped sums, means, counts or correlations and optionally return a chart. |
 
@@ -236,8 +263,8 @@ By default, private data lives in `data/`, which is excluded from Git. The appli
 
 | Location inside `DATA_DIR` | Contents |
 | --- | --- |
-| `application.sqlite` | People, Agent metadata, shared settings, encrypted Matrix passwords, inbox/outbox payloads and receipts, actor mailboxes, device reset markers, saved tasks, progress and occurrence records. |
-| `credentials.key` | Key needed to decrypt stored Matrix passwords. |
+| `application.sqlite` | People, Agent metadata, shared settings, encrypted Matrix passwords and Google credentials, inbox/outbox payloads and receipts, actor mailboxes, device reset markers, saved tasks, Gmail checkpoints, progress and occurrence records. |
+| `credentials.key` | Key needed to decrypt Matrix passwords and Google OAuth credentials. |
 | `pi/`, `agents/<id>/sessions/` | Preserved legacy data on installations upgraded from Pi. |
 | `codex/home/` | Codex-native credentials and persistent conversation state. |
 | `codex/auth-connections/` | Selected login method and separate native credential snapshots. |

@@ -10,14 +10,19 @@ export const familyTimeZone = () => process.env.FAMILY_TIME_ZONE || "Asia/Singap
 export type ScheduleScope = Route;
 export type ScheduleIdentity = Omit<ScheduleScope, "room_id">;
 export type ScheduleState = "pending" | "running" | "needs_attention" | "done" | "cancelled";
-export type TaskTiming = "once" | "daily" | "adaptive";
+export type TaskTiming = "once" | "daily" | "adaptive" | "interval";
 export type TaskAction = "message" | "agent";
-export type TaskSource = "web" | "owner";
+export type TaskSource = "web" | "owner" | "gmail";
+export const defaultMailInterval = 10;
+export type GmailCheckpoint = { checkedAt: number; seen: Record<string, number> };
+export type GmailTask = { binding: string; query: string; checkpoint?: GmailCheckpoint };
 export type TaskInput = {
   schedule: TaskTiming;
   action: TaskAction;
   text: string;
   source?: TaskSource;
+  gmail_query?: string;
+  interval_minutes?: number;
   time_zone?: string;
   time?: string;
   at?: string;
@@ -32,6 +37,8 @@ export type Schedule = ScheduleScope & {
   schedule: TaskTiming;
   action: TaskAction;
   source: TaskSource | null;
+  gmail: GmailTask | null;
+  interval_minutes: number | null;
   completion_criteria: string | null;
   progress: string | null;
   checks: number;
@@ -55,8 +62,12 @@ export type ScheduleClaim = {
   occurrence_at: number;
 };
 export type ScheduleRequest = { source_event_id: string; call_id: string };
-type Options = { now?: () => number; defaultTimeZone?: string; maxActivePerAgent?: number; recover?: boolean };
-type StoredSchedule = Omit<Schedule, "next_run_local" | "action" | "schedule"> & {
+type Options = {
+  now?: () => number; defaultTimeZone?: string; maxActivePerAgent?: number; recover?: boolean;
+  gmailBinding?: (scope: ScheduleScope) => string | undefined;
+};
+type StoredSchedule = Omit<Schedule, "next_run_local" | "action" | "schedule" | "gmail"> & {
+  gmail: string | null;
   kind: "reminder" | "briefing";
   source_event_id: string;
   call_id: string;
@@ -161,6 +172,9 @@ export function scheduleReceipt(task: Schedule) {
     id: task.id, version: task.version, schedule: task.schedule, action: task.action,
     text: task.text, state: task.state, time_zone: task.time_zone,
     ...(task.source && { source: task.source }),
+    ...(task.gmail && { gmail_query: task.gmail.query }),
+    ...(task.interval_minutes && { interval_minutes: task.interval_minutes }),
+    ...(task.gmail?.checkpoint && { last_checked: new Date(task.gmail.checkpoint.checkedAt).toISOString() }),
     ...(task.time && { time: task.time }),
     ...(active && { scheduled_for: new Date(task.next_run).toISOString(), local_time: task.next_run_local }),
     ...(task.completion_criteria && { completion_criteria: task.completion_criteria }),
@@ -183,18 +197,31 @@ function deadline(input: TaskUpdate, now: number) {
 }
 
 /** The existing kind column selects execution only. The clock and criteria determine recurrence. */
-function taskFields(input: TaskUpdate, now: number, defaultZone: string, prior?: Schedule) {
+function taskFields(input: TaskUpdate, now: number, defaultZone: string, binding: () => string | undefined, prior?: Schedule) {
   const schedule = input.schedule === undefined ? prior?.schedule : input.schedule;
   const action = input.action === undefined ? prior?.action : input.action;
-  if (schedule !== "once" && schedule !== "daily" && schedule !== "adaptive")
-    throw new AppError(400, "Choose once, daily or adaptive scheduling.");
+  if (schedule !== "once" && schedule !== "daily" && schedule !== "adaptive" && schedule !== "interval")
+    throw new AppError(400, "Choose once, daily, interval or adaptive scheduling.");
   if (action !== "message" && action !== "agent")
     throw new AppError(400, "Choose a fixed message or an Agent task.");
   if (action === "message" && (schedule === "adaptive" || input.source !== undefined))
     throw new AppError(400, "Fixed messages support once or daily timing without a lookup.");
   const source = action === "message" ? null : input.source === undefined ? prior?.source ?? "web" : input.source;
-  if (action === "agent" && source !== "web" && source !== "owner")
-    throw new AppError(400, "Choose web or owner as the task source.");
+  if (action === "agent" && source !== "web" && source !== "owner" && source !== "gmail")
+    throw new AppError(400, "Choose web, owner or Gmail as the task source.");
+  if (source !== "gmail" && (schedule === "interval" || input.gmail_query !== undefined))
+    throw new AppError(400, "Only Gmail checks use an interval or a Gmail query.");
+  if (schedule !== "interval" && input.interval_minutes !== undefined)
+    throw new AppError(400, "Use interval_minutes only with an interval schedule.");
+  let gmail: string | null = null;
+  if (source === "gmail") {
+    if (schedule === "adaptive") throw new AppError(400, "Use once, daily or interval for Gmail checks.");
+    const id = binding();
+    if (!id || (prior?.gmail && prior.gmail.binding !== id))
+      throw new AppError(403, "Connect Gmail for this Person and confirm this Agent in this conversation first.");
+    const query = input.gmail_query === undefined ? prior?.gmail?.query ?? "in:inbox" : required(input.gmail_query, "Gmail query", 512);
+    gmail = JSON.stringify({ binding: id, query, checkpoint: prior?.gmail?.checkpoint });
+  }
   const text = required(input.text === undefined ? prior?.text : input.text, "Task instructions", 2048);
   const zone = timeZone(input.time_zone === undefined ? prior?.time_zone ?? defaultZone : input.time_zone);
   if (schedule !== "adaptive" && input.completion_criteria !== undefined)
@@ -203,11 +230,17 @@ function taskFields(input: TaskUpdate, now: number, defaultZone: string, prior?:
     ? required(input.completion_criteria === undefined ? prior?.completion_criteria : input.completion_criteria, "Completion criteria", 1024)
     : null;
   const dated = input.at !== undefined || input.delay_seconds !== undefined;
-  if (schedule === "daily" ? dated : input.time !== undefined)
+  if (((schedule === "daily" || schedule === "interval") && dated) || (schedule !== "daily" && input.time !== undefined))
     throw new AppError(400, "Use time for daily tasks and at or delay_seconds for a single check.");
   const time = schedule === "daily" ? required(input.time === undefined ? prior?.time : input.time, "Daily time", 5) : null;
+  const interval = schedule === "interval" ? (input.interval_minutes === undefined
+    ? prior?.interval_minutes ?? defaultMailInterval : input.interval_minutes) : null;
   let next: number;
-  if (time !== null) {
+  if (schedule === "interval") {
+    if (!interval || !Number.isInteger(interval) || interval < 1 || interval > 1440)
+      throw new AppError(400, "Choose a Gmail interval from 1 to 1440 whole minutes.");
+    next = prior?.state === "pending" && prior.interval_minutes === interval ? prior.next_run : now + interval * 60_000;
+  } else if (time !== null) {
     next = prior?.state === "pending" && prior.time === time && prior.time_zone === zone
       ? prior.next_run : nextDailyTime(time, zone, now);
   } else if (prior && !dated && prior.schedule === schedule && prior.state === "pending") {
@@ -215,7 +248,9 @@ function taskFields(input: TaskUpdate, now: number, defaultZone: string, prior?:
   } else {
     next = deadline(input, now);
   }
-  return { kind: action === "message" ? "reminder" : "briefing", text, source, zone, time, next, criteria };
+  // Older databases constrain source to web or owner. The private Gmail column identifies a mail task.
+  return { kind: action === "message" ? "reminder" : "briefing", text, source: gmail ? null : source,
+    zone, time, next, criteria, gmail, interval };
 }
 
 /** Persistent task state, scoped mutations and occurrence leases. */
@@ -224,9 +259,11 @@ export class ScheduleStore {
   private readonly defaultTimeZone: string;
   private readonly maximum: number;
   private readonly host: ActorHost<FamilyMail>;
+  private readonly gmailBinding: Options["gmailBinding"];
 
   constructor(private readonly db: DatabaseSync, options: Options = {}, host?: ActorHost<FamilyMail>) {
     this.now = options.now ?? Date.now;
+    this.gmailBinding = options.gmailBinding;
     this.defaultTimeZone = timeZone(options.defaultTimeZone ?? "Asia/Singapore");
     this.maximum = options.maxActivePerAgent ?? 20;
     if (!Number.isInteger(this.maximum) || this.maximum < 1 || this.maximum > 100) throw new Error("Invalid schedule limit.");
@@ -266,6 +303,8 @@ export class ScheduleStore {
       progress: "TEXT",
       checks: "INTEGER NOT NULL DEFAULT 0",
       unchanged: "INTEGER NOT NULL DEFAULT 0",
+      gmail: "TEXT",
+      interval_minutes: "INTEGER CHECK(interval_minutes BETWEEN 1 AND 1440)",
     })) {
       if (!columns.has(name)) this.db.exec(`ALTER TABLE schedules ADD COLUMN ${name} ${definition}`);
     }
@@ -283,8 +322,9 @@ export class ScheduleStore {
     return {
       ...task,
       action: kind === "reminder" ? "message" : "agent",
-      source: kind === "reminder" ? null : task.source ?? "web",
-      schedule: task.completion_criteria ? "adaptive" : task.time ? "daily" : "once",
+      source: kind === "reminder" ? null : task.gmail ? "gmail" : task.source ?? "web",
+      gmail: task.gmail ? JSON.parse(task.gmail) : null,
+      schedule: task.interval_minutes ? "interval" : task.completion_criteria ? "adaptive" : task.time ? "daily" : "once",
       next_run_local: scheduleLocalTime(task.next_run, task.time_zone),
     };
   }
@@ -308,15 +348,16 @@ export class ScheduleStore {
           throw new AppError(409, "This task request already completed with different details. List tasks before trying again.");
         return this.record(existing)!;
       }
-      const now = this.now(), fields = taskFields(input, now, this.defaultTimeZone);
+      const now = this.now(), fields = taskFields(input, now, this.defaultTimeZone, () => this.gmailBinding?.(scope));
       if (fields.source === "web") requireWeb?.();
       const active = this.db.prepare("SELECT count(*) AS count FROM schedules WHERE agent_id=? AND state IN ('pending','running','needs_attention')").get(values[0])!.count as number;
       if (active >= this.maximum) throw new AppError(400, `An Agent can have at most ${this.maximum} active tasks. Cancel one before adding another.`);
       const id = randomUUID();
       this.db.prepare(`INSERT INTO schedules(id,agent_id,room_id,homeserver,agent_matrix_id,owner_matrix_id,
-        kind,text,time_zone,time,next_run,state,source_event_id,call_id,request_hash,created,updated,source,completion_criteria)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)`)
-        .run(id, ...values, fields.kind, fields.text, fields.zone, fields.time, fields.next, event, call, hash, now, now, fields.source, fields.criteria);
+        kind,text,time_zone,time,next_run,state,source_event_id,call_id,request_hash,created,updated,source,completion_criteria,gmail,interval_minutes)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?,?,?)`)
+        .run(id, ...values, fields.kind, fields.text, fields.zone, fields.time, fields.next, event, call, hash, now, now,
+          fields.source, fields.criteria, fields.gmail, fields.interval);
       this.arm(id, 1, fields.next);
       return this.get(scope, id)!;
     });
@@ -336,9 +377,9 @@ export class ScheduleStore {
         this.db.prepare("UPDATE schedules SET state='done',version=version+1,last_error=NULL,updated=? WHERE id=?").run(now, task.id);
         return this.get(scope, id)!;
       }
-      if (!Object.keys(input).length && !(task.schedule === "daily" && task.state === "needs_attention"))
+      if (!Object.keys(input).length && !((task.schedule === "daily" || task.schedule === "interval") && task.state === "needs_attention"))
         throw new AppError(400, "Specify what the owner wants to change.");
-      const fields = taskFields(input, now, this.defaultTimeZone, task);
+      const fields = taskFields(input, now, this.defaultTimeZone, () => this.gmailBinding?.(scope), task);
       if (fields.source === "web") requireWeb?.();
       let progress = task.text === fields.text && task.completion_criteria === fields.criteria && task.source === fields.source
         ? task.progress : null;
@@ -348,8 +389,9 @@ export class ScheduleStore {
         progress = [progress, "Owner update: " + note].filter(Boolean).join("\n").slice(-2048);
       }
       this.db.prepare(`UPDATE schedules SET kind=?,text=?,time_zone=?,time=?,next_run=?,source=?,completion_criteria=?,
-        progress=?,checks=0,unchanged=0,version=version+1,state='pending',last_error=NULL,updated=? WHERE id=?`)
-        .run(fields.kind, fields.text, fields.zone, fields.time, fields.next, fields.source, fields.criteria, progress, now, task.id);
+        gmail=?,interval_minutes=?,progress=?,checks=0,unchanged=0,version=version+1,state='pending',last_error=NULL,updated=? WHERE id=?`)
+        .run(fields.kind, fields.text, fields.zone, fields.time, fields.next, fields.source, fields.criteria,
+          fields.gmail, fields.interval, progress, now, task.id);
       this.arm(task.id, task.version + 1, fields.next);
       return this.get(scope, id)!;
     });
@@ -368,6 +410,19 @@ export class ScheduleStore {
       }
       return this.get(scope, schedule.id);
     });
+  }
+
+  /** Preserve checkpoints for the same verified mailbox. Old wakes, leases and deliveries stay retired. */
+  reconnectGmail(previous: string, binding: string) {
+    const now = this.now();
+    for (const task of this.db.prepare(`UPDATE schedules SET gmail=json_set(gmail,'$.binding',?),
+        state='needs_attention',active_run=NULL,version=version+1,updated=?,last_error='Gmail reconnected. Ask to resume this check.'
+        WHERE json_extract(gmail,'$.binding')=? AND state IN ('pending','running','needs_attention') RETURNING id`)
+      .all(binding, now, previous)) {
+      this.host.stop("task", String(task.id));
+      this.db.prepare("UPDATE schedule_runs SET state='needs_attention',updated=? WHERE schedule_id=? AND state='running'")
+        .run(now, task.id);
+    }
   }
 
   /** Application lifecycle only: invalidate all prior jobs before changing an Agent identity. */
@@ -455,12 +510,18 @@ export class ScheduleStore {
   }
 
   /** The callback must synchronously persist outbox delivery using this stable transaction ID. */
-  complete(claim: ScheduleClaim, enqueue: (txnId: string, message: string) => unknown, result?: TaskResult): boolean {
+  complete(claim: ScheduleClaim, enqueue: (txnId: string, message: string) => unknown, result?: TaskResult, checkpoint?: GmailCheckpoint): boolean {
     return transaction(this.db, () => {
       const current = this.leased(claim);
       if (!current) return false;
       const now = this.now();
       if (current.action === "agent" && !result) throw new AppError(400, "Missing task result.");
+      if (current.gmail) {
+        if (!checkpoint || current.gmail.binding !== this.gmailBinding?.(current) ||
+            !Number.isSafeInteger(checkpoint.checkedAt) || checkpoint.checkedAt < (current.gmail.checkpoint?.checkedAt ?? current.created) ||
+            checkpoint.checkedAt > now) throw new AppError(409, "This Gmail check could not be verified. Review Gmail access before resuming.");
+        this.db.prepare("UPDATE schedules SET gmail=? WHERE id=?").run(JSON.stringify({ ...current.gmail, checkpoint }), current.id);
+      }
       let state: ScheduleState = "done", next = current.next_run;
       let message = current.action === "message"
         ? `${now - claim.occurrence_at > 60_000 ? "Delayed reminder" : "Reminder"}: ${current.text}`
@@ -485,6 +546,10 @@ Please tell me when to check again, or ask me to stop.`;
             next = proposed;
           }
         }
+      } else if (current.interval_minutes) {
+        state = "pending";
+        const period = current.interval_minutes * 60_000;
+        next = claim.occurrence_at + Math.max(1, Math.floor((now - claim.occurrence_at) / period) + 1) * period;
       } else if (current.time) {
         state = "pending";
         next = nextDailyTime(current.time, current.time_zone, now, claim.occurrence_at);

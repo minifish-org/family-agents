@@ -1,5 +1,7 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
+import { getCookie, setCookie, deleteCookie } from "hono/cookie";
+import { gmailCallback, gmailRedirect } from "./gmail.js";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { AppError, matrixId, required } from "./validation.js";
 import type { Settings } from "./store.js";
@@ -143,6 +145,37 @@ export function createApp(m: FamilyAgents) {
     m.store.person(c.req.param("id"));
     m.store.db.prepare("DELETE FROM people WHERE id=?").run(c.req.param("id"));
     return c.json({ ok: true });
+  });
+  const gmailPath = "/api/people/:id/gmail";
+  const cookie = "family_gmail_setup";
+  app.get(gmailPath, (c) => c.json(m.gmail.status(c.req.param("id"), getCookie(c, cookie))));
+  app.post(gmailPath, async (c) => {
+    const body = await c.req.json();
+    if (m.paused) throw new AppError(503, "Try Gmail setup again after the service is ready.");
+    const redirect = gmailRedirect(c.req.url);
+    if (c.req.header("Origin") !== new URL(redirect).origin || body.redirect_uri !== redirect)
+      throw new AppError(400, "The Gmail redirect does not match this panel. Check PUBLIC_ORIGIN and the Google client.");
+    const setup = m.gmail.begin(c.req.param("id"), body, redirect);
+    setCookie(c, cookie, setup.session, { httpOnly: true, path: "/api", sameSite: "Lax", maxAge: 600, secure: redirect.startsWith("https:") });
+    return c.json({ url: setup.url });
+  });
+  app.get(gmailCallback, async (c) => {
+    if (c.req.method !== "GET" || m.paused) return c.redirect("/?gmail=expired", 303);
+    try {
+      const person = await m.store.host.track(m.gmail.callback(new URL(c.req.url), getCookie(c, cookie), gmailRedirect(c.req.url)));
+      return c.redirect(`/?gmail=${encodeURIComponent(person)}`, 303);
+    } catch { return c.redirect("/?gmail=expired", 303); }
+  });
+  app.delete(gmailPath, async (c) => {
+    const person = c.req.param("id");
+    const body = await c.req.json();
+    if (m.paused) throw new AppError(503, "Try again after the service is ready.");
+    if (body.cancel === true) {
+      m.gmail.cancel(person, getCookie(c, cookie) ?? "");
+      deleteCookie(c, cookie, { path: "/api" });
+      return c.json({ ok: true });
+    }
+    return c.json(await m.store.host.track(m.gmail.disconnect(person, body.version)));
   });
   app.get("/api/agents", (c) =>
     c.json(m.store.agents(c.req.query("person_id")).map((a) => m.public(a))),

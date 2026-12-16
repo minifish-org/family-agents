@@ -37,7 +37,7 @@ function fixture() {
     close() { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test("the application exposes only the six fixed family tools with bounded object schemas", () => {
+test("the default tool set has six fixed family tools with bounded object schemas", () => {
   assert.deepEqual(familyToolDefinitions.map((tool) => tool.name), [
     "task_create", "task_list", "task_update", "task_cancel", "export_file", "python_analyze",
   ]);

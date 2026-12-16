@@ -1,14 +1,17 @@
 import { threadContext, threadReply, type ThreadReply } from "./conversation.js";
 import type { FamilyAgents } from "./family.js";
 import type { RuntimeReply } from "./runtime.js";
-import { scheduleReceipt, type DueTask, type ScheduleClaim, type ScheduleRequest,
+import { scheduleReceipt, type DueTask, type GmailCheckpoint, type ScheduleClaim, type ScheduleRequest,
   type ScheduleScope, type TaskInput, type TaskUpdate } from "./schedules.js";
 import type { Store } from "./store.js";
 import { AppError } from "./validation.js";
 import { readTaskResult } from "./task-execution.js";
 
 export type ScheduledDelivery = ScheduleScope & { id: string; version?: number };
-export type TaskRun = { claim: ScheduleClaim; thread?: ThreadReply; initialContext?: string };
+export type TaskRun = {
+  claim: ScheduleClaim; thread?: ThreadReply; initialContext?: string;
+  gmail?: { checkpoint: GmailCheckpoint; empty: boolean };
+};
 type OwnerCommand = { scope: ScheduleScope } & (
   | { type: "create"; input: TaskInput; request: ScheduleRequest }
   | { type: "list" }
@@ -112,11 +115,14 @@ export class TaskActor {
     if (message.type === "retry") return this.schedules.returnReminder(claim);
     const { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id, action } = claim.schedule;
     const schedule_scope = { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id };
+    const binding = message.type === "completed" && claim.schedule.gmail?.binding;
     const enqueue = (txn: string, text: string) => this.store.addOutbox(agent_id, room_id,
-      { text, markdown: action !== "message", ...thread, schedule_scope }, `${txn}-0`);
+      { text, markdown: action !== "message", ...thread, schedule_scope, ...(binding && { gmail_binding: binding }) }, `${txn}-0`);
     if (message.type === "completed") {
-      const result = message.reply && readTaskResult(claim.schedule, message.reply);
-      return this.schedules.complete(claim, enqueue, result);
+      const gmail = message.task.gmail;
+      const result = gmail?.empty ? { status: "done" as const, message: null, progress: null, next_check: null }
+        : message.reply && readTaskResult(claim.schedule, message.reply);
+      return this.schedules.complete(claim, enqueue, result, gmail?.checkpoint);
     }
 
     return this.store.transaction(() => {

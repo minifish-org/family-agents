@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { AgentActor, agentFields, type AgentMessage, type Lifecycle } from "./agent-actor.js";
 import { CodexActor } from "./codex-actor.js";
 import type { Gateway } from "./gateway.js";
+import { Gmail } from "./gmail.js";
 import { MatrixActor } from "./matrix-actor.js";
 import { TaskActor } from "./task-actor.js";
 import type { Agent, Settings, Store } from "./store.js";
@@ -18,7 +19,7 @@ export class FamilyAgents {
   closing = false;
   transitioning = false;
 
-  constructor(readonly store: Store, gateway: Gateway, readonly codex = new CodexActor(store.dir)) {
+  constructor(readonly store: Store, gateway: Gateway, readonly codex = new CodexActor(store.dir), readonly gmail = new Gmail(store)) {
     this.tasks = new TaskActor(store);
     this.matrix = new MatrixActor(gateway, this);
     this.codex.onAuthenticationChanged = () => { void this.refreshRuntimeAgents(); };
@@ -112,13 +113,17 @@ export class FamilyAgents {
     return this.send(id, { type: "send", body });
   }
 
-  pollScheduled() { return this.tasks.poll(this); }
+  pollScheduled() {
+    this.gmail.expire();
+    return this.tasks.poll(this);
+  }
 
   close() { return this.shutdown ??= this.stop(); }
 
   private async stop() {
     this.closing = true;
     clearInterval(this.timer);
+    this.gmail.close();
     for (const actor of this.live.values()) void actor.receive({ type: "shutdown" });
     await this.codex.close();
     await this.settingsWrite.catch(() => {});
@@ -185,7 +190,10 @@ export class FamilyAgents {
       for (const a of agents) this.store.isolate(a.id);
       return this.store.saveSettings(next);
     });
-    for (const a of agents) this.matrix.archive(a.id);
+    for (const a of agents) {
+      this.gmail.retire(a.id);
+      this.matrix.archive(a.id);
+    }
     return saved;
   }
 }

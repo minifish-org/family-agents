@@ -60,14 +60,14 @@ export class Store {
       this.db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
       const migrated = this.transaction(() => {
         const version = Number(this.db.prepare("PRAGMA user_version").get()!.user_version);
-        if (version > 1) throw new Error("This database requires a newer version of Family Agents.");
+        if (version > 2) throw new Error("This database requires a newer version of Family Agents.");
         this.schema();
         const host = new ActorHost<FamilyMail>(this.db, now);
-        const schedules = new ScheduleStore(this.db, { now, defaultTimeZone: familyTimeZone() }, host);
-        if (version === 0) {
-          this.migrateMessages(host);
-          this.db.exec("PRAGMA user_version=1");
-        }
+        const schedules = new ScheduleStore(this.db, {
+          now, defaultTimeZone: familyTimeZone(), gmailBinding: (scope) => this.gmailBinding(scope),
+        }, host);
+        if (version === 0) this.migrateMessages(host);
+        if (version < 2) this.db.exec("PRAGMA user_version=2");
         return { host, schedules };
       });
       this.host = migrated.host;
@@ -82,6 +82,11 @@ export class Store {
     this.db.exec(`CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY,matrix_id TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS agents(id TEXT PRIMARY KEY,person_id TEXT NOT NULL REFERENCES people(id),matrix_id TEXT UNIQUE NOT NULL,display_name TEXT NOT NULL,avatar TEXT,instructions TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'Stopped',error TEXT,version INTEGER NOT NULL DEFAULT 1,desired INTEGER NOT NULL DEFAULT 1);
       CREATE TABLE IF NOT EXISTS credentials(agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,secret BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS gmail_connections(
+        person_id TEXT PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
+        agent_id TEXT UNIQUE NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+        homeserver TEXT NOT NULL,agent_matrix_id TEXT NOT NULL,owner_matrix_id TEXT NOT NULL,room_id TEXT NOT NULL,
+        binding TEXT UNIQUE NOT NULL,mailbox BLOB NOT NULL,secret BLOB);
       CREATE TABLE IF NOT EXISTS settings(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL,homeserver TEXT NOT NULL,provider TEXT NOT NULL,model TEXT NOT NULL,thinking_level TEXT NOT NULL);
       INSERT OR IGNORE INTO settings(id,version,homeserver,provider,model,thinking_level) VALUES(1,1,'','codex','','');
       CREATE TABLE IF NOT EXISTS inbox(agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,event_id TEXT NOT NULL,room_id TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'queued',created INTEGER NOT NULL,PRIMARY KEY(agent_id,event_id));
@@ -165,28 +170,41 @@ export class Store {
     const row = this.db
       .prepare("SELECT secret FROM credentials WHERE agent_id=?")
       .get(id) as { secret: Uint8Array } | undefined;
-    if (!row) return "";
-    const b = Buffer.from(row.secret);
+    return row ? this.decrypt(id, row.secret) : "";
+  }
+  decrypt(id: string, secret: Uint8Array) {
+    const b = Buffer.from(secret);
     const d = createDecipheriv("aes-256-gcm", this.key, b.subarray(0, 12));
     d.setAAD(Buffer.from(id));
     d.setAuthTag(b.subarray(-16));
     return Buffer.concat([d.update(b.subarray(12, -16)), d.final()]).toString();
   }
-  setPassword(id: string, password: string) {
+  encrypt(id: string, value: string) {
     const nonce = randomBytes(12);
     const c = createCipheriv("aes-256-gcm", this.key, nonce);
     c.setAAD(Buffer.from(id));
-    const data = Buffer.concat([
+    return Buffer.concat([
       nonce,
-      c.update(password),
+      c.update(value),
       c.final(),
       c.getAuthTag(),
     ]);
+  }
+  setPassword(id: string, password: string) {
     this.db
       .prepare(
         "INSERT INTO credentials VALUES(?,?) ON CONFLICT(agent_id) DO UPDATE SET secret=excluded.secret",
       )
-      .run(id, data);
+      .run(id, this.encrypt(id, password));
+  }
+  gmailBinding(route: Route) {
+    const row = this.db.prepare(`SELECT g.binding FROM gmail_connections g JOIN agents a
+      ON a.id=g.agent_id AND a.person_id=g.person_id JOIN people p ON p.id=g.person_id JOIN settings s ON s.id=1
+      WHERE a.id=? AND a.desired=1 AND g.secret IS NOT NULL AND g.room_id=?
+      AND g.homeserver=s.homeserver AND g.homeserver=? AND g.agent_matrix_id=a.matrix_id AND g.agent_matrix_id=?
+      AND g.owner_matrix_id=p.matrix_id AND g.owner_matrix_id=?`)
+      .get(route.agent_id, route.room_id, route.homeserver, route.agent_matrix_id, route.owner_matrix_id);
+    return row?.binding as string | undefined;
   }
   status(id: string, status: string, error: string | null = null) {
     this.db
@@ -221,6 +239,7 @@ export class Store {
     this.transaction(() => {
       this.db.prepare("INSERT OR IGNORE INTO matrix_resets VALUES(?)").run(id);
       this.schedules.cancelAgent(id);
+      this.db.prepare("DELETE FROM gmail_connections WHERE agent_id=?").run(id);
       this.host.stop("agent", id);
       this.host.stop("matrix", id);
       this.db.prepare("DELETE FROM inbox WHERE agent_id=?").run(id);

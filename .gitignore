@@ -16,5 +16,6 @@
 *.key
 auth.json
 credentials.json
+client_secret*.json
 identity-secrets.json
 probe-*.json

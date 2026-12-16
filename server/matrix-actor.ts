@@ -4,6 +4,7 @@ import { join } from "node:path";
 import timers from "node:timers/promises";
 import { cancelRequest, threadReply, type Route } from "./conversation.js";
 import { validateDocument } from "./documents.js";
+import { gmailProof } from "./gmail.js";
 import type { FamilyAgents } from "./family.js";
 import { RoutingDenied, type Gateway } from "./gateway.js";
 import { notice } from "./reply.js";
@@ -187,7 +188,13 @@ export class MatrixActor {
     } catch (error) { rejection = family.error(error); }
 
     const fresh = store.transaction(() => {
-      if (!rejection) return store.enqueue(a.id, e.event_id, e.room_id, e);
+      if (!rejection) {
+        const proof = !e.document && !e.media && gmailProof(e.body);
+        const root = typeof e.thread_root_body === "string" && !gmailProof(e.thread_root_body) ? e.thread_root_body : undefined;
+        const payload = proof ? { body: "", gmail_proof: proof, thread_root_id: e.thread_root_id }
+          : { ...e, gmail_proof: undefined, thread_root_body: root };
+        return store.enqueue(a.id, e.event_id, e.room_id, payload);
+      }
       if (!store.enqueue(a.id, e.event_id, e.room_id, { body: "", rejected: rejection }, "rejected")) return false;
       notice(store, a.id, e.room_id, `${e.event_id}:rejected`, `I couldn't process this attachment: ${rejection}`,
         threadReply(e.thread_root_id, e.event_id));
@@ -246,8 +253,9 @@ export class MatrixActor {
     return stop;
   }
 
-  private valid(route: Route, task?: ScheduledDelivery) {
+  private valid(route: Route, task?: ScheduledDelivery, binding?: string) {
     if (!this.store.current(route)) return false;
+    if (binding && this.store.gmailBinding(route) !== binding) return false;
     if (!task) return true;
     if (task.agent_id !== route.agent_id || task.room_id !== route.room_id || !this.store.current(task)) return false;
     const current = this.store.schedules.get(task, task.id);
@@ -276,10 +284,10 @@ export class MatrixActor {
       try {
         const p = JSON.parse(out.payload);
         if (!this.store.agent(id).desired) return false;
-        if (route.room_id !== out.room_id || !this.valid(route, p.schedule_scope)) { this.store.sent(out.mail); continue; }
+        if (route.room_id !== out.room_id || !this.valid(route, p.schedule_scope, p.gmail_binding)) { this.store.sent(out.mail); continue; }
         await this.validate(route);
         if (this.family.paused || !this.connected(id) || !this.store.agent(id).desired) return false;
-        if (!this.valid(route, p.schedule_scope)) { this.store.sent(out.mail); continue; }
+        if (!this.valid(route, p.schedule_scope, p.gmail_binding)) { this.store.sent(out.mail); continue; }
         await this.gateway.request(p.media ? "send_media" : p.file ? "send_file" : "send_message", {
           agent_id: id, room_id: out.room_id, txn_id: out.id,
           thread_root_id: p.thread_root_id, reply_to_event_id: p.reply_to_event_id,

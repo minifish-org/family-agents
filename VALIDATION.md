@@ -1,6 +1,17 @@
 # Validation records
 
-See the [actor host verification](#actor-host-verification) for the current local results and the [deployment instructions](README.md#docker-deployment) for installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+See [read-only Gmail verification](#read-only-gmail-verification) and [actor host verification](#actor-host-verification) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+
+## Read-only Gmail verification
+
+Verified locally on 16 December 2026 UTC against the actor host at `51f58f6`.
+
+- A clean npm install, TypeScript checks including tests, production build and all 220 Node tests passed without skips. Rust formatting, Clippy with warnings denied, all 30 Gateway tests and the locked release build passed. A staged release started twice with a private data directory. Health, the source archive, permissions and lock release were checked.
+- [Gmail tests](server/gmail.test.ts) use a simulated Google service and controlled clock. They cover one-time OAuth state and browser binding, PKCE, read-only scopes, offline renewal, rotation, revocation, same-mailbox recovery, encrypted credential storage, Person isolation, room checks, cancellation, MIME parsing, incomplete pages, atomic checkpoints, empty runs and restart deduplication. [Migration tests](server/migration.test.ts) cover databases from before and after the actor refactor.
+- Chromium exercised the personal client JSON import, redirect mismatch, consent, simulated callback, confirmation in the selected DM, Person switching, reconnect and disconnect. Layout checks included a 375-pixel viewport.
+- An isolated loopback network ran Synapse 1.167.0, two synthetic accounts, the Rust probe and Gateway, the compiled application, Codex CLI 0.177.3 and its matching Code Mode host. The application bound a grant in an existing encrypted conversation. The native tools searched and read a fixture email. An attempted task mutation after retrieval was denied. An encrypted thread request created a ten-minute task. An empty check made no model call. A restart preserved the Matrix device and grant. A new summary reached the original encrypted thread once. Disconnect retired the task.
+
+Google OAuth and Gmail responses were simulated. A local Responses peer supplied scripted model output. The tests did not use personal mail, remote inference, the family homeserver or the production deployment. For live acceptance, follow [Gmail setup](README.md#connect-your-gmail-account), check a known message and verify a new delivery after access-token renewal with an authorized account.
 
 ## Architecture and deployment
 

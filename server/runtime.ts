@@ -11,7 +11,7 @@ export interface RuntimeAgent {
   initialContext?: string;
   instructions?: string;
   /** Present only for a scheduled model check. */
-  taskSource?: "web" | "owner";
+  taskSource?: "web" | "owner" | "gmail";
   tools?: RuntimeTools;
 }
 export interface RuntimeToolDefinition {

@@ -7,6 +7,7 @@ import { cancelRequest, threadContext, threadReply, type Route, type ThreadReply
 import { documentPrompt } from "./documents.js";
 import type { FamilyAgents } from "./family.js";
 import { RoutingDenied } from "./gateway.js";
+import { checkGmail, gmailLookup } from "./gmail-messages.js";
 import { notice, replyPayloads } from "./reply.js";
 import type { RuntimeAgent, RuntimeReply } from "./runtime.js";
 import type { DueTask } from "./schedules.js";
@@ -35,6 +36,7 @@ type Turn = {
   task?: TaskRun;
   pending?: Incoming["mail"];
   attachment?: boolean;
+  gmailBinding?: string;
   controller: AbortController;
   stopping?: Promise<void>;
 };
@@ -118,6 +120,7 @@ export class AgentActor {
           store.isolate(id);
           store.db.prepare("DELETE FROM agents WHERE id=?").run(id);
         });
+        family.gmail.retire(id);
         rmSync(join(store.dir, "matrix", id), { recursive: true, force: true });
         rmSync(join(store.dir, "codex", "agents", id), { recursive: true, force: true });
         return;
@@ -147,7 +150,10 @@ export class AgentActor {
       if (changed && old.desired && !family.paused) await this.start();
       throw error;
     }
-    if (changed) family.matrix.archive(id);
+    if (changed) {
+      family.gmail.retire(id);
+      family.matrix.archive(id);
+    }
     else if (old.desired) await family.disconnect(id);
     if (old.desired) await this.start();
     return family.public(store.agent(id));
@@ -220,6 +226,21 @@ export class AgentActor {
         continue;
       }
       const thread = threadReply(e.thread_root_id, item.event_id);
+      if (e.gmail_proof) {
+        const grant = store.transaction(() => {
+          if (!store.claim(mail, "done")) return;
+          const connected = family.gmail.confirm(route, e.gmail_proof);
+          if (connected) store.addOutbox(id, route.room_id, { ...thread, gmail_binding: connected.binding, text: connected.reconnected
+            ? "Gmail reconnected. Ask me to resume your paused mail checks."
+            : "Gmail connected for this conversation with read-only access. Ask me to search your mail or set up a check." });
+          else notice(store, id, route.room_id, item.event_id + ":gmail",
+            "This Gmail confirmation is invalid or expired. Check the selected Agent and conversation.", thread);
+          return connected;
+        });
+        grant?.committed();
+        await family.matrix.flush(id);
+        continue;
+      }
       const turn: Turn = {
         token: randomUUID(), controller: new AbortController(), route, event: item.event_id, thread, pending: mail,
         initialContext: thread ? threadContext(e.thread_root_body) : undefined, attachment: !!(e.media || e.document),
@@ -256,9 +277,23 @@ export class AgentActor {
       if (!store.settings().model) throw new AppError(400, "Configure a default model in Settings first.");
       const job = turn.task?.claim.schedule;
       if (job?.source === "web") family.requireWebSearch();
+      let mail;
+      if (job?.gmail) {
+        const read = family.gmail.reader(turn.route, job.gmail.binding, signal);
+        const batch = await checkGmail(read, job, store.now());
+        signal.throwIfAborted();
+        await family.matrix.validate(turn.route);
+        signal.throwIfAborted();
+        if (family.paused || store.gmailBinding(turn.route) !== job.gmail.binding ||
+            store.schedules.get(job, job.id)?.active_run !== turn.token)
+          throw new Error("The Gmail check is no longer active.");
+        mail = batch.mail;
+        turn.task!.gmail = { checkpoint: batch.checkpoint, empty: !mail.length };
+        if (!mail.length) return { text: "", images: [] };
+      }
       const clear = family.matrix.typing(turn.route, signal);
       try {
-        const text = job ? taskPrompt(job, store.now()) : input?.document
+        const text = job ? taskPrompt(job, store.now(), mail) : input?.document
           ? await documentPrompt(input.document, input.body, turn.initialContext) : input!.body;
         signal.throwIfAborted();
         if (input?.document) await family.matrix.validate(turn.route);
@@ -301,9 +336,12 @@ export class AgentActor {
       try {
         if (aborted) throw new Error("Reply cancelled. Previously saved tasks are unchanged.");
         if (outcome.type === "failed") throw outcome.error;
+        if (turn.gmailBinding && store.gmailBinding(route) !== turn.gmailBinding)
+          throw new Error("Gmail access changed before the reply was ready.");
         const payloads = replyPayloads(outcome.result);
         store.transaction(() => {
-          for (const payload of payloads) store.addOutbox(id, route.room_id, { ...payload, ...thread });
+          for (const payload of payloads) store.addOutbox(id, route.room_id,
+            { ...payload, ...thread, ...(turn.gmailBinding && { gmail_binding: turn.gmailBinding }) });
           store.finish(id, event, "done");
           store.status(id, "Running");
         });
@@ -327,12 +365,20 @@ export class AgentActor {
     ])).digest("hex") : undefined;
     const base = { id: agent.id, conversationId, initialContext: turn.initialContext, instructions: agent.instructions };
     if (turn.task) return { ...base, taskSource: turn.task.claim.schedule.source! };
+    const binding = !turn.attachment && this.store.gmailBinding(scope);
     const tools = applicationTools(this.family.tasks, {
       scope, source_event_id: turn.event, allowScheduling: !turn.attachment,
+      gmail: binding ? async (name, args, signal) => {
+        const result = await gmailLookup(this.family.gmail.reader(scope, binding, signal), name, args);
+        if (this.store.gmailBinding(scope) !== binding) throw new AppError(403, "Gmail access changed during this request.");
+        turn.gmailBinding = binding;
+        return result;
+      } : undefined,
       check: async () => {
         const checkTurn = () => {
           turn.controller.signal.throwIfAborted();
-          if (this.family.paused || this.turn !== turn || !this.store.current(scope))
+          if (this.family.paused || this.turn !== turn || !this.store.current(scope) ||
+              (turn.gmailBinding && this.store.gmailBinding(scope) !== turn.gmailBinding))
             throw new AppError(409, "This owner turn is no longer active.");
         };
         checkTurn();
@@ -343,7 +389,7 @@ export class AgentActor {
     });
     return {
       ...base,
-      tools: { ...tools, instructions: familyToolInstructions(this.store.now()), execute: (name, args, context) => tools.execute(name, args, {
+      tools: { ...tools, instructions: familyToolInstructions(this.store.now(), !!binding), execute: (name, args, context) => tools.execute(name, args, {
         ...context, signal: AbortSignal.any([context.signal, turn.controller.signal]),
       }) },
     };

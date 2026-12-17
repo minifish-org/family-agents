@@ -1,6 +1,14 @@
 # Validation records
 
-See [actor ordering and recovery](#actor-ordering-and-recovery) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+See [application tools](#application-tools) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+
+## Application tools
+
+Verified locally on 17 December 2026 UTC after removing document export and Python analysis. The default tool set contains four task operations. Confirmed Gmail conversations add two read-only operations on owner text turns.
+
+- All 227 Node tests and 30 Rust tests passed with no skips. The checks used the release Gateway, Codex 0.177.3 with local test peers, the Python standard library and Poppler. They covered document extraction, native image delivery, task and Gmail tool isolation, cancellation and retry of stored file deliveries.
+- TypeScript checks, the production build, Rust formatting, Clippy and the locked release build passed. The staged service passed its health check and served a source archive matching the working files. Chromium verified the Settings page at desktop and mobile widths.
+- The Compose configuration passed validation. No Docker image was built and no live accounts or production services were changed.
 
 ## Actor ordering and recovery
 

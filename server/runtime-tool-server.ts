@@ -1,12 +1,11 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { randomBytes } from "node:crypto";
-import type { RuntimeToolResult, RuntimeTools } from "./runtime.js";
+import type { RuntimeTools } from "./runtime.js";
 
 type Registration = {
   tools: RuntimeTools;
   signal: AbortSignal;
   ready(): Promise<boolean>;
-  result(result: RuntimeToolResult): void;
   sanitize(error: unknown): string;
   calls: Map<string, { fingerprint: string; value: Promise<unknown> }>;
 };
@@ -76,7 +75,6 @@ export class RuntimeToolServer {
                   callId: key, signal: registration.signal,
                 });
                 if (registration.signal.aborted || !await registration.ready()) throw new Error("The Agent turn is no longer active.");
-                registration.result(output);
                 return { content: [{ type: "text", text: output.text }], isError: false };
               } catch (error) {
                 return { content: [{ type: "text", text: registration.sanitize(error) }], isError: true };

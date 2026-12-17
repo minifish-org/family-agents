@@ -19,7 +19,7 @@ All four implementation phases are complete. Task state and wakeups use the exis
 ## 2. Unify task management
 
 - Reuse `ScheduleStore`, `schedules`, `schedule_runs` and the durable outbox. Keep one stable ID per task and one run per occurrence. Extend storage additively. The current `kind` constraint and recovery logic couple execution to recurrence. Separate these decisions while preserving existing rows, due times, routing and cancellation.
-- Replace the six reminder and briefing tools with `task_create`, `task_list`, `task_update` and `task_cancel`. Keep export and analysis. Resolve requests against saved tasks, clarify ambiguous matches and confirm only committed changes. Require an explicit owner request for mutations.
+- Replace the six reminder and briefing tools with `task_create`, `task_list`, `task_update` and `task_cancel`. Resolve requests against saved tasks, clarify ambiguous matches and confirm only committed changes. Require an explicit owner request for mutations.
 - Start with once and daily. Deliver fixed text independently of inference. Serialize model work with the Agent's conversations. Preserve timezone, late delivery, missed occurrence, quota, lease and retry behavior.
 - Verify that an owner can create, reschedule, list and cancel by description without commands or IDs. Test restart, concurrent cancellation and delivery in the originating room or thread.
 

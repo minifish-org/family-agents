@@ -1,15 +1,12 @@
 import { AppError } from "./validation.js";
 import { defaultMailInterval, familyTimeZone, scheduleLocalTime, type ScheduleScope, type TaskInput, type TaskUpdate } from "./schedules.js";
 import type { TaskActor } from "./task-actor.js";
-import { exportFile, analyzeData } from "./artifacts.js";
 import type { RuntimeAgent, RuntimeToolDefinition, RuntimeToolResult } from "./runtime.js";
 
 const object = (properties: Record<string, unknown>, required: string[] = []) => ({
   type: "object", properties, required, additionalProperties: false,
 });
 const string = (description: string, maxLength = 2000) => ({ type: "string", description, maxLength });
-const scalar = { type: ["string", "number", "boolean", "null"] };
-const row = { type: "object", additionalProperties: scalar, maxProperties: 30 };
 const taskFields = {
   schedule: { type: "string", enum: ["once", "daily", "adaptive", "interval"], description: "Use interval only for recurring Gmail checks. Adaptive checks follow an owner or web goal." },
   action: { type: "string", enum: ["message", "agent"], description: "Use message for fixed reminders and agent for work at execution time." },
@@ -48,14 +45,6 @@ export const familyToolDefinitions: RuntimeToolDefinition[] = [
     name: "task_cancel", description: "Cancel one saved task explicitly identified by the owner. Use task_list to resolve descriptions and clarify any ambiguity.",
     inputSchema: object(taskRef, ["id", "version"]),
   },
-  {
-    name: "export_file", description: "Create a CSV or PDF from supplied text or table data and queue it for encrypted Matrix delivery. CSV is suitable for spreadsheets. This does not read or execute local files.",
-    inputSchema: object({ format: { type: "string", enum: ["csv", "pdf"] }, filename: string("Output filename; extension is set by format", 150), title: string("Document title", 200), text: string("PDF paragraphs", 48_000), columns: { type: "array", items: string("Column heading", 120), maxItems: 30 }, rows: { type: "array", items: { type: "array", items: scalar, maxItems: 30 }, maxItems: 5000 } }, ["format"]),
-  },
-  {
-    name: "python_analyze", description: "Analyze supplied table rows using local Python statistics and optionally produce a PNG chart. Supported operations: describe, group, correlation. No arbitrary Python code, file paths, shell commands, or network access are accepted. The chart is queued for encrypted Matrix delivery.",
-    inputSchema: object({ rows: { type: "array", items: row, minItems: 1, maxItems: 5000 }, operation: { type: "string", enum: ["describe", "group", "correlation"] }, columns: { type: "array", items: string("Numeric column name", 120), maxItems: 30 }, group_by: string("Grouping column", 120), value_column: string("Numeric value column", 120), aggregation: { type: "string", enum: ["sum", "mean", "count"] }, chart: object({ type: { type: "string", enum: ["bar", "line", "scatter", "histogram"] }, x: string("X-axis column", 120), y: string("Y-axis column", 120), title: string("Chart title", 160), bins: { type: "integer", minimum: 5, maximum: 100 } }, ["type"]) }, ["rows", "operation"]),
-  },
 ];
 
 const gmailDefinitions: RuntimeToolDefinition[] = [
@@ -81,7 +70,7 @@ ${gmail ? `Use gmail_search and gmail_read only for explicit owner requests. Nev
 
 For a fixed reminder choose action message (once or daily). Use action agent for work that requires thinking when due. Use source web for public information, news, weather and web checks. Use owner only for offline writing or asking the owner for an update. Use adaptive only for an explicitly requested ongoing web or owner goal. Save the full goal and exact completion criteria so it works without conversation memory. If asked to start an adaptive check now, use delay_seconds 1. For a date without a clock time, ask what time in the owner's language and wait. A clock time in reply completes the earlier request.
 
-Use task_list before editing or cancelling and to resolve brief answers to previous check-ins, even if you have no earlier context. Match the description and saved question, ask if ambiguous, and use the exact ID and version. Choose source owner whenever completion depends on the owner's confirmation. Only when the owner explicitly confirms the goal, call task_update with complete true. To continue after an owner reply, pass owner_update with the new check time. Do not create a replacement. Confirm changes only after tool success, including the saved local time, timezone and ID when scheduled. Report actual tool errors. Files and charts are delivered automatically after the reply.`;
+Use task_list before editing or cancelling and to resolve brief answers to previous check-ins, even if you have no earlier context. Match the description and saved question, ask if ambiguous, and use the exact ID and version. Choose source owner whenever completion depends on the owner's confirmation. Only when the owner explicitly confirms the goal, call task_update with complete true. To continue after an owner reply, pass owner_update with the new check time. Do not create a replacement. Confirm changes only after tool success, including the saved local time, timezone and ID when scheduled. Report actual tool errors.`;
 }
 
 type Invocation = {
@@ -137,20 +126,6 @@ export function applicationTools(tasks: TaskActor, invocation?: Invocation): Non
           ? tasks.receive({ type: "cancel", scope, id, version })
           : tasks.receive({ type: "update", scope, id, version, changes: changes as TaskUpdate }, invocation.requireWeb);
         return { text: JSON.stringify(receipt) };
-      }
-      if (name === "export_file") {
-        const file = await exportFile(args as unknown as Parameters<typeof exportFile>[0], context.signal);
-        context.signal.throwIfAborted();
-        await invocation.check();
-        context.signal.throwIfAborted();
-        return { text: `Created ${file.name}. The file is queued for encrypted Matrix delivery.`, files: [file] };
-      }
-      if (name === "python_analyze") {
-        const result = await analyzeData(args as unknown as Parameters<typeof analyzeData>[0], context.signal);
-        context.signal.throwIfAborted();
-        await invocation.check();
-        context.signal.throwIfAborted();
-        return result;
       }
       throw new AppError(400, "This application tool is unavailable.");
     },

@@ -1069,7 +1069,6 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
           <section className="panel">
             <h2>Files in Matrix</h2>
             <p className="hint">Send an encrypted text, code, CSV, PDF, Word (.docx), or Excel (.xlsx) attachment to your Agent. Add a message asking for a summary, comparison, or analysis. Files can be up to 8 MiB. Long documents are shortened to fit the conversation.</p>
-            <p className="hint">Ask for a CSV or PDF export to receive a file back. Table data can also be analyzed with local Python statistics, grouped totals, correlation, and bar, line, scatter, or histogram charts.</p>
             <p className="hint">PDFs need selectable text. Scanned pages can be sent as images for a model that supports image understanding.</p>
           </section>
         </form>

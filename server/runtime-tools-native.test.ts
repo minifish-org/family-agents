@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
 import { CodexActor, type ChatGptAuthentication } from "./codex-actor.js";
 import { taskResultSchema } from "./task-execution.js";
+import { familyToolDefinitions } from "./app-tools.js";
 import { FamilyAgents } from "./family.js";
 import { Store } from "./store.js";
 import type { RuntimeTools } from "./runtime.js";
@@ -47,7 +48,10 @@ test("native application tools upgrade existing history, rotate run capabilities
       if ((label.startsWith("TOOL") || taskPrograms.has(label)) && !seen.has(label)) {
         seen.add(label);
         item = { type: "custom_tool_call", namespace: "functions", name: "exec", call_id: `call-${requests.length}`,
-          input: taskPrograms.get(label) ?? 'text(await tools.mcp__family_app__export_file({format:"csv"}));' };
+          input: taskPrograms.get(label) ?? 'text((await tools.mcp__family_app__task_list({})).content[0].text);' };
+      } else if (label.startsWith("TOOL")) {
+        const result = body.input.findLast((entry: any) => entry.type === "custom_tool_call_output");
+        item.content[0].text = result.output.map((part: any) => part.text).join("");
       }
       response.writeHead(200, { "Content-Type": "text/event-stream" }).end([
         { type: "response.created", response: { id } }, { type: "response.output_item.done", item },
@@ -79,13 +83,12 @@ test("native application tools upgrade existing history, rotate run capabilities
   const runtime = new CodexActor(directory, { client, authentication });
   const defaults = { model: "gpt-6.1-terra", thinking_level: "low" };
   const tools = (owner: string): RuntimeTools => ({
-    definitions: [{ name: "export_file", description: "Create a fixture file.", inputSchema: {
-      type: "object", properties: { format: { type: "string", enum: ["csv"] } }, required: ["format"], additionalProperties: false,
-    } }],
-    execute: async (_name, args, context) => {
-      assert.deepEqual(args, { format: "csv" }); assert.equal(context.signal.aborted, false);
+    definitions: familyToolDefinitions.filter((tool) => tool.name === "task_list"),
+    execute: async (name, args, context) => {
+      assert.equal(name, "task_list");
+      assert.deepEqual(args, {}); assert.equal(context.signal.aborted, false);
       executed.push(owner);
-      return { text: `Saved ${owner}`, files: [{ name: `${owner}.csv`, mimeType: "text/csv", data: Buffer.from(`${owner},42`).toString("base64") }] };
+      return { text: JSON.stringify([{ id: `task-${owner}` }]) };
     },
   });
   const mapping = () => JSON.parse(readFileSync(join(directory, "codex", "agents", "a", "thread.json"), "utf8"));
@@ -94,7 +97,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     const original = mapping().threadId;
     const currentGuidance = "Current application reminder guidance fixture";
     const first = await runtime.run({ id: "a", tools: { ...tools("A"), instructions: currentGuidance } }, defaults, "TOOL A1");
-    assert.equal(first.files?.[0].name, "A.csv");
+    assert.match(first.text, /task-A/);
     assert.equal(mapping().threadId, original, "application tool setup must preserve the original native thread");
     assert.equal(requests.length, 3, "upgrading tools must not replay a model turn");
     assert.ok(requests[1].input.some((item: any) => item.type === "message" && item.role === "developer"
@@ -102,13 +105,14 @@ test("native application tools upgrade existing history, rotate run capabilities
     "resumed native history must receive current application instructions as a developer message");
     const retired = configurations.at(-1);
     const late = await fetch(retired.url, { method: "POST", headers: retired.http_headers,
-      body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "export_file", arguments: { format: "csv" } } }) });
+      body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "task_list", arguments: {} } }) });
     assert.equal(late.status, 401);
     const [a, b] = await Promise.all([
       runtime.run({ id: "a", tools: tools("A") }, defaults, "TOOL A2"),
       runtime.run({ id: "b", tools: tools("B") }, defaults, "TOOL B1"),
     ]);
-    assert.equal(a.files?.[0].name, "A.csv"); assert.equal(b.files?.[0].name, "B.csv");
+    assert.match(a.text, /task-A/); assert.doesNotMatch(a.text, /task-B/);
+    assert.match(b.text, /task-B/); assert.doesNotMatch(b.text, /task-A/);
     assert.equal(new Set(configurations.map((config) => config.http_headers.Authorization)).size, 3);
     assert.deepEqual(executed.sort(), ["A", "A", "B"]);
     assert.equal(mapping().threadId, original);
@@ -139,14 +143,14 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.doesNotMatch(JSON.stringify(requests.at(-1).input), /PRIVATE MAIL TASK/);
     assert.match(JSON.stringify(requests.at(-1).input), /ORIGINAL HISTORY PROOF/);
     assert.equal(requests.at(-1).text?.format?.schema, undefined, "normal replies must not inherit task output formatting");
-    assert.equal(afterStop.files?.[0].name, "A.csv"); assert.equal(mapping().threadId, original);
+    assert.match(afterStop.text, /task-A/); assert.equal(mapping().threadId, original);
     let entered!: () => void;
     const executing = new Promise<void>((resolve) => { entered = resolve; });
     const cancelledTools = tools("cancelled");
     cancelledTools.execute = async (_name, _args, { signal }) => {
       entered();
       await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
-      return { text: "late", files: [{ name: "late.csv", mimeType: "text/csv", data: "YQ==" }] };
+      return { text: "late task list" };
     };
     const cancelling = runtime.run({ id: "a", tools: cancelledTools }, defaults, "TOOL CANCEL");
     const rejected = assert.rejects(cancelling, /cancelled/);
@@ -154,11 +158,11 @@ test("native application tools upgrade existing history, rotate run capabilities
     const activeState = (runtime as any).active.get(original);
     await runtime.stopAgent("a"); await rejected;
     assert.equal(activeState.toolController.signal.aborted, true);
-    assert.deepEqual(activeState.outputFiles, [], "late tool artifacts must not survive cancellation");
     const cancelledConfig = configurations.at(-1);
     assert.equal((await fetch(cancelledConfig.url, { method: "POST", headers: cancelledConfig.http_headers, body: "{}" })).status, 401);
-    const withoutTools = await runtime.run({ id: "a" }, defaults, "NO APPLICATION TOOLS");
-    assert.equal(withoutTools.files, undefined);
+    await runtime.run({ id: "a" }, defaults, "NO APPLICATION TOOLS");
+    assert.equal(configurations.at(-1), cancelledConfig, "a turn without tools must not register a capability");
+    assert.doesNotMatch(JSON.stringify(requests.at(-1).input), /late task list/);
 
     const budget = { id: "a", conversationId: "1".repeat(64), initialContext: "BUDGET ROOT" };
     const travel = { id: "a", conversationId: "2".repeat(64), initialContext: "TRAVEL ROOT" };

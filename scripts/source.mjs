@@ -21,7 +21,6 @@ const inputs = [
   "deploy/.dockerignore",
   "deploy/Dockerfile",
   "deploy/compose.yaml",
-  "deploy/python-requirements.txt",
   "deploy/stage-runtime.sh",
   "gateway/Cargo.toml",
   "gateway/Cargo.lock",

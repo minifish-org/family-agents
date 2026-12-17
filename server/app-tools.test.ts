@@ -27,28 +27,23 @@ function fixture() {
       .run(identity.agent_id, person.id, identity.agent_matrix_id);
   }
   const controller = new AbortController();
-  let checks = 0;
   const make = (overrides: Partial<Parameters<typeof applicationTools>[1]> = {}) => applicationTools(tasks, {
     scope, source_event_id: "$owner-message", allowScheduling: true,
-    check: async () => { checks++; }, ...overrides,
+    async check() {}, ...overrides,
   });
   const context = (callId = "call-1") => ({ callId, signal: controller.signal });
-  return { now, tasks, schedules: store.schedules, controller, make, context, checks: () => checks,
+  return { now, tasks, schedules: store.schedules, controller, make, context,
     close() { store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
-test("the default tool set has six fixed family tools with bounded object schemas", () => {
+test("only task tools are available by default and reject extra fields", () => {
   assert.deepEqual(familyToolDefinitions.map((tool) => tool.name), [
-    "task_create", "task_list", "task_update", "task_cancel", "export_file", "python_analyze",
+    "task_create", "task_list", "task_update", "task_cancel",
   ]);
-  assert.equal(new Set(familyToolDefinitions.map((tool) => tool.name)).size, 6);
   for (const tool of familyToolDefinitions) {
     assert.equal(tool.inputSchema.type, "object");
     assert.equal(tool.inputSchema.additionalProperties, false);
   }
-  const python = familyToolDefinitions.find((tool) => tool.name === "python_analyze")!;
-  const names = Object.keys(python.inputSchema.properties as object);
-  assert.ok(!names.includes("code") && !names.includes("path") && !names.includes("command"));
 });
 
 test("one owner task API creates, lists, edits and cancels messages and web tasks", async () => {
@@ -137,7 +132,7 @@ test("untrusted scheduled content cannot create, edit, complete or cancel tasks"
   } finally { f.close(); }
 });
 
-test("active owner checks and cancellation prevent scheduling and late artifact results", async () => {
+test("active owner checks and cancellation prevent scheduling and late mail results", async () => {
   const f = fixture();
   try {
     const missing = applicationTools(f.tasks);
@@ -149,34 +144,11 @@ test("active owner checks and cancellation prevent scheduling and late artifact 
     const aborted = f.make({ check: async () => { duringCheck.abort(); } });
     await assert.rejects(aborted.execute("task_create", { text: "Do not save", delay_seconds: 1 }, { callId: "aborted", signal: duringCheck.signal }), { name: "AbortError" });
     assert.equal(f.schedules.list(scope).length, 0);
-    const afterExport = new AbortController();
-    let checks = 0;
-    const late = f.make({ check: async () => { if (++checks === 2) afterExport.abort(); } });
-    await assert.rejects(late.execute("export_file", { format: "csv", columns: ["item"], rows: [["budget"]] }, { callId: "late-export", signal: afterExport.signal }), { name: "AbortError" });
+    const duringLookup = new AbortController();
+    const late = f.make({ gmail: async () => { duringLookup.abort(); return { text: "private" }; } });
+    await assert.rejects(late.execute("gmail_read", { message_id: "abc" }, { callId: "late-read", signal: duringLookup.signal }), { name: "AbortError" });
     f.controller.abort();
     await assert.rejects(f.make().execute("task_list", {}, f.context()), { name: "AbortError" });
-  } finally { f.close(); }
-});
-
-test("CSV export and fixed Python statistics return bounded results through the application dispatcher", async () => {
-  const f = fixture();
-  try {
-    const tools = f.make();
-    const exported = await tools.execute("export_file", { format: "csv", filename: "../../家庭预算.exe", columns: ["项目", "金额"], rows: [["食品", 10], ["交通", 30]] }, f.context("export"));
-    assert.equal(exported.files?.length, 1);
-    assert.equal(exported.files![0].name, "家庭预算.csv");
-    assert.equal(exported.files![0].mimeType, "text/csv");
-    assert.match(Buffer.from(exported.files![0].data, "base64").toString("utf8"), /"食品","10"/);
-    assert.match(exported.text, /queued/);
-    assert.equal(f.checks(), 2);
-    const result = await tools.execute("python_analyze", { operation: "describe", rows: [{ amount: 10 }, { amount: 30 }, { amount: null }], columns: ["amount"] }, f.context("statistics"));
-    const statistics = decode(result);
-    assert.equal(statistics.rows, 3);
-    assert.equal(statistics.columns.amount.count, 2);
-    assert.equal(statistics.columns.amount.mean, 20);
-    assert.equal(statistics.columns.amount.missing, 1);
-    assert.deepEqual(result.images, []);
-    assert.equal(f.checks(), 4);
   } finally { f.close(); }
 });
 
@@ -193,8 +165,6 @@ test("unknown tools and arguments cannot spoof routing or introduce executable p
       ["task_update", { query: "No extra data", time: "07:00", room_id: foreign.room_id }],
       ["task_list", { source_event_id: "$forged" }],
       ["task_update", { id: "unknown", command: "forbidden" }],
-      ["export_file", { format: "csv", columns: ["x"], rows: [[1]], command: "forbidden" }],
-      ["python_analyze", { operation: "describe", rows: [{ x: 1 }], code: "__import__('os').environ" }],
     ] as const) await assert.rejects(tools.execute(name, input, f.context()), /unsupported|unknown|argument/i);
     assert.deepEqual(f.schedules.list(scope), []);
   } finally { f.close(); }

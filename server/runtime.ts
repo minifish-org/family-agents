@@ -26,8 +26,6 @@ export interface RuntimeFile {
 }
 export interface RuntimeToolResult {
   text: string;
-  files?: RuntimeFile[];
-  images?: RuntimeImage[];
 }
 /** The application captures owner, room and message identity in this per-run closure. */
 export interface RuntimeTools {

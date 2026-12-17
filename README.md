@@ -9,7 +9,7 @@ Give each family member their own assistants, each with a dedicated Matrix accou
 - **Three independent connections.** Choose Sign in with ChatGPT, Codex Native Login or an API key. Capabilities depend on the selected model and account.
 - **Tasks in plain language.** Set reminders, request daily briefings and follow ongoing events. A task keeps its goal, progress and next check across restarts and conversation compaction.
 - **Optional read-only Gmail.** Each Person connects their own Google OAuth client to one Agent in a verified DM. Search and read mail on demand or ask for a recurring check.
-- **Documents and data:** summarize encrypted attachments, export CSV/PDF files, and calculate local Python statistics with bar, line, scatter, and histogram charts.
+- **Document analysis** lets you ask questions about encrypted attachments and get a summary or comparison in Matrix.
 - **Text and images:** send images to a model that accepts them; use native Codex image generation where the connection, model, and account support it.
 - **Installable control panel:** open the panel in a standalone Chrome app window while conversations stay in Matrix.
 
@@ -36,7 +36,7 @@ Private web control panel
 
 Only encrypted, invite-only, one-to-one direct messages between an Agent and its owner are accepted. Group chats, outsiders, and self messages do not trigger replies. Existing eligible direct conversations are discovered automatically.
 
-Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools cover task management, authorized Gmail reads, document export and fixed analysis operations. Codex denies native filesystem access and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
+Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools manage saved tasks and provide authorized read-only access to Gmail. Codex denies native filesystem access and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
 
 The [actor host](ARCHITECTURE.md) keeps pending owner messages, task wakeups and outbound deliveries in SQLite. A slow model turn occupies one assistant. Other assistants and fixed reminders can continue independently. The panel stays available when Codex is unavailable.
 
@@ -56,14 +56,14 @@ To build from source, install:
 | Node.js | 24 or later, with npm |
 | Rust and Cargo | Rust 1.96 or later |
 | Native build tools | C/C++ compiler, `pkg-config`, and OpenSSL development files |
-| Document and chart tools | Python 3 with `venv`, the pinned Python packages below, and Poppler's `pdftotext` with CJK character maps |
+| Document readers | Python 3 with its standard library and Poppler's `pdftotext` with CJK character maps |
 | Other tools | Git and `tar` |
 
 On Debian/Ubuntu, install the native build dependencies with:
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential pkg-config libssl-dev git tar python3 python3-venv poppler-utils poppler-data
+sudo apt-get install build-essential pkg-config libssl-dev git tar python3 poppler-utils poppler-data
 ```
 
 Install Node.js and Rust separately at the versions above. The commands below use a Unix shell.
@@ -84,16 +84,11 @@ Run these commands from the repository root. The first Rust build compiles the M
 
 Install the Codex distribution on the service host. Make `codex` available on the service account's PATH or set `CODEX_BIN` to its executable. Keep the companion, resources and package metadata from the same distribution together.
 
-Install the pinned local PDF/chart dependencies into a virtual environment, then start the application with that interpreter:
+Start the application from the repository root.
 
 ```sh
-python3 -m venv "$HOME/.local/opt/family-agents-python"
-"$HOME/.local/opt/family-agents-python/bin/python3" -m pip install -r deploy/python-requirements.txt
-export FAMILY_PYTHON_BIN="$HOME/.local/opt/family-agents-python/bin/python3"
 npm start
 ```
-
-The Python worker runs fixed local operations; it does not accept Python programs from chat. CSV export and saved reminder delivery do not require Python. The worker uses the interpreter selected by `FAMILY_PYTHON_BIN`, so keep this setting in your service environment after installation.
 
 Open **http://127.0.0.1:18090** on the same machine. Keep the terminal running; press `Ctrl+C` to stop the application gracefully. Node starts and supervises the Rust Gateway automatically.
 
@@ -197,18 +192,14 @@ An ongoing task keeps one ID and one record per check. Its goal, completion crit
 
 Tasks stay bound to the original homeserver, Agent account, owner and room. The owner can list and manage them across threads in that room. Delivery stays in the original thread. **Stop** pauses work and **Start** resumes it. Late reminders are marked and missed daily runs do not produce a burst of messages. A failed search, invalid result or interrupted model check pauses the task for review. Ask to list paused tasks, then give a new check time or ask to resume a daily task. No uncertain model execution is automatically replayed.
 
-### Files and data in Matrix
+### Matrix attachments and application tools
 
-Ask the Agent to export a household budget as a CSV, create a PDF summary or calculate monthly totals and draw a bar chart. Completed artifacts arrive as encrypted Matrix attachments. While working, the Agent shows a typing indicator and clears it before sending its reply.
+Send a budget spreadsheet and ask the Agent to compare monthly totals. The Agent shows a typing indicator while working and clears it before replying in the encrypted conversation.
 
 | Application tools | Purpose |
 | --- | --- |
 | `task_create`, `task_list`, `task_update`, `task_cancel` | Manage fixed messages, model checks and ongoing follow-ups in the current owner conversation. |
 | `gmail_search`, `gmail_read` | Search or read the authorized mailbox during an owner text turn in the confirmed conversation. |
-| `export_file` | Create a CSV table or a PDF containing text and tables. |
-| `python_analyze` | Calculate descriptive statistics, grouped sums, means, counts or correlations and optionally return a chart. |
-
-Exports and analysis accept at most 2 MiB of structured input, 30 columns, and 5,000 rows; PDF tables are limited to 1,000 rows and PDF text to 48,000 characters. Table cells can contain up to 4,096 characters. Grouped analysis accepts at most 100 groups. Each analysis call can produce one PNG chart; bar charts display the first 100 records while statistics still use all rows, and histograms accept 5–100 bins. Each generated file or chart is limited to 8 MiB; a reply can contain at most four files, with 16 MiB total across files and images. The tools accept data and named operations, never arbitrary code, local paths, shell commands, or URLs to execute.
 
 ## Configuration
 
@@ -221,7 +212,6 @@ Set environment variables in the shell or service manager that starts the applic
 | `DATA_DIR` | `data/` | Private data directory, resolved from the working directory. |
 | `GATEWAY_BIN` | `gateway/target/release/family-matrix-gateway` | Path to the Rust Gateway executable, relative to the working directory unless absolute. |
 | `CODEX_BIN` | `codex` | Path to the Codex CLI executable on the service host. |
-| `FAMILY_PYTHON_BIN` | `python3` | Python interpreter for fixed PDF rendering, table statistics, and charts; use the virtual environment containing `deploy/python-requirements.txt`. |
 | `FAMILY_TIME_ZONE` | `Asia/Singapore` | Default IANA timezone for tasks and relative dates. |
 | `PUBLIC_ORIGIN` | Unset | Exact allowed browser origin, such as `https://agents.example.org`, when a reverse proxy changes the request host. This does not add authentication. |
 
@@ -299,7 +289,6 @@ After an interrupted model execution, send a fresh message to continue. The appl
 | A reminder is late or not arriving | Start the Agent, check its Matrix connection and original owner-only room, then ask to list reminders. Model authentication is not needed to deliver a saved reminder. |
 | A web task is rejected or paused | Select Codex Native Login with working live search. Ask to list tasks, then ask to resume the existing task after restoring access. |
 | A follow-up paused | Ask the Agent what it needs. Supply an update and a check time, confirm completion or ask it to stop. |
-| PDF export or charts fail | Install `deploy/python-requirements.txt` in the interpreter selected by `FAMILY_PYTHON_BIN`; check the input and attachment limits above. |
 | Changes are rejected as stale | Another browser changed the record. Load the latest version, review your edits, and save again. |
 
 Check service readiness with:
@@ -378,7 +367,7 @@ docker compose up -d --wait
 curl -fsS http://127.0.0.1:18090/api/health
 ```
 
-Set `CODEX_DIST` before staging to the unpacked official Linux distribution containing `bin/codex` and its matching `bin/codex-code-mode-host`. Keep all login files out of that distribution. The Compose template defaults to `CODEX_BIN=/opt/family-agents/codex/bin/codex`. Check the path in existing private Compose files when upgrading. The image includes the pinned Python packages, Poppler and CJK fonts. The image build context is limited to `deploy/`.
+Set `CODEX_DIST` before staging to the unpacked official Linux distribution containing `bin/codex` and its matching `bin/codex-code-mode-host`. Keep all login files out of that distribution. The Compose template defaults to `CODEX_BIN=/opt/family-agents/codex/bin/codex`. Check the path in existing private Compose files when upgrading. The image includes Python 3, Poppler and CJK character maps for reading documents. The image build context is limited to `deploy/`.
 
 Compose also reads `FAMILY_TIME_ZONE`, `FAMILY_PORT`, `PUBLIC_ORIGIN` and `CONTAINER_DATA_DIR` from the private environment. When moving existing data, preserve the absolute in-container data path with `CONTAINER_DATA_DIR` so native histories can locate their files. Stop the old service first and verify a complete backup. The bind mounts require existing directories.
 

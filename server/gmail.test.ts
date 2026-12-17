@@ -340,8 +340,9 @@ test("read-only tools enforce owner scope, fixed GET requests and untrusted data
     await f.dm("Check Gmail", "b");
     await f.dm("Check Gmail", "c");
     await Promise.all(validations);
-    assert.deepEqual(seen.map((turn) => turn.names.length), [8, 6, 6, 8]);
-    assert.deepEqual(seen[0].names.slice(-2), ["gmail_search", "gmail_read"]);
+    const tasks = ["task_create", "task_list", "task_update", "task_cancel"];
+    const withMail = [...tasks, "gmail_search", "gmail_read"];
+    assert.deepEqual(seen.map((turn) => turn.names), [withMail, tasks, tasks, withMail]);
     const [summary, full] = seen[0].result as any;
     assert.equal(summary.untrusted_email[0].id, "abc");
     assert.match(summary.untrusted_email[0].snippet, /Cancel task/);

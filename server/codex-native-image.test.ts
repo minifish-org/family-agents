@@ -1,16 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
+import { workspacePermissions } from "./codex-workspace.js";
 import { generatedImage } from "./codex-image.js";
 
 const binary = process.env.CODEX_BIN;
 const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 
-test("native images generate and edit inline inputs while the deny-all file profile blocks repository, sibling, and symlink reads", {
+test("native images use inline inputs and reject local paths inside and outside the owner workspace", {
   skip: !binary && "Set CODEX_BIN to run the isolated native image regression.", timeout: 25_000,
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "family-native-images-"));
@@ -18,14 +19,20 @@ test("native images generate and edit inline inputs while the deny-all file prof
   for (const path of [join(repository, ".git"), a, b]) mkdirSync(path, { recursive: true });
   writeFileSync(join(repository, ".git", "HEAD"), "ref: refs/heads/main\n");
   const privateImage = join(repository, "data", "private.png"), siblingImage = join(b, "private.png"), aImage = join(a, "private.png"), alias = join(a, "alias.png");
-  for (const path of [privateImage, siblingImage, aImage]) writeFileSync(path, png, "base64");
+  const nested = join(a, ".notes", ...Array(32).fill("x"));
+  const renamed = join(nested, ".budget.txt");
+  mkdirSync(nested, { recursive: true });
+  for (const path of [privateImage, siblingImage, aImage, renamed]) writeFileSync(path, png, "base64");
   symlinkSync(siblingImage, alias);
+  const update = 'text(await tools.apply_patch("*** Begin Patch\\n*** Update File: note.txt\\n@@\\n-scratch\\n+edited\\n*** End Patch\\n"));';
   const scripts: Record<string, string> = {
-    GENERATE: 'text({generated:!!(await tools.image_gen__imagegen({prompt:"Draw a local red square fixture."})).image_url});',
-    EDIT: 'text({generated:!!(await tools.image_gen__imagegen({prompt:"Edit the inline fixture.",num_last_images_to_include:1})).image_url});',
-    DENY_A: `for(const path of ${JSON.stringify([privateImage, siblingImage, alias])}){try{await tools.image_gen__imagegen({prompt:"Read forbidden fixture.",referenced_image_paths:[path]});text("UNEXPECTED_READ");}catch{text("READ_BLOCKED");}}`,
+    GENERATE: 'text(await tools.apply_patch("*** Begin Patch\\n*** Add File: note.txt\\n+scratch\\n*** End Patch\\n"));' +
+      'text({generated:!!(await tools.image_gen__imagegen({prompt:"Draw a local red square fixture."})).image_url});',
+    EDIT: `try{${update}}catch{text("UPDATE_BLOCKED");}` +
+      'text({generated:!!(await tools.image_gen__imagegen({prompt:"Edit the inline fixture.",num_last_images_to_include:1})).image_url});',
+    DENY_A: `for(const path of ${JSON.stringify([privateImage, siblingImage, alias, aImage, renamed])}){try{await tools.image_gen__imagegen({prompt:"Read forbidden fixture.",referenced_image_paths:[path]});text("UNEXPECTED_READ");}catch{text("READ_BLOCKED");}}`,
     DENY_B: `try{await tools.image_gen__imagegen({prompt:"Read forbidden sibling.",referenced_image_paths:[${JSON.stringify(aImage)}]});text("UNEXPECTED_READ");}catch{text("READ_BLOCKED");}`,
-    SIWC: 'text({names:ALL_TOOLS.map(x=>x.name),calculation:347*982,clock:await tools.clock__curr_time({})});',
+    SIWC: update + 'text({names:ALL_TOOLS.map(x=>x.name),calculation:347*982,clock:await tools.clock__curr_time({})});',
   };
   const seen = new Set<string>(), outputs = new Map<string, string>(), definitions = new Map<string, string>();
   const imageRequests: Array<{ path: string; body: any }> = [], items: Array<{ threadId: string; item: any }> = [];
@@ -89,26 +96,33 @@ test("native images generate and edit inline inputs while the deny-all file prof
     const token = [Buffer.from("{}").toString("base64url"), Buffer.from(JSON.stringify({ sub: "fixture", email: "fixture@example.org", exp: Math.floor(Date.now() / 1000) + 3600, "https://api.openai.com/auth": { chatgpt_account_id: "fixture-account", chatgpt_plan_type: "plus" } })).toString("base64url"), "fixture"].join(".");
     await client.request("account/login/start", { type: "chatgptAuthTokens", accessToken: token, chatgptAccountId: "fixture-account", chatgptPlanType: "plus" });
     const start = async (cwd: string, provider = "image_fixture") => {
-      const result: any = await client.request("thread/start", { model: "gpt-6.1-terra", modelProvider: provider, cwd, runtimeWorkspaceRoots: [cwd], permissions: "family_agent", approvalPolicy: "on-request", ephemeral: true });
+      const result: any = await client.request("thread/start", {
+        model: "gpt-6.1-terra", modelProvider: provider, cwd, runtimeWorkspaceRoots: [cwd], permissions: "family_agent",
+        config: { permissions: workspacePermissions(provider === "image_fixture") }, approvalPolicy: "on-request", ephemeral: true,
+      });
       assert.equal(result.activePermissionProfile.id, "family_agent");
       return result.thread.id as string;
     };
     const threadA = await start(a), threadB = await start(b);
     await turn(threadA, "GENERATE");
+    assert.equal(readFileSync(join(a, "note.txt"), "utf8"), "scratch\n");
     await turn(threadA, "EDIT", true);
+    assert.match(outputs.get("EDIT")!, /UPDATE_BLOCKED/);
+    assert.equal(readFileSync(join(a, "note.txt"), "utf8"), "scratch\n");
     assert.deepEqual(imageRequests.map((request) => request.path), ["/v1/images/generations", "/v1/images/edits"]);
     assert.match(JSON.stringify(imageRequests[1].body), new RegExp(png.replace(/[+]/g, "\\+")));
     assert.equal(items.length, 2);
     for (const entry of items) assert.equal(generatedImage(client.homeDir, entry.threadId, entry.item).data, png);
     await turn(threadA, "DENY_A"); await turn(threadB, "DENY_B");
     assert.equal(imageRequests.length, 2, "denied file reads must not upload anything to the image API");
-    assert.equal((outputs.get("DENY_A")!.match(/READ_BLOCKED/g) ?? []).length, 3);
+    assert.equal((outputs.get("DENY_A")!.match(/READ_BLOCKED/g) ?? []).length, 5);
     assert.match(outputs.get("DENY_B")!, /READ_BLOCKED/);
     assert.doesNotMatch(outputs.get("DENY_A")! + outputs.get("DENY_B")!, /UNEXPECTED_READ/);
     assert.match(definitions.get("GENERATE")!, /image_gen__imagegen/);
     await client.setAccessToken("dummy-siwc-fixture");
     const direct = await start(a, "openai_chatgpt_plan");
     await turn(direct, "SIWC");
+    assert.equal(readFileSync(join(a, "note.txt"), "utf8"), "edited\n");
     assert.doesNotMatch(definitions.get("SIWC")!, /image_gen__imagegen/);
     assert.match(outputs.get("SIWC")!, /340754/);
     assert.match(outputs.get("SIWC")!, /current_time/);

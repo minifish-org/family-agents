@@ -51,6 +51,14 @@ Only work that must survive a restart enters this mailbox. Typing, RPC frames, v
 - A claim checks the captured route, wake sequence, version and occurrence, then consumes the wake while recording a fresh run ID and stable transaction ID. A stale result cannot update a new lease. [Task result validation](server/task-execution.ts) checks progress, notification, completion evidence and continuation bounds. A valid result, its optional outbox row, and the next wake commit together.
 - One delivery loop per account processes outbox order. It retries on activation, fresh work and a shared 15-second sweep. A failed head delivery can delay later messages for that account. Fixed messages bypass model execution but still require a connected Matrix account, room validation and this delivery loop.
 
+## Native work within one owner request
+
+The [Codex adapter](server/codex-actor.ts) keeps a single Agent execution slot and process lease while Codex runs an explicit goal. An active goal can span multiple native turns. A continuation must match the original thread and `rootTurnId`. Intermediate messages stay private. The ten-minute request timeout and image limits cover the entire chain. Sleep consumes the same time allowance. The Task actor still owns future deadlines.
+
+Helpers inherit the [conversation workspace](server/codex-workspace.ts). Codex can start a helper after its parent finishes, delegate again or wake an existing helper. Track those thread and turn IDs and interrupt and unload remaining descendants before releasing the slot. A failed interrupt keeps the slot occupied until confirmation or explicit recovery. The loopback bridge checks Codex's native thread and turn metadata before reusing any tool result. Only the initial owner turn can use application tools or return an input image.
+
+Each conversation has a single workspace root next to its private thread mapping. Verify the stored thread's working directory before recovery and check the effective root and permission profile on start, resume and fork. Codex can restart an active goal on resume. Retire unfinished goals first to prevent uncertain work from running under a fresh owner message. Preserve native history and completed goals. Scheduled checks have no workspace permissions or native continuation tools.
+
 ## State ownership
 
 The Agent handles creation, configuration and runtime status. It commits a rejected input, its notice and any advisory warning together before Matrix acknowledges the event. Matrix owns live transport and delivery diagnostics per account. The panel and health endpoint read the same projection. A stopped Agent appears stopped. For a desired Agent, a disconnected transport takes precedence, followed by a runtime error, a pending delivery error and any advisory warning.

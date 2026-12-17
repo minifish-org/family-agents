@@ -8,9 +8,10 @@ function endpoint(lease: Awaited<ReturnType<RuntimeToolServer["register"]>>) {
   const server = lease.config.mcp_servers.family_app;
   return {
     server,
-    async call(id: string | number, name = "fixture_action", args: unknown = {}) {
+    async call(id: string | number, name = "fixture_action", args: unknown = {}, thread = "owner", turn = "first") {
+      const _meta = { "x-codex-turn-metadata": { thread_id: thread, turn_id: turn } };
       return fetch(server.url, { method: "POST", headers: { ...server.http_headers, "Content-Type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) });
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args, _meta } }) });
     },
   };
 }
@@ -24,15 +25,22 @@ test("application MCP capabilities isolate runs, retire old tokens, and deduplic
     executions++; await new Promise((resolve) => setTimeout(resolve, 5)); return { text: "saved" };
   } };
   try {
-    const first = await host.register({ tools, signal: controller.signal, ready: async () => true, sanitize: () => "safe error" });
+    const first = await host.register({ tools, signal: controller.signal,
+      ready: async (thread, turn) => thread === "owner" && turn === "first", sanitize: () => "safe error" });
     const a = endpoint(first);
     assert.equal(a.server.default_tools_approval_mode, "approve");
     assert.equal(a.server.enabled, true);
     assert.deepEqual(a.server.enabled_tools, ["fixture_action"]);
+    const child: any = await (await a.call(1, "fixture_action", {}, "child")).json();
+    assert.equal(child.result.isError, true);
+    assert.equal(executions, 0);
     const replies = await Promise.all([a.call(1), a.call(1)]);
     for (const response of replies) assert.deepEqual((await response.json() as any).result,
       { content: [{ type: "text", text: "saved" }], isError: false });
     assert.equal(executions, 1);
+    const continuation: any = await (await a.call(1, "fixture_action", {}, "owner", "later")).json();
+    assert.equal(continuation.result.isError, true);
+    assert.doesNotMatch(JSON.stringify(continuation), /saved/);
     const reused: any = await (await a.call(1, "fixture_action", { different: true })).json();
     assert.equal(reused.error.code, -32602);
     first.revoke();
@@ -64,6 +72,12 @@ test("application MCP rejects unavailable, inactive, cancelled and browser-origi
     assert.equal((await (await target.call(1)).json() as any).result.isError, true);
     assert.equal(executions, 0);
     active = true;
+    const missingContext = await fetch(target.server.url, {
+      method: "POST", headers: { ...target.server.http_headers, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "fixture_action", arguments: {} } }),
+    });
+    assert.equal((await missingContext.json() as any).result.isError, true);
+    assert.equal(executions, 0);
     assert.equal((await (await target.call(2, "unknown_tool")).json() as any).result.isError, true);
     const denied = await fetch(target.server.url, { method: "POST", headers: { ...target.server.http_headers, Origin: "https://example.org" }, body: "{}" });
     assert.equal(denied.status, 401);

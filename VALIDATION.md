@@ -1,6 +1,18 @@
 # Validation records
 
-See [application tools](#application-tools) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+See [private workspaces and native Codex tools](#private-workspaces-and-native-codex-tools) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+
+## Private workspaces and native Codex tools
+
+Verified locally on 17 December 2026 UTC with Codex CLI 0.177.3, its matching Code Mode host and the release Gateway.
+
+- All 241 Node tests and all 30 Rust tests passed without skips. TypeScript checks included test files. Regenerating the 197 protocol files reproduced the adapter's types.
+- [Native Codex tests](server/codex-native-work.test.ts) ran a goal across two turns, used Sleep, delegated work and returned one final answer. Two Agents used same-named helpers concurrently. Cancelling a waiting helper left the other conversation intact. Nested delegation, helper reuse, denied application tools and recovery from an interrupted goal were also exercised.
+- [Workspace tests](server/codex-actor.test.ts) rejected links, copied mappings and incorrect effective roots. The real App Server allowed a text patch inside the conversation and rejected writes to sibling workspaces and project configuration. [Image tests](server/codex-native-image.test.ts) verified that even a deeply nested image with a text extension could not be uploaded. Inline image editing still worked.
+- An isolated Synapse 1.167.0 instance, two synthetic Matrix accounts, the Rust Gateway and probe, and the built service exchanged four encrypted replies. A goal returned only its final answer to the original Matrix thread. Cancellation stopped the sleeping helper. A fresh message resumed the same history without replay, extra deliveries or a new scheduled task.
+- The staged release started twice on one test data directory. Health, private permissions, graceful shutdown, lock release and SQLite integrity all passed. The downloaded source archive matched the working files.
+
+Local peers supplied scripted model and search responses. These checks used no personal accounts, remote inference or production services.
 
 ## Application tools
 

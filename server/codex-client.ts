@@ -1,7 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { mkdirSync, chmodSync } from "node:fs";
-import { resolve } from "node:path";
+import { privateDirectory } from "./codex-workspace.js";
 import type { InitializeParams } from "./generated/codex/InitializeParams.js";
 import type { InitializeResponse } from "./generated/codex/InitializeResponse.js";
 
@@ -20,13 +19,13 @@ type Options = {
 };
 type RequestHandler = (method: string, params: any) => unknown | Promise<unknown>;
 
-// An App Server thread override replaces the features table. Keep every safety
-// setting when a scheduled turn also needs to turn off image generation.
+// A thread override replaces the features table. Reuse the safety settings
+// for scheduled checks. Owner turns inherit native Goals and Sleep defaults.
 export const codexFeatures = {
   shell_tool: false, shell_snapshot: false, view_image: false, browser_use: false, browser_use_external: false,
-  computer_use: false, apps: false, plugins: false, remote_plugin: false, multi_agent: false,
-  hooks: false, code_mode: false, memories: false, skill_search: false, skill_mcp_dependency_install: false,
-  workspace_dependencies: false, goals: false, sleep_tool: false, skip_host_skill_discovery: true,
+  computer_use: false, apps: false, plugins: false, remote_plugin: false, multi_agent_v2: true,
+  hooks: false, code_mode: false, memories: false, skill_mcp_dependency_install: false,
+  workspace_dependencies: false, skip_host_skill_discovery: true,
   // Responses Lite invokes native tools through the isolated Code Mode host.
   code_mode_host: true,
 };
@@ -48,13 +47,10 @@ export class CodexClient extends EventEmitter {
 
   constructor(dataDir: string, private readonly options: Options = {}) {
     super();
-    this.homeDir = resolve(dataDir, "codex", "home");
-    this.cwd = resolve(dataDir, "codex", "workspace");
-    this.isolatedHome = resolve(dataDir, "codex", "host-home");
-    for (const directory of [this.homeDir, this.cwd, this.isolatedHome]) {
-      mkdirSync(directory, { recursive: true, mode: 0o700 });
-      chmodSync(directory, 0o700);
-    }
+    const root = privateDirectory(dataDir, "codex");
+    this.homeDir = privateDirectory(root, "home");
+    this.cwd = privateDirectory(root, "workspace");
+    this.isolatedHome = privateDirectory(root, "host-home");
   }
 
   setRequestHandler(handler: RequestHandler) {

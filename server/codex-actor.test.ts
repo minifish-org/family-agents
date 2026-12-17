@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -22,6 +22,7 @@ class FakeCodex extends EventEmitter implements CodexConnection {
   turnCounter = 0;
   threadCounter = 0;
   readonly loadedThreads = new Set<string>();
+  readonly workspaces = new Map<string, string>();
   private loadedCredential?: string;
   constructor(dir: string) {
     super();
@@ -57,7 +58,19 @@ class FakeCodex extends EventEmitter implements CodexConnection {
       if (this.rejectResume) throw new Error("Saved conversation unavailable.");
       result = { thread: { id: params.threadId, turns: [] } };
     }
-    if (result.thread) this.loadedThreads.add(result.thread.id);
+    if (result.thread) {
+      this.loadedThreads.add(result.thread.id);
+      this.workspaces.set(result.thread.id, params.cwd);
+      Object.assign(result, {
+        cwd: params.cwd, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots, approvalPolicy: params.approvalPolicy,
+        activePermissionProfile: { id: params.permissions },
+      });
+    }
+    if (method === "thread/read") result = { thread: {
+      id: params.threadId, cwd: this.workspaces.get(params.threadId), parentThreadId: null,
+    } };
+    if (method === "thread/goal/get") result = { goal: null };
+    if (method === "thread/goal/clear") result = { cleared: true };
     if (method === "thread/unsubscribe") result = { status: this.loadedThreads.delete(params.threadId) ? "unsubscribed" : "notLoaded" };
     if (method === "thread/loaded/list") result = { data: [...this.loadedThreads] };
     if (method === "turn/start") {
@@ -227,16 +240,106 @@ test("early streaming completion returns final text only and preserves image inp
     assert.deepEqual(turn.input[1], { type: "image", url: "data:image/png;base64,aGVsbG8=" });
     assert.equal(turn.permissions, "family_agent");
     assert.equal(turn.sandboxPolicy, undefined);
+    assert.deepEqual(turn.runtimeWorkspaceRoots, [turn.cwd]);
     const start = f.client.calls.find((call) => call.method === "thread/start")!.params;
     assert.match(start.developerInstructions, /Agent A only/);
     assert.equal(start.config.web_search, "live");
     assert.equal(start.approvalPolicy, "on-request");
     assert.equal(start.permissions, "family_agent");
     assert.deepEqual(start.runtimeWorkspaceRoots, [start.cwd]);
+    const profile = start.config.permissions.family_agent;
+    assert.equal(profile.filesystem[":root"], "deny");
+    assert.equal(profile.filesystem[":workspace_roots"]["."], "write");
+    assert.equal(profile.filesystem[":workspace_roots"]["**/*"], "deny");
+    assert.equal(profile.network.enabled, false);
+    assert.equal(start.config.features, undefined);
+    assert.equal(statSync(start.cwd).mode & 0o777, 0o700);
     assert.equal(start.dynamicTools[0].name, "send_image");
     const mapping = join(f.dir, "codex", "agents", "a", "thread.json");
     assert.equal(statSync(mapping).mode & 0o777, 0o600);
     assert.equal(JSON.parse(readFileSync(mapping, "utf8")).threadId, "thread-1");
+  } finally { await f.close(); }
+});
+
+test("private Codex paths are omitted from replies and diagnostics", async () => {
+  const f = fixture();
+  try {
+    f.client.onTurn = ({ threadId, cwd }, turnId) =>
+      f.client.complete(threadId, turnId, `Saved \`${cwd}/note.txt\` and sandbox:${cwd}/copy.txt [source](https://example.org)`);
+    const reply = await f.runtime.run({ id: "a" }, defaults, "Summarize my notes.");
+    assert.equal(reply.text, "Saved `[private path]` and [private path] [source](https://example.org)");
+    assert.equal(f.runtime.sanitizeError(`Failed to read file://${f.client.homeDir}/auth.json`), "Failed to read [private path]");
+  } finally { await f.close(); }
+});
+
+test("workspace components, existing entries and private thread mappings cannot alias another owner", async () => {
+  const f = fixture();
+  try {
+    const agents = join(f.dir, "codex", "agents");
+    const a = join(agents, "a"), b = join(agents, "b"), work = join(a, "workspace");
+    await f.runtime.initializeAgent({ id: "a" }, defaults);
+    await f.runtime.initializeAgent({ id: "b" }, defaults);
+    const target = join(b, "private.txt");
+    writeFileSync(target, "other owner");
+    symlinkSync(b, join(agents, "alias"));
+    symlinkSync(b, join(a, "threads"));
+    await assert.rejects(f.runtime.run({ id: "alias" }, defaults, "Linked Agent"), /unsafe/);
+    await assert.rejects(f.runtime.run({ id: "a", conversationId: "a".repeat(64) }, defaults, "Linked threads"), /unsafe/);
+    symlinkSync(target, join(a, "thread.json"));
+    await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Linked mapping"), /mapping is invalid/);
+    unlinkSync(join(a, "thread.json"));
+    assert.equal(f.client.turnCounter, 0);
+    f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Private");
+    await f.runtime.run({ id: "a" }, defaults, "Warm session");
+    for (const link of [symlinkSync, linkSync]) {
+      link(target, join(work, "alias"));
+      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Linked file"), /unsafe/);
+      unlinkSync(join(work, "alias"));
+    }
+    rmSync(work, { recursive: true });
+    symlinkSync(b, work);
+    await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Replaced workspace"), /unsafe/);
+    await f.runtime.stopAgent("a");
+    await f.runtime.stopAgent("alias");
+    await f.runtime.stopAgent("unused");
+    assert.equal(existsSync(join(agents, "unused")), false);
+    assert.equal(f.client.loadedThreads.size, 0);
+    assert.equal(f.client.turnCounter, 1);
+    assert.equal(readFileSync(target, "utf8"), "other owner");
+  } finally { await f.close(); }
+});
+
+test("Codex must confirm the requested workspace and profile before a turn or saved mapping", async () => {
+  const f = fixture();
+  try {
+    const request = f.client.request.bind(f.client);
+    for (const override of [
+      { cwd: f.dir }, { runtimeWorkspaceRoots: [f.dir, f.client.homeDir] },
+      { activePermissionProfile: null }, { approvalPolicy: "never" },
+    ]) {
+      f.client.request = async <T>(method: string, params: any) => {
+        const result = await request<T>(method, params);
+        return method === "thread/start" ? { ...result, ...override } : result;
+      };
+      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Try"), /confirm the private conversation workspace/);
+    }
+    assert.equal(f.client.turnCounter, 0);
+    assert.equal(existsSync(join(f.dir, "codex", "agents", "a", "thread.json")), false);
+  } finally { await f.close(); }
+});
+
+test("cold recovery rejects a copied thread mapping before touching another owner's history or goal", async () => {
+  const f = fixture();
+  try {
+    f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Private reply");
+    await f.runtime.run({ id: "a" }, defaults, "Private message");
+    await f.runtime.initializeAgent({ id: "b" }, defaults);
+    await f.runtime.deactivate();
+    const dir = join(f.dir, "codex", "agents");
+    writeFileSync(join(dir, "b", "thread.json"), readFileSync(join(dir, "a", "thread.json")));
+    await assert.rejects(f.runtime.run({ id: "b" }, defaults, "New message"), /does not belong/);
+    assert.equal(f.client.turnCounter, 1);
+    assert.equal(f.client.calls.some(({ method }) => method === "thread/resume" || method.startsWith("thread/goal/")), false);
   } finally { await f.close(); }
 });
 
@@ -513,7 +616,7 @@ test("an actually active resumed thread is interrupted before fresh input", asyn
     await f.runtime.deactivate();
     const nativeRequest = f.client.request.bind(f.client);
     f.client.request = async <T>(method: string, params?: unknown): Promise<T> => {
-      if (method === "thread/resume") return { thread: { id: "thread-1", status: { type: "active", activeFlags: [] }, turns: [{ id: "old-turn", status: "inProgress" }] } } as T;
+      if (method === "thread/resume") return { ...await nativeRequest<T>(method, params), thread: { id: "thread-1", status: { type: "active", activeFlags: [] }, turns: [{ id: "old-turn", status: "inProgress" }] } } as T;
       return nativeRequest<T>(method, params);
     };
     await f.runtime.initializeAgent({ id: "a" }, defaults);
@@ -600,6 +703,11 @@ test("scheduled turns are scoped to the selected connection and restore ordinary
     assert.equal(opened().config.web_search, "disabled");
     assert.equal(opened().config.mcp_servers.family_app.enabled, false);
     assert.equal(opened().config.features.image_generation, false);
+    assert.equal(opened().config.features.goals, false);
+    assert.equal(opened().config.features.sleep_tool, false);
+    assert.equal(opened().config.features.multi_agent_v2, false);
+    assert.equal(opened().config.agents.enabled, false);
+    assert.equal(opened().config.permissions, undefined);
     assert.equal(f.client.calls.findLast(({ method }) => method === "turn/start")!.params.outputSchema.additionalProperties, false);
     await f.runtime.run({ id: "a" }, defaults, "Ordinary chat");
     assert.equal(opened().config.web_search, "live");
@@ -967,6 +1075,9 @@ test("an explicit provider switch forks saved native history without replaying p
     await f.runtime.run({id: "a"}, defaults, "Second message");
     const fork = f.client.calls.find((call) => call.method === "thread/fork")!;
     assert.equal(fork.params.threadId, "thread-1"); assert.equal(fork.params.modelProvider, "openai");
+    assert.deepEqual(fork.params.runtimeWorkspaceRoots, [join(f.dir, "codex", "agents", "a", "workspace")]);
+    assert.equal(fork.params.permissions, "family_agent");
+    assert.equal(fork.params.config.permissions.family_agent.filesystem[":root"], "deny");
     assert.equal(f.client.turnCounter, 2);
     assert.deepEqual(f.client.calls.filter((call) => call.method === "turn/start").map((call) => call.params.input[0].text), ["First message", "Second message"]);
     const mapping = JSON.parse(readFileSync(join(f.dir, "codex", "agents", "a", "thread.json"), "utf8"));
@@ -1051,4 +1162,106 @@ test("late completion and denied approval before the next turn acknowledgement b
     assert.equal(f.client.turnCounter, 2);
     assert.equal(f.client.threadCounter, 1);
   } finally { await f.close(); }
+});
+
+test("a goal follows only turns in its own chain, including events before acknowledgement", async () => {
+  const f = fixture();
+  try {
+    f.client.onTurn = ({ threadId }, root) => {
+      const start = (id: string, rootTurnId: string) =>
+        f.client.notify("turn/started", { threadId, turn: { id, rootTurnId, status: "inProgress" } });
+      const update = (turnId: string, status: string) =>
+        f.client.notify("thread/goal/updated", { threadId, turnId, goal: { threadId, status } });
+      update(root, "active");
+      f.client.complete(threadId, root, "Intermediate");
+      start("foreign", "unrelated");
+      update("foreign", "complete");
+      f.client.complete(threadId, "foreign", "Wrong answer");
+      start("second", root);
+      update(root, "complete");
+      f.client.complete(threadId, root, "Old answer");
+      f.client.complete(threadId, "second", "Still working");
+      start("second", root);
+      update("second", "complete");
+      f.client.complete(threadId, "second", "Duplicate answer");
+      start("third", root);
+      update("third", "blocked");
+      f.client.complete(threadId, "third", "I need your input.");
+    };
+    const answer = await f.runtime.run({ id: "a" }, defaults, "Work toward this goal");
+    assert.equal(answer.text, "I need your input.");
+    assert.equal(f.client.turnCounter, 1);
+    assert.equal(f.client.calls.filter(({ method }) => method === "thread/goal/clear").length, 0);
+  } finally { await f.close(); }
+});
+
+test("cancelling between goal turns retires the goal without interrupting a completed turn", async () => {
+  const f = fixture();
+  try {
+    f.client.onTurn = ({ threadId }, turnId) => {
+      f.client.notify("thread/goal/updated", { threadId, turnId, goal: { threadId, status: "active" } });
+      f.client.complete(threadId, turnId, "Progress");
+    };
+    const result = assert.rejects(f.runtime.run({ id: "a" }, defaults, "Goal"), /cancelled/);
+    await waitFor(() => f.client.turnCounter === 1);
+    await f.runtime.stopAgent("a");
+    await result;
+    assert.deepEqual(f.client.calls.find(({ method }) => method === "thread/goal/clear")?.params,
+      { threadId: "thread-1", origin: "automatic" });
+    assert.equal(f.client.calls.some(({ method }) => method === "turn/interrupt"), false);
+    assert.equal(f.client.loadedThreads.size, 0);
+  } finally { await f.close(); }
+});
+
+test("a late child start after its parent finishes is interrupted without touching a concurrent owner", async () => {
+  const f = fixture();
+  try {
+    const other = f.runtime.run({ id: "b" }, defaults, "Keep going");
+    await waitFor(() => f.client.turnCounter === 1);
+    const result = f.runtime.run({ id: "a" }, defaults, "Delegate");
+    await waitFor(() => f.client.turnCounter === 2);
+    const threadId = "thread-2", turnId = "turn-2";
+    for (const agentThreadId of ["child", "thread-1"]) {
+      f.client.notify("item/completed", { threadId, turnId, item: { type: "subAgentActivity", kind: "started", agentThreadId } });
+    }
+    f.client.loadedThreads.add("child");
+    f.client.complete(threadId, turnId, "Parent answer");
+    await delay(1);
+    f.client.notify("turn/started", { threadId: "child", turn: { id: "helper", rootTurnId: turnId } });
+    assert.equal((await result).text, "Parent answer");
+    assert.deepEqual(f.client.calls.filter(({ method }) => method === "turn/interrupt").map(({ params }) => params),
+      [{ threadId: "child", turnId: "helper" }]);
+    assert.deepEqual([...f.client.loadedThreads].sort(), ["thread-1", "thread-2"]);
+    f.client.complete("thread-1", "turn-1", "Other owner");
+    assert.equal((await other).text, "Other owner");
+  } finally { await f.close(); }
+});
+
+test("unconfirmed child cancellation keeps the Agent slot until a late terminal event or an explicit stop", async () => {
+  for (const late of [true, false]) {
+    const f = fixture();
+    try {
+      const request = f.client.request.bind(f.client);
+      let deny = true;
+      f.client.request = async <T>(method: string, params: any) => {
+        if (method === "turn/interrupt" && params.threadId === "child" && deny)
+          throw new Error("Child has not stopped yet");
+        return request<T>(method, params);
+      };
+      const reply = assert.rejects(f.runtime.run({ id: "a" }, defaults, "Delegate"), /could not confirm/);
+      await waitFor(() => f.client.turnCounter === 1);
+      f.client.loadedThreads.add("child");
+      f.client.notify("turn/started", { threadId: "child", turn: { id: "sub", rootTurnId: "turn-1" } });
+      f.client.complete("thread-1", "turn-1", "Premature");
+      await reply;
+      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Too soon"), /already has an active/);
+      f.client.onTurn = ({ threadId }, id) => f.client.complete(threadId, id, "OK");
+      assert.equal((await f.runtime.run({ id: "b" }, defaults, "Independent")).text, "OK");
+      deny = false;
+      if (late) f.client.complete("child", "sub", "", "interrupted");
+      else await f.runtime.stopAgent("a");
+      await waitFor(() => !f.client.loadedThreads.has("child"));
+      assert.equal((await f.runtime.run({ id: "a" }, defaults, "Fresh")).text, "OK");
+    } finally { await f.close(); }
+  }
 });

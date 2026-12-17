@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
@@ -43,7 +43,7 @@ test("native application tools upgrade existing history, rotate run capabilities
       if ((label === "OFFLINE TASK" || label === "PRIVATE MAIL TASK") && !seen.has(label)) {
         seen.add(label);
         item = { type: "custom_tool_call", namespace: "functions", name: "exec", call_id: "offline-tools",
-          input: 'text({offlineTools: ALL_TOOLS.map(tool => tool.name)});' };
+          input: 'text({offlineTools: ALL_TOOLS.map(tool => tool.name)});text(await tools.apply_patch("*** Begin Patch\\n*** Add File: scheduled.txt\\n+forbidden\\n*** End Patch\\n"));' };
       }
       if ((label.startsWith("TOOL") || taskPrograms.has(label)) && !seen.has(label)) {
         seen.add(label);
@@ -125,8 +125,9 @@ test("native application tools upgrade existing history, rotate run capabilities
     const scheduled = await runtime.run({ id: "a", taskSource: "owner" }, defaults, "OFFLINE TASK");
     assert.equal(JSON.parse(scheduled.text).status, "ask");
     assert.equal(configurations.length, 3, "scheduled checks cannot register a tool capability");
-    assert.deepEqual(requests.at(-1).text.format.schema, taskResultSchema);
-    const available = requests.at(-1).input.find((item: any) => item.type === "custom_tool_call_output" && item.call_id === "offline-tools");
+    const offline = requests.at(-1);
+    assert.deepEqual(offline.text.format.schema, taskResultSchema);
+    const available = offline.input.find((item: any) => item.type === "custom_tool_call_output" && item.call_id === "offline-tools");
     assert.match(JSON.stringify(available.output), /offlineTools/);
     assert.doesNotMatch(JSON.stringify(available.output), /web__run|family_app|image_gen|exec_command|write_stdin|view_image|goals__|browser_use|computer_use/);
     assert.equal(mapping().threadId, original);
@@ -137,6 +138,14 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.doesNotMatch(JSON.stringify(mail.input), /ORIGINAL HISTORY PROOF/);
     const mailTools = mail.input.find((item: any) => item.type === "custom_tool_call_output" && item.call_id === "offline-tools");
     assert.doesNotMatch(JSON.stringify(mailTools.output), /web__run|family_app|image_gen|exec_command|write_stdin|view_image|send_image/);
+    for (const body of [offline, mail]) {
+      const tools = body.input.findLast((item: any) => item.type === "additional_tools").tools;
+      assert.ok(tools.every((tool: any) => tool.name !== "collaboration" && tool.name !== "clock"));
+      const output = body.input.findLast((item: any) => item.type === "custom_tool_call_output");
+      assert.doesNotMatch(JSON.stringify(output.output), /goals__|spawn_agent/);
+      assert.match(JSON.stringify(output.output), /patch rejected/i);
+    }
+    assert.equal(existsSync(join(directory, "codex", "agents", "a", "workspace", "scheduled.txt")), false);
     assert.equal(mapping().threadId, original);
     await runtime.stopAgent("a");
     const afterStop = await runtime.run({ id: "a", tools: tools("A") }, defaults, "TOOL A3 AFTER STOP");

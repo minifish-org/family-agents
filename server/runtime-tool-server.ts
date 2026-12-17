@@ -5,7 +5,7 @@ import type { RuntimeTools } from "./runtime.js";
 type Registration = {
   tools: RuntimeTools;
   signal: AbortSignal;
-  ready(): Promise<boolean>;
+  ready(threadId: string, turnId: string): Promise<boolean>;
   sanitize(error: unknown): string;
   calls: Map<string, { fingerprint: string; value: Promise<unknown> }>;
 };
@@ -59,6 +59,15 @@ export class RuntimeToolServer {
           case "resources/templates/list": result = { resourceTemplates: [] }; break;
           case "prompts/list": result = { prompts: [] }; break;
           case "tools/call": {
+            // Native children can inherit MCP headers and start their request IDs at
+            // the same number. Check Codex's own envelope before looking up a result.
+            const metadata = message.params?._meta?.["x-codex-turn-metadata"];
+            const thread = metadata?.thread_id, turn = metadata?.turn_id;
+            if (!thread || !turn || typeof thread !== "string" || typeof turn !== "string" ||
+                !await registration.ready(thread, turn) || registration.signal.aborted) {
+              result = { content: [{ type: "text", text: "Only the active owner turn can use this tool." }], isError: true };
+              break;
+            }
             const key = JSON.stringify(message.id), fingerprint = JSON.stringify(message.params);
             const previous = registration.calls.get(key);
             if (previous && previous.fingerprint !== fingerprint) {
@@ -70,11 +79,10 @@ export class RuntimeToolServer {
             const value = previous?.value ?? (async () => {
               try {
                 if (!registration.tools.definitions.some((tool) => tool.name === message.params?.name)) throw new Error("This application tool is unavailable.");
-                if (registration.signal.aborted || !await registration.ready()) throw new Error("The Agent turn is no longer active.");
                 const output = await registration.tools.execute(message.params.name, message.params.arguments ?? {}, {
                   callId: key, signal: registration.signal,
                 });
-                if (registration.signal.aborted || !await registration.ready()) throw new Error("The Agent turn is no longer active.");
+                if (registration.signal.aborted || !await registration.ready(thread, turn)) throw new Error("The Agent turn is no longer active.");
                 return { content: [{ type: "text", text: output.text }], isError: false };
               } catch (error) {
                 return { content: [{ type: "text", text: registration.sanitize(error) }], isError: true };

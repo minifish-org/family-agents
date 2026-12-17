@@ -36,7 +36,7 @@ Private web control panel
 
 Only encrypted, invite-only, one-to-one direct messages between an Agent and its owner are accepted. Group chats, outsiders, and self messages do not trigger replies. Existing eligible direct conversations are discovered automatically.
 
-Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools manage saved tasks and provide authorized read-only access to Gmail. Codex denies native filesystem access and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
+Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools manage saved tasks and provide authorized read-only access to Gmail. Each conversation has a private scratch directory. Codex denies file access outside that directory and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
 
 The [actor host](ARCHITECTURE.md) keeps pending owner messages, task wakeups and outbound deliveries in SQLite. A slow model turn occupies one assistant. Other assistants and fixed reminders can continue independently. The panel stays available when Codex is unavailable.
 
@@ -135,11 +135,17 @@ The Agent replies in the same Matrix room. Conversation state is restored after 
 
 To give a topic its own conversation, open **Reply in thread** on a message in your Matrix client and send your follow-up there. The same Agent creates a separate Codex session on the first thread turn and can use the thread starter as background when it is available. Text, attachments, and notices return to that thread. Messages sent in the main timeline use the Agent's existing conversation.
 
-Thread history persists on disk and resumes on demand. Stopping the Agent or restarting the service releases live sessions and preserves their history. The Agent processes one model turn at a time across its conversations. A thread session is tied to its homeserver, owner, Agent account, room, and root message.
+Thread history persists on disk and resumes on demand. Stopping the Agent or restarting the service releases live sessions and preserves their history. The Agent handles one request at a time across its conversations. A thread session is tied to its homeserver, owner, Agent account, room, and root message.
 
 Open an Agent in the web panel to edit its details or use **Start**, **Stop**, and **Restart**. Leave the password blank while editing to keep the stored password.
 
 **Stop** takes its place in the Agent's queue. An active reply and requests already queued ahead of Stop can finish. Later requests wait for **Start**. Once Stop succeeds, restarting the service preserves the paused state and pending requests. To interrupt a reply immediately, send `cancel` or `取消` in the same conversation.
+
+### Working on a goal in Matrix
+
+For a multi-step request, try “Set a goal to compare these two proposals. Ask another agent to check the numbers, then give me one recommendation.” When supported by the selected model, Codex can continue the goal across turns, use Sleep for short waits and delegate parts of the work to native helpers. Only the main Agent sends the final reply. Helpers share that conversation's workspace and have no direct access to task or Gmail operations.
+
+One request has a ten-minute limit including waits and delegated work. Send `cancel` in the same conversation to interrupt the whole request. Interrupted goals do not restart on their own. For a reminder or a check that should run later, ask the Agent to save a task. Scheduled checks run without native Goals, Sleep, helpers or workspace access.
 
 ### Connect your Gmail account
 
@@ -237,7 +243,11 @@ For the new ChatGPT sign-in, open the authorization link and approve access to y
 
 Requests authorized through the new flow are sent through the documented Responses provider using a token in the child process environment. Tokens refresh before expiry; new turns wait while existing turns finish, then the App Server restarts with the refreshed token and resumes persistent threads. Signing out of the new flow clears its local tokens and attempts remote session revocation. Review usage and app access in [ChatGPT usage settings](https://chatgpt.com/settings/usage). Follow current OpenAI account and application eligibility requirements.
 
-Codex uses one shared App Server process with independent persistent threads and developer instructions per Agent. It accepts text and images and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
+One shared App Server and one selected connection serve all Agents. Each Agent has its own main conversation. Every Matrix thread gets a separate Codex history and private workspace. This isolation uses Codex permissions within a shared OS account. Cross-thread memories are disabled.
+
+Codex can create scratch text files using native patches. **Sign in with ChatGPT (New)** also allows edits to existing text in the same workspace. Native and API-key connections block local reads, including the reads needed to update an existing file. This keeps image edits limited to conversation images. The host filters private Codex paths from replies and errors. Scratch files stay on the host.
+
+Codex uses independent developer instructions per Agent. It accepts text and images and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
 
 Native web search is a separate capability from model inference. The SIWC provider declares standalone search support, but the observed ChatGPT plan grant on 5 November 2026 was denied by `/v1/alpha/search` with HTTP 401, `hardened_oauth_rule_missing`. ChatGPT sign-in and ordinary conversation work with that grant; live news search remains unavailable until the provider authorizes that operation. Reconnecting or widening the local sandbox does not grant access to the search endpoint. The existing native ChatGPT connection was separately verified against its native search endpoint and returned HTTP 200 with search results. Choose **Codex Native Login**, then **Use Connection**, to use that connection. The app never automatically changes authentication after a search failure. Switching between the new and native providers continues from a native fork of the saved history, preserving the original thread without replaying previous messages. Account-specific search access can change.
 
@@ -245,7 +255,7 @@ The current Codex model can use local JavaScript calculations, data transformati
 
 Send an encrypted Matrix attachment to ask your Agent to summarize or analyze text/code, CSV/TSV, PDF, Word (`.docx`), or Excel (`.xlsx`). Each document is limited to 8 MiB. The application extracts text locally before supplying it to the model, without executing document scripts or spreadsheet macros. Long input is explicitly shortened to fit 48,000 characters, including the accompanying request. PDFs need selectable text. Scanned pages can instead be sent as images to a model that accepts them. Python 3 and `pdftotext` (Poppler) must be installed on the service host for Office and PDF extraction.
 
-Codex image generation is enabled for native/API-key connections when the model and account support it, and disabled for the new sign-in route. Ask for a new image or edits to images already in this conversation. Completed images return as encrypted Matrix images after the turn completes, with at most four generated images and 8 MiB total per reply. The named `family_agent` permission profile denies native local-file access; generation can use conversation images, while arbitrary local image paths are rejected. Shell, browser automation, and automatic MCP/extension discovery remain disabled.
+Codex image generation is enabled for native/API-key connections when the model and account support it, and disabled for the new sign-in route. Ask for a new image or edits to images already in this conversation. Completed images return as encrypted Matrix images after the turn completes, with at most four generated images and 8 MiB total per reply. The `family_agent` profile blocks local image paths before upload. Shell, browser automation, and automatic MCP/extension discovery remain disabled.
 
 Matrix displays Markdown in model replies and task reports as rich text in compatible clients. The gateway keeps the original text as a fallback, including for long messages that exceed the rich-text size budget. Codex uses source links with direct HTTPS URLs because Matrix cannot resolve opaque native citation markers.
 
@@ -261,7 +271,7 @@ By default, private data lives in `data/`, which is excluded from Git. The appli
 | `codex/home/` | Codex-native credentials and persistent conversation state. |
 | `codex/auth-connections/` | Selected login method and separate native credential snapshots. |
 | `codex/siwc/` | Sign in with ChatGPT registrations, stable host ID, and private renewable credentials. |
-| `codex/agents/<id>/` | Private per-Agent working directories and atomic Codex thread mappings. |
+| `codex/agents/<id>/` | Private `workspace/` and `thread.json` for the main conversation. Matrix threads each have the same layout under `threads/<hash>/`. |
 | `matrix/<id>/` | Matrix device session, encryption keys, sync state, and pending events. |
 | `matrix-archives/` | Matrix stores archived after identity/server changes or recovery. |
 

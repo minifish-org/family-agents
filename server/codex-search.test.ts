@@ -84,6 +84,10 @@ test("native Codex preserves history and dynamic tools when an explicit connecti
       (error: any) => error.reason === "modelProviderMismatch" && error.code === -32600);
     const nativeFork: any = await client.request("thread/fork", { ...common(), threadId: original.thread.id, ephemeral: false });
     assert.equal(nativeFork.modelProvider, "openai");
+    assert.equal(nativeFork.cwd, client.cwd);
+    assert.deepEqual(nativeFork.runtimeWorkspaceRoots, [client.cwd]);
+    assert.equal(nativeFork.activePermissionProfile?.id, "family_agent");
+    assert.equal(nativeFork.approvalPolicy, "on-request");
     assert.match(JSON.stringify(nativeFork.thread.turns), /Original conversation proof/);
     assert.equal(requests.length, 1, "native provider preparation must not replay inference");
     await client.setAccessToken("dummy-provider-fixture-token");

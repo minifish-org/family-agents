@@ -7,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { createApp } from "./app.js";
 import { FamilyAgents } from "./family.js";
-import { Gmail, gmailCallback, gmailRedirect } from "./gmail.js";
+import { gmailCallback, gmailRedirect } from "./gmail.js";
 import { checkGmail, gmailLookup } from "./gmail-messages.js";
 import type { RuntimeAgent, RuntimeReply } from "./runtime.js";
 import { Store } from "./store.js";
@@ -72,7 +72,7 @@ function fixture(existing?: { dir: string; clock: { value: number }; google: Goo
         .run(id, id === "c" ? other.id : person.id, `@${id}:example.org`, id);
       store.setPassword(id, "fixture-password");
     }
-  } else for (const id of ["a", "b", "c"]) store.status(id, "Running");
+  } else for (const id of ["a", "b", "c"]) store.runtimeStatus(id, "Running");
   const scope = (agent = "a", room = "!" + agent) => store.scope(agent, room);
   const sends: any[] = [], runs: { agent: RuntimeAgent; text: string }[] = [], typing: boolean[] = [];
   const options = {
@@ -106,8 +106,9 @@ function fixture(existing?: { dir: string; clock: { value: number }; google: Goo
     initializeAgent: async () => {}, stopAgent: async () => {}, close: async () => {},
     validate: async () => {}, selection: async () => ({ thinking_level: "low" }), sanitizeError: String,
   };
-  const gmail = new Gmail(store, google.fetch);
-  const family = new FamilyAgents(store, gateway as any, runtime as any, gmail), app = createApp(family);
+  const family = new FamilyAgents(store, gateway as any, runtime as any, google.fetch), app = createApp(family);
+  for (const id of ["a", "b", "c"]) gateway.emit("event", { event: "status", agent_id: id, status: "running" });
+  const gmail = family.gmail;
   const person = (id = "a") => store.agent(id).person_id;
   const path = (id = "a") => `/api/people/${person(id)}/gmail`;
   const request = (url: string, method = "GET", body?: unknown, cookie = "", from = origin) => app.request(url, {
@@ -579,7 +580,7 @@ test("a partial page, message failure, web fallback or invalid summary pauses wi
         if (url.pathname.endsWith("/messages/new") && failure === "metadata")
           return Response.json({ error: "sensitive-message" }, { status: 503 });
       };
-      f.options.run = async () => failure === "model" ? { text: "malformed", images: [] } : { ...result("bad"), usedWebSearch: true };
+      f.options.run = async () => failure === "model" ? { text: "malformed", images: [] } : { ...result("sensitive-summary"), usedWebSearch: true };
       f.clock.value += 600_000;
       await f.family.pollScheduled();
       assert.equal(get().state, "needs_attention", failure);
@@ -587,7 +588,7 @@ test("a partial page, message failure, web fallback or invalid summary pauses wi
       assert.equal(f.runs.length, failure === "model" || failure === "web" ? 1 : 0);
       assert.equal(f.sends.length, 1);
       assert.match(f.sends[0].text, /paused/);
-      assert.doesNotMatch(f.sends[0].text, /sensitive-|malformed|bad/);
+      assert.doesNotMatch(f.sends[0].text, /sensitive-|malformed/);
       f.google.override = undefined;
       f.options.run = async () => result("Safe to report");
       f.store.schedules.update(f.scope(), task.id, task.version, {});
@@ -663,6 +664,31 @@ test("disconnect retires in-flight and queued owner and scheduled results, prese
     assert.equal(f.store.schedules.get(f.scope(), due.id)?.state, "cancelled");
     assert.equal(f.store.schedules.get(f.scope(), reminder.id)?.state, "pending");
     assert.equal(f.store.schedules.get(f.scope("c"), otherTask.id)?.state, "pending");
+  } finally { await f.close(); }
+});
+
+test("a failed task retirement rolls back the Gmail disconnect, wake and active lease together", async () => {
+  const f = fixture();
+  try {
+    const binding = await f.connect(), running = f.create(), pending = f.create();
+    f.clock.value = running.next_run;
+    const claim = f.store.schedules.claim(running.id, f.scope())!;
+    const wakes = f.store.host.ready("task");
+    assert.deepEqual(wakes.map((w) => w.target), [pending.id]);
+    f.store.db.exec(`CREATE TRIGGER reject_retirement BEFORE UPDATE ON schedule_runs WHEN NEW.state='cancelled'
+      BEGIN SELECT RAISE(ABORT,'cannot retire lease'); END`);
+    await assert.rejects(f.gmail.disconnect(f.person(), binding), /cannot retire lease/);
+    assert.equal(f.store.gmailBinding(f.scope()), binding);
+    assert.deepEqual(f.store.host.ready("task"), wakes);
+    assert.equal(f.family.tasks.receive({ type: "active", claim }), true);
+    assert.equal(f.google.calls.some(({ url }) => url.pathname === "/revoke"), false);
+    f.store.db.exec("DROP TRIGGER reject_retirement");
+    await f.gmail.disconnect(f.person(), binding);
+    assert.equal(f.store.gmailBinding(f.scope()), undefined);
+    assert.deepEqual(f.store.host.ready("task"), []);
+    assert.equal(f.family.tasks.receive({ type: "active", claim }), false);
+    assert.equal(f.store.schedules.get(f.scope(), pending.id)?.state, "cancelled");
+    assert.equal(f.store.schedules.get(f.scope(), running.id)?.state, "cancelled");
   } finally { await f.close(); }
 });
 

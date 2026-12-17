@@ -7,8 +7,7 @@ import { validateDocument } from "./documents.js";
 import { gmailProof } from "./gmail.js";
 import type { FamilyAgents } from "./family.js";
 import { RoutingDenied, type Gateway } from "./gateway.js";
-import { notice } from "./reply.js";
-import type { Agent } from "./store.js";
+import type { Agent, Transport } from "./store.js";
 import type { ScheduledDelivery } from "./task-actor.js";
 import { AppError, image, required } from "./validation.js";
 
@@ -19,30 +18,29 @@ type Message = {
   rejected?: string; media?: unknown; document?: unknown;
 };
 
-const pendingDelivery = "Reply delivery pending:";
-
 /** One gateway, independent delivery and connection state for each Matrix account. */
 export class MatrixActor {
-  private readonly online = new Set<string>();
-  private readonly connecting = new Map<string, Promise<void>>();
+  private readonly transport = new Map<string, Transport>();
+  private readonly deliveryErrors = new Map<string, string>();
+  private readonly connecting = new Map<string, Promise<boolean>>();
   private readonly disconnecting = new Set<string>();
-  private readonly reconnecting = new Map<string, string | null>();
   private readonly sending = new Map<string, Promise<boolean>>();
   private readonly shutdown = new AbortController();
   private retry?: NodeJS.Timeout;
   private recovering?: Promise<void>;
 
   constructor(private gateway: Gateway, private family: FamilyAgents) {
-    for (const a of this.store.agents()) if (a.status === "Running") this.online.add(a.id);
+    this.store.observeMatrix(this.transport, this.deliveryErrors);
     gateway.on("event", (event: Status | Message) => {
       if (family.closing || !event.agent_id) return;
       if (event.event === "status") this.status(event);
       else if (event.event === "message") void this.receive(event).catch((error) => {
-        this.store.status(event.agent_id, "Error", family.error(error));
+        this.reportFailure(event.agent_id, error);
       });
     });
     gateway.on("crash", () => {
-      this.online.clear();
+      for (const [id, account] of this.transport) if (account.state === "running")
+        this.transport.set(id, { state: "reconnecting", error: "Matrix Gateway disconnected. Reconnecting." });
       if (this.retry && !family.closing && !this.recovering)
         this.recovering = this.recover().finally(() => { this.recovering = undefined; });
     });
@@ -50,13 +48,19 @@ export class MatrixActor {
 
   private get store() { return this.family.store; }
   get ready() { return this.gateway.ready; }
-  connected(id: string) { return this.ready && this.online.has(id) && !this.disconnecting.has(id); }
+  connected(id: string) { return this.ready && this.transport.get(id)?.state === "running" && !this.disconnecting.has(id); }
+
+  private reportFailure(id: string, error: unknown) {
+    if (!this.family.closing && this.connected(id))
+      void this.family.send(id, { type: "fault", message: this.family.error(error) }).catch(() => {});
+  }
 
   async start() {
     await this.gateway.start();
     this.retry = setInterval(() => {
       if (this.family.paused || !this.ready) return;
-      for (const id of this.online) {
+      for (const id of this.transport.keys()) {
+        if (!this.connected(id)) continue;
         void this.flush(id).then((sent) => {
           if (sent && !this.family.paused && this.store.host.ready("agent", id, 1).length)
             return this.family.send(id, { type: "inbox" });
@@ -67,11 +71,6 @@ export class MatrixActor {
   }
 
   private async recover() {
-    for (const a of this.store.agents()) if (a.desired && !a.error) {
-      const error = "Matrix Gateway disconnected. Reconnecting.";
-      this.reconnecting.set(a.id, error);
-      this.store.status(a.id, "Stopped", error);
-    }
     for (let ms = 1000; !this.family.closing; ms = Math.min(30_000, ms * 2)) {
       try {
         await timers.setTimeout(ms, undefined, { signal: this.shutdown.signal });
@@ -79,14 +78,9 @@ export class MatrixActor {
         await this.gateway.start();
         if (!this.family.paused) {
           // Transport recovery must neither wait for a model slot nor clear a runtime failure.
-          await Promise.allSettled(this.store.agents().filter((a) => a.desired).map(async (agent) => {
-            try {
-              await this.connect(agent);
-              this.status({ event: "status", agent_id: agent.id, status: "running" });
-            } catch (error) {
-              this.status({ event: "status", agent_id: agent.id, status: "error", error: this.family.error(error) });
-            }
-          }));
+          await Promise.allSettled(this.store.agents()
+            .filter((a) => a.desired && this.transport.get(a.id)?.state !== "error")
+            .map((agent) => this.connect(agent)));
         }
         if (this.ready) return;
       } catch { /* An unavailable child must not abandon durable work. */ }
@@ -103,14 +97,25 @@ export class MatrixActor {
   connect(a: Agent) {
     const active = this.connecting.get(a.id);
     if (active) return active;
-    const starting = this.startClient(a).finally(() => { this.connecting.delete(a.id); });
+    if (this.disconnecting.has(a.id)) return Promise.resolve(false);
+    // Only an explicit start may replace a terminal sync failure.
+    if (this.transport.get(a.id)?.state === "error") this.transport.delete(a.id);
+    const before = this.transport.get(a.id);
+    const starting = this.startClient(a).then(() => {
+      // A sync event may have arrived before the start acknowledgement.
+      if (this.transport.get(a.id) === before) this.status({ event: "status", agent_id: a.id, status: "running" });
+      return true;
+    }, (error) => {
+      if (this.transport.get(a.id) === before)
+        this.status({ event: "status", agent_id: a.id, status: this.ready ? "error" : "reconnecting", error: this.family.error(error) });
+      return false;
+    }).finally(() => { this.connecting.delete(a.id); });
     this.connecting.set(a.id, starting);
     return this.store.host.track(starting);
   }
 
   private async startClient(a: Agent) {
     const id = a.id;
-    if (this.disconnecting.has(id)) return;
     this.archive(id);
     const dir = join(this.store.dir, "matrix", id);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -119,7 +124,6 @@ export class MatrixActor {
       password: this.store.password(id), owner_id: this.store.person(a.person_id).matrix_id,
       store_path: dir, display_name: a.display_name, avatar: a.avatar ? JSON.parse(a.avatar) : null,
     });
-    this.online.add(id);
   }
 
   async disconnect(id: string) {
@@ -127,9 +131,8 @@ export class MatrixActor {
     try {
       await Promise.allSettled([this.connecting.get(id), this.sending.get(id)]);
       await this.gateway.request("stop", { agent_id: id });
-      this.online.delete(id);
-      this.reconnecting.delete(id);
-      this.store.status(id, "Stopped");
+      this.transport.delete(id);
+      this.deliveryErrors.delete(id);
     } finally { this.disconnecting.delete(id); }
   }
 
@@ -148,19 +151,14 @@ export class MatrixActor {
   private status(event: Status) {
     const id = event.agent_id;
     if (this.disconnecting.has(id) || event.status === "starting") return;
-    const a = this.store.db.prepare("SELECT status,error FROM agents WHERE id=? AND desired=1").get(id);
-    if (!a) return;
-    const state = event.status.toLowerCase(), running = state === "running";
-    if (running) this.online.add(id);
-    else this.online.delete(id);
-    const recovered = a.status === "Stopped" && this.reconnecting.get(id) === a.error;
-    this.reconnecting.delete(id);
-    if (!recovered && (a.status === "Error" || a.error)) return;
+    if (!this.store.db.prepare("SELECT 1 FROM agents WHERE id=? AND desired=1").get(id)) return;
+    const state = event.status.toLowerCase();
+    const previous = this.transport.get(id);
+    if (previous?.state === "error") return;
     const error = event.error ? this.family.error(event.error) : null;
-    this.store.status(id, running ? "Running" : state === "error" ? "Error" : "Stopped", error);
-    if (state === "reconnecting") this.reconnecting.set(id, error);
-    if (running && recovered && !this.family.paused)
-      void this.family.send(id, { type: "inbox" }).catch((error) => this.store.status(id, "Error", this.family.error(error)));
+    this.transport.set(id, { state: state === "running" || state === "error" || state === "reconnecting" ? state : "stopped", error });
+    if (state === "running" && previous?.state === "reconnecting" && !this.family.paused)
+      void this.family.send(id, { type: "inbox" }).catch((error) => this.reportFailure(id, error));
   }
 
   receive(event: Message) {
@@ -187,24 +185,27 @@ export class MatrixActor {
         throw new AppError(400, "The incoming message exceeds the text limit.");
     } catch (error) { rejection = family.error(error); }
 
-    const fresh = store.transaction(() => {
-      if (!rejection) {
-        const proof = !e.document && !e.media && gmailProof(e.body);
-        const root = typeof e.thread_root_body === "string" && !gmailProof(e.thread_root_body) ? e.thread_root_body : undefined;
-        const payload = proof ? { body: "", gmail_proof: proof, thread_root_id: e.thread_root_id }
-          : { ...e, gmail_proof: undefined, thread_root_body: root };
-        return store.enqueue(a.id, e.event_id, e.room_id, payload);
-      }
-      if (!store.enqueue(a.id, e.event_id, e.room_id, { body: "", rejected: rejection }, "rejected")) return false;
-      notice(store, a.id, e.room_id, `${e.event_id}:rejected`, `I couldn't process this attachment: ${rejection}`,
-        threadReply(e.thread_root_id, e.event_id));
-      if (!a.error) store.status(a.id, a.status, rejection);
-      return true;
-    });
+    let fresh: boolean;
+    if (rejection) {
+      fresh = await family.send(a.id, { type: "rejected", room: e.room_id, event: e.event_id,
+        thread: threadReply(e.thread_root_id, e.event_id), reason: rejection }) === true;
+    } else {
+      const proof = !e.document && !e.media && gmailProof(e.body);
+      const root = typeof e.thread_root_body === "string" && !gmailProof(e.thread_root_body) ? e.thread_root_body : undefined;
+      const payload = proof ? { body: "", gmail_proof: proof, thread_root_id: e.thread_root_id }
+        : { ...e, gmail_proof: undefined, thread_root_body: root };
+      fresh = store.enqueue(a.id, e.event_id, e.room_id, payload);
+    }
     const cancel = fresh && !rejection && !e.media && !e.document && cancelRequest.test(e.body.trim());
     const token = cancel ? family.activeTurn(a.id) : undefined;
     // A lost acknowledgement can cause a spool replay. The inbox receipt already owns this event.
-    await this.gateway.request("ack_event", { agent_id: a.id, event_id: e.event_id }).catch(() => {});
+    const ack = this.gateway.request("ack_event", { agent_id: a.id, event_id: e.event_id }).catch(() => {});
+    // Order ordinary input at admission. A slow spool acknowledgement must not move it past a panel command.
+    if (fresh && !cancel && !rejection && !family.paused && this.connected(a.id) && store.current(route)) {
+      await Promise.all([ack, family.send(a.id, { type: "inbox", fresh: true })]);
+      return;
+    }
+    await ack;
     if (!fresh || family.paused || !this.connected(a.id) || !store.current(route)) return;
     if (rejection) { await this.flush(a.id); return; }
     if (cancel) {
@@ -213,7 +214,7 @@ export class MatrixActor {
       if (!item) return;
       await this.validate(route);
       if (!family.paused) await family.send(a.id, { type: "cancel", item, token });
-    } else await family.send(a.id, { type: "inbox", fresh: true });
+    }
   }
 
   async validate(route: Route) {
@@ -256,10 +257,7 @@ export class MatrixActor {
   private valid(route: Route, task?: ScheduledDelivery, binding?: string) {
     if (!this.store.current(route)) return false;
     if (binding && this.store.gmailBinding(route) !== binding) return false;
-    if (!task) return true;
-    if (task.agent_id !== route.agent_id || task.room_id !== route.room_id || !this.store.current(task)) return false;
-    const current = this.store.schedules.get(task, task.id);
-    return !!current && current.state !== "cancelled" && current.version === (task.version ?? 1);
+    return !task || this.family.tasks.receive({ type: "deliverable", task, route });
   }
 
   flush(id: string): Promise<boolean> {
@@ -273,11 +271,10 @@ export class MatrixActor {
   }
 
   private async deliver(id: string): Promise<boolean> {
-    let delivered = false;
     while (!this.family.paused && this.connected(id)) {
       const [out] = this.store.outbox(id, 1);
       if (!out) {
-        if (delivered && this.store.agent(id).error?.startsWith(pendingDelivery)) this.store.status(id, "Running");
+        this.deliveryErrors.delete(id);
         return true;
       }
       const route = out.mail.message;
@@ -294,12 +291,9 @@ export class MatrixActor {
           ...(p.media ?? p.file ?? { text: p.text, markdown: p.markdown }),
         });
         this.store.sent(out.mail);
-        delivered = true;
       } catch (error) {
         if (!this.store.current(route) || this.disconnecting.has(id)) return false;
-        const prior = this.store.agent(id).error;
-        if (!prior || prior.startsWith(pendingDelivery))
-          this.store.status(id, "Error", `${pendingDelivery} ${this.family.error(error)}`);
+        this.deliveryErrors.set(id, this.family.error(error));
         return false;
       }
     }

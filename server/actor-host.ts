@@ -58,10 +58,18 @@ export class ActorHost<P> {
     return false;
   }
 
-  ready<K extends Kind<P>>(actor: K, target?: string, limit = -1): Delivery<P, K>[] {
+  /** Capture the end of immediate mail when a transient command is accepted. */
+  lastSequence<K extends Kind<P>>(actor: K, target: string) {
+    return Number(this.db.prepare("SELECT max(seq) AS seq FROM actor_messages WHERE actor=? AND target=? AND at=0")
+      .get(actor, target)!.seq ?? 0);
+  }
+
+  ready<K extends Kind<P>>(actor: K, target?: string, limit = -1, through = Number.MAX_SAFE_INTEGER): Delivery<P, K>[] {
     const rows = target === undefined
-      ? this.db.prepare("SELECT * FROM actor_messages WHERE actor=? AND at<=? ORDER BY at,seq LIMIT ?").all(actor, this.now(), limit)
-      : this.db.prepare("SELECT * FROM actor_messages WHERE actor=? AND target=? AND at<=? ORDER BY at,seq LIMIT ?").all(actor, target, this.now(), limit);
+      ? this.db.prepare("SELECT * FROM actor_messages WHERE actor=? AND at<=? AND seq<=? ORDER BY at,seq LIMIT ?")
+        .all(actor, this.now(), through, limit)
+      : this.db.prepare("SELECT * FROM actor_messages WHERE actor=? AND target=? AND at<=? AND seq<=? ORDER BY at,seq LIMIT ?")
+        .all(actor, target, this.now(), through, limit);
     return rows.map(({ body, ...row }) => ({ ...row, message: JSON.parse(String(body)) }) as Delivery<P, K>);
   }
 
@@ -92,8 +100,68 @@ export class ActorHost<P> {
     while (this.active.size) await Promise.allSettled(this.active);
   }
 
+  /** A busy logical ID keeps one instance, including while immediate signals overlap an ordinary command. */
+  activations<M, A extends { receive(message: M): Promise<unknown> }>(create: (id: string) => A) {
+    const live = new Map<string, { actor: A; pending: number }>();
+    const dispatch = async (id: string, message: M) => {
+      let entry = live.get(id);
+      if (!entry) live.set(id, entry = { actor: create(id), pending: 0 });
+      entry.pending++;
+      try { return await entry.actor.receive(message); }
+      finally { if (--entry.pending === 0) live.delete(id); }
+    };
+    return {
+      get: (id: string) => live.get(id)?.actor,
+      send: (id: string, message: M) => this.track(dispatch(id, message)),
+      forEach: (visit: (actor: A) => void) => live.forEach(({ actor }) => visit(actor)),
+    };
+  }
+
   stop<K extends Kind<P>>(actor: K, target: string) {
     this.db.prepare("DELETE FROM actor_messages WHERE actor=? AND target=?").run(actor, target);
+  }
+}
+
+type Request<M> = { message: M; done: PromiseWithResolvers<unknown> };
+
+/** One transient command at a time. Only adjacent waiting commands can merge. */
+export class SerialMailbox<M> {
+  private readonly requests: Request<M>[] = [];
+  constructor(
+    private handle: (message: M) => Promise<unknown>,
+    private merge?: (waiting: M, incoming: M) => M | undefined,
+  ) {}
+
+  get current(): Promise<unknown> | undefined { return this.requests[0]?.done.promise; }
+
+  waiting(predicate: (message: M) => boolean) {
+    return this.requests.find(({ message }, index) => index > 0 && predicate(message))?.message;
+  }
+
+  send(message: M) {
+    const last = this.requests.at(-1);
+    if (last && this.requests.length > 1) {
+      const combined = this.merge?.(last.message, message);
+      if (combined !== undefined) {
+        last.message = combined;
+        return last.done.promise;
+      }
+    }
+    const done = Promise.withResolvers<unknown>();
+    this.requests.push({ message, done });
+    if (this.requests.length === 1) this.advance();
+    return done.promise;
+  }
+
+  private advance() {
+    const request = this.requests[0];
+    if (!request) return;
+    void effect(() => this.handle(request.message), (answer) => {
+      this.requests.shift();
+      if (answer.type === "completed") request.done.resolve(answer.result);
+      else request.done.reject(answer.error);
+      this.advance();
+    });
   }
 }
 

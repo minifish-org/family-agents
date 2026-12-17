@@ -144,6 +144,8 @@ Thread history persists on disk and resumes on demand. Stopping the Agent or res
 
 Open an Agent in the web panel to edit its details or use **Start**, **Stop**, and **Restart**. Leave the password blank while editing to keep the stored password.
 
+**Stop** takes its place in the Agent's queue. An active reply and requests already queued ahead of Stop can finish. Later requests wait for **Start**. Once Stop succeeds, restarting the service preserves the paused state and pending requests. To interrupt a reply immediately, send `cancel` or `取消` in the same conversation.
+
 ### Connect your Gmail account
 
 This is optional. Each Person supplies their own Google Cloud client and authorizes their own mailbox. There is no shared Google client to configure in the deployment. One grant covers **one Agent in the encrypted owner DM where you confirm it**, including threads in that room.
@@ -306,13 +308,13 @@ Check service readiness with:
 curl --fail http://127.0.0.1:18090/api/health
 ```
 
-The endpoint returns core readiness and individual Agent statuses. A ready Gateway does not mean every Agent or model provider is configured successfully.
+The endpoint returns core readiness and individual Agent statuses. An Agent can be offline while the Gateway is ready. If Matrix disconnects during a reply, the Agent stays offline until it reconnects. A completed reply waits in the outbox. Reconnection and successful delivery preserve unrelated runtime errors.
 
 ## Development
 
 See [the architecture diagram and execution guarantees](ARCHITECTURE.md) for the actor boundaries.
 
-- **Node.js/TypeScript** runs Hono, serves the React UI and hosts the Task, Agent, Matrix and Codex actors. The actor host provides synchronous SQLite transitions, immediate and delayed mail, and tracking of work in flight.
+- **Node.js/TypeScript** runs Hono, serves the React UI and hosts the Task, Agent, Matrix and Codex actors. The actor host provides synchronous SQLite transitions, immediate and delayed mail, per-Agent command ordering and tracking of active work.
 - **The Rust Gateway** uses the official `matrix-rust-sdk` for Agent authentication, sync, encryption, profiles and media. Node communicates with it over [versioned JSONL](gateway/PROTOCOL.md).
 
 To work on the application after `npm ci` and `npm run gateway:build`, start the backend in one terminal:

@@ -413,29 +413,33 @@ export class ScheduleStore {
   }
 
   /** Preserve checkpoints for the same verified mailbox. Old wakes, leases and deliveries stay retired. */
-  reconnectGmail(previous: string, binding: string) {
+  reconnectGmail(agentId: string, previous: string, binding: string) {
     const now = this.now();
     for (const task of this.db.prepare(`UPDATE schedules SET gmail=json_set(gmail,'$.binding',?),
         state='needs_attention',active_run=NULL,version=version+1,updated=?,last_error='Gmail reconnected. Ask to resume this check.'
-        WHERE json_extract(gmail,'$.binding')=? AND state IN ('pending','running','needs_attention') RETURNING id`)
-      .all(binding, now, previous)) {
+        WHERE agent_id=? AND json_extract(gmail,'$.binding')=? AND state IN ('pending','running','needs_attention') RETURNING id`)
+      .all(binding, now, agentId, previous)) {
       this.host.stop("task", String(task.id));
       this.db.prepare("UPDATE schedule_runs SET state='needs_attention',updated=? WHERE schedule_id=? AND state='running'")
         .run(now, task.id);
     }
   }
 
-  /** Application lifecycle only: invalidate all prior jobs before changing an Agent identity. */
-  cancelAgent(agentId: string): number {
+  /** Application lifecycle only. A Gmail disconnect retires just the selected grant's tasks. */
+  cancelAgent(agentId: string, gmailBinding?: string): number {
     const id = required(agentId, "Agent ID", 256);
     return transaction(this.db, () => {
       const now = this.now();
-      for (const row of this.db.prepare("SELECT id FROM schedules WHERE agent_id=? AND state='pending'").all(id))
-        this.host.stop("task", String(row.id));
-      this.db.prepare("UPDATE schedule_runs SET state='cancelled',updated=? WHERE state IN ('pending','running','needs_attention') AND schedule_id IN (SELECT id FROM schedules WHERE agent_id=?)")
-        .run(now, id);
-      return Number(this.db.prepare("UPDATE schedules SET state='cancelled',version=version+1,active_run=NULL,last_error=NULL,updated=? WHERE agent_id=? AND state IN ('pending','running','needs_attention')")
-        .run(now, id).changes);
+      const binding = gmailBinding === undefined ? null : required(gmailBinding, "Gmail binding", 256);
+      const retired = this.db.prepare(`UPDATE schedules SET state='cancelled',version=version+1,active_run=NULL,last_error=NULL,updated=?
+        WHERE agent_id=? AND state IN ('pending','running','needs_attention')
+        AND (? IS NULL OR json_extract(gmail,'$.binding')=?) RETURNING id`).all(now, id, binding, binding);
+      for (const task of retired) {
+        this.host.stop("task", String(task.id));
+        this.db.prepare("UPDATE schedule_runs SET state='cancelled',updated=? WHERE schedule_id=? AND state IN ('pending','running','needs_attention')")
+          .run(now, task.id);
+      }
+      return retired.length;
     });
   }
 
@@ -485,6 +489,8 @@ export class ScheduleStore {
       return { schedule: this.get(scope, id)!, source_event_id: source.source_event_id as string, run_id: run, txn_id: String(row.txn_id), occurrence_at: schedule.next_run };
     }) ?? null;
   }
+
+  isLeased(claim: ScheduleClaim) { return !!this.leased(claim); }
 
   private leased(claim: ScheduleClaim) {
     const current = this.get(claim.schedule, claim.schedule.id);

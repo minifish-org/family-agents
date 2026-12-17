@@ -1,26 +1,29 @@
 import { randomUUID } from "node:crypto";
-import { AgentActor, agentFields, type AgentMessage, type Lifecycle } from "./agent-actor.js";
+import { AgentActor, type AgentMessage, type Lifecycle } from "./agent-actor.js";
 import { CodexActor } from "./codex-actor.js";
 import type { Gateway } from "./gateway.js";
 import { Gmail } from "./gmail.js";
 import { MatrixActor } from "./matrix-actor.js";
 import { TaskActor } from "./task-actor.js";
 import type { Agent, Settings, Store } from "./store.js";
-import { AppError, password, required, type Image } from "./validation.js";
+import { AppError, type Image } from "./validation.js";
 
 /** Composition root and the private panel's application interface. */
 export class FamilyAgents {
   readonly tasks: TaskActor;
+  readonly gmail: Gmail;
   readonly matrix: MatrixActor;
-  private readonly live = new Map<string, AgentActor>();
+  private readonly live;
   private settingsWrite: Promise<unknown> = Promise.resolve();
   private timer?: NodeJS.Timeout;
   private shutdown?: Promise<void>;
   closing = false;
   transitioning = false;
 
-  constructor(readonly store: Store, gateway: Gateway, readonly codex = new CodexActor(store.dir), readonly gmail = new Gmail(store)) {
+  constructor(readonly store: Store, gateway: Gateway, readonly codex = new CodexActor(store.dir), gmailHttp?: typeof fetch) {
+    this.live = store.host.activations<AgentMessage, AgentActor>((id) => new AgentActor(id, this));
     this.tasks = new TaskActor(store);
+    this.gmail = new Gmail(store, this.tasks, gmailHttp);
     this.matrix = new MatrixActor(gateway, this);
     this.codex.onAuthenticationChanged = () => { void this.refreshRuntimeAgents(); };
   }
@@ -49,11 +52,7 @@ export class FamilyAgents {
   activeTurn(id: string) { return this.live.get(id)?.token; }
 
   send(id: string, message: AgentMessage) {
-    let actor = this.live.get(id);
-    if (!actor) this.live.set(id, actor = new AgentActor(id, this));
-    return this.store.host.track(actor.receive(message).finally(() => {
-      if (actor.idle && actor === this.live.get(id)) this.live.delete(id);
-    }));
+    return this.live.send(id, message);
   }
 
   private async activate(type: "restore" | "refresh") {
@@ -69,6 +68,15 @@ export class FamilyAgents {
     await this.matrix.disconnect(id);
   }
 
+  /** Retire the old identity's tasks and mail in the identity change transaction. */
+  isolate(id: string) {
+    this.store.transaction(() => {
+      this.tasks.receive({ type: "retireAgent", agentId: id });
+      this.gmail.forget(id);
+      this.store.retireMail(id);
+    });
+  }
+
   public(a: Agent) {
     const avatar: Image | null = a.avatar ? JSON.parse(a.avatar) : null;
     return { ...a, avatar: avatar ? `data:${avatar.mime_type};base64,${avatar.data}` : null };
@@ -81,15 +89,8 @@ export class FamilyAgents {
 
   async create(body: Record<string, unknown>) {
     this.checkTransition();
-    const owner = this.store.person(required(body.person_id, "Person"));
-    const { mxid, name, avatar, instructions } = agentFields(body, owner.matrix_id);
-    const id = randomUUID(), secret = password(body.password);
-    this.store.transaction(() => {
-      this.store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,avatar,instructions) VALUES(?,?,?,?,?,?)")
-        .run(id, owner.id, mxid, name, avatar, instructions);
-      this.store.setPassword(id, secret);
-    });
-    await this.send(id, { type: "restore" });
+    const id = randomUUID();
+    await this.send(id, { type: "create", body });
     return this.public(this.store.agent(id));
   }
 
@@ -124,7 +125,7 @@ export class FamilyAgents {
     this.closing = true;
     clearInterval(this.timer);
     this.gmail.close();
-    for (const actor of this.live.values()) void actor.receive({ type: "shutdown" });
+    this.live.forEach((actor) => { void actor.receive({ type: "shutdown" }); });
     await this.codex.close();
     await this.settingsWrite.catch(() => {});
     await this.store.host.drain();
@@ -187,7 +188,7 @@ export class FamilyAgents {
     const failed = results.find((result) => result.status === "rejected");
     if (failed) throw failed.reason;
     const saved = this.store.transaction(() => {
-      for (const a of agents) this.store.isolate(a.id);
+      for (const a of agents) this.isolate(a.id);
       return this.store.saveSettings(next);
     });
     for (const a of agents) {

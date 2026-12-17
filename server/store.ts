@@ -31,6 +31,11 @@ export interface Agent {
   version: number;
   desired: number;
 }
+export type Transport = Readonly<{
+  state: "running" | "reconnecting" | "error" | "stopped";
+  error: string | null;
+}>;
+
 export interface Settings {
   version: number;
   homeserver: string;
@@ -44,6 +49,8 @@ export class Store {
   db: DatabaseSync;
   private key: Buffer;
   readonly host: ActorHost<FamilyMail>;
+  private transport?: ReadonlyMap<string, Transport>;
+  private deliveryErrors?: ReadonlyMap<string, string>;
   readonly schedules: ScheduleStore;
 
   constructor(public dir: string, readonly now: () => number = Date.now) {
@@ -141,21 +148,40 @@ export class Store {
       .run(p.id, p.matrix_id, p.display_name);
     return p;
   }
+  /** Matrix owns both live maps. Reading panel health must never change the stored runtime diagnosis. */
+  observeMatrix(transport: ReadonlyMap<string, Transport>, deliveryErrors: ReadonlyMap<string, string>) {
+    this.transport = transport;
+    this.deliveryErrors = deliveryErrors;
+  }
+
+  private project(agent: Agent): Agent {
+    if (!agent.desired) return { ...agent, status: "Stopped", error: null };
+    const transport = this.transport?.get(agent.id);
+    if (this.transport && !transport && agent.status === "Running") return { ...agent, status: "Stopped" };
+    if (transport && transport.state !== "running")
+      return { ...agent, status: transport.state === "error" ? "Error" : "Stopped", error: transport.error ?? agent.error };
+    const delivery = this.deliveryErrors?.get(agent.id);
+    if (delivery && agent.status !== "Error")
+      return { ...agent, status: "Error", error: `Reply delivery pending: ${delivery}` };
+    return agent;
+  }
+
   agents(person?: string) {
-    return (person
+    const rows = (person
       ? this.db
           .prepare("SELECT * FROM agents WHERE person_id=? ORDER BY rowid")
           .all(person)
       : this.db
           .prepare("SELECT * FROM agents ORDER BY rowid")
           .all()) as unknown as Agent[];
+    return rows.map((agent) => this.project(agent));
   }
   agent(id: string) {
     const a = this.db
       .prepare("SELECT * FROM agents WHERE id=?")
       .get(id) as unknown as Agent;
     if (!a) throw new AppError(404, "Agent not found.");
-    return a;
+    return this.project(a);
   }
   checkVersion(id: string, version: unknown) {
     const a = this.agent(id);
@@ -206,7 +232,7 @@ export class Store {
       .get(route.agent_id, route.room_id, route.homeserver, route.agent_matrix_id, route.owner_matrix_id);
     return row?.binding as string | undefined;
   }
-  status(id: string, status: string, error: string | null = null) {
+  runtimeStatus(id: string, status: string, error: string | null = null) {
     this.db
       .prepare("UPDATE agents SET status=?,error=? WHERE id=?")
       .run(status, error, id);
@@ -235,11 +261,9 @@ export class Store {
       .get(route.agent_id, route.homeserver, route.agent_matrix_id, route.owner_matrix_id);
   }
 
-  isolate(id: string) {
+  retireMail(id: string) {
     this.transaction(() => {
       this.db.prepare("INSERT OR IGNORE INTO matrix_resets VALUES(?)").run(id);
-      this.schedules.cancelAgent(id);
-      this.db.prepare("DELETE FROM gmail_connections WHERE agent_id=?").run(id);
       this.host.stop("agent", id);
       this.host.stop("matrix", id);
       this.db.prepare("DELETE FROM inbox WHERE agent_id=?").run(id);
@@ -254,6 +278,12 @@ export class Store {
       if (result.changes && state === "queued") this.host.send("agent", id, event, this.scope(id, room));
       return !!result.changes;
     });
+  }
+
+  threadSource(route: Route, event: string) {
+    return this.db.prepare(`SELECT json_extract(payload, '$.thread_root_id') AS root,
+      json_extract(payload, '$.thread_root_body') AS body FROM inbox WHERE agent_id=? AND room_id=? AND event_id=?`)
+      .get(route.agent_id, route.room_id, event);
   }
 
   incoming(mail: Incoming["mail"]): Incoming | undefined {

@@ -18,7 +18,7 @@ The arrows show logical communication. Node supplies the selected account creden
 
 ## Actor, message and transaction
 
-[`actor-host.ts`](server/actor-host.ts) knows only about addresses, pending messages, transactions and work in flight. An address pairs a kind with a stable logical ID. An actor's private state lives in its existing domain tables or in the active protocol session. [`family.ts`](server/family.ts) connects the actors to the panel, serializes global settings writes, activates Agents on demand and coordinates shutdown.
+[`actor-host.ts`](server/actor-host.ts) provides durable mail, synchronous transactions, transient command serialization and activation tracking. An address pairs a kind with a stable logical ID. An actor's private state lives in its existing domain tables or in the active protocol session. [`family.ts`](server/family.ts) connects the actors to the panel, supplies the Agent factory, serializes global settings writes and coordinates shutdown.
 
 | Actor | Identity and state | Inputs and results |
 | --- | --- | --- |
@@ -43,12 +43,21 @@ Only work that must survive a restart enters this mailbox. Typing, RPC frames, v
 
 ## Ordering and effects
 
-- SQLite serializes writes on one connection. Ready messages are read in deadline and sequence order. Each Agent uses a finite inbox snapshot so continued traffic cannot starve queued lifecycle operations. The main timeline, all its Matrix threads and model checks share one execution slot. Other Agents can progress during inference.
+- SQLite serializes writes on one connection. Ready messages are read in deadline and sequence order. The host keeps one live instance per busy Agent ID until the last overlapping command or signal settles. The main timeline, all its Matrix threads and model checks share one execution slot. Other Agents can progress during inference.
+- Ordinary input acquires its position when the inbox commit succeeds, independently of the Gateway acknowledgement. Each queued command captures the last immediate inbox sequence for its Agent. Only adjacent waiting inbox wakeups of the same kind can merge. A wakeup reads through its captured sequence even if more mail arrives before execution. For example, if A runs while B, Stop and C arrive in order, B can finish before Stop. C stays queued until Start. The same limit applies when a scheduled check reviews incoming owner instructions before publishing.
 - Control inputs can reach an active Agent while a model runs. Completion must match the active token. Cancellation captures the turn at admission and matches its room and thread after validation. If the request is still being prepared, accepting its cancellation consumes both inbox messages atomically. A delayed cancel cannot interrupt a later turn. Typing clears before publication or the next turn.
 - Codex multiplexes independent native threads. Each request belongs to a specific process connection. The adapter discards responses from a retired connection, buffers early notifications until the turn ID is known and revokes per-turn capabilities on completion or cancellation. Only a current owner turn can authorize mutations. Scheduled turns have no application tools.
 - One clock checks due wakes every second. A task has at most one current wake or running lease. Paused Agents retain deadlines. A late fixed reminder is marked delayed after a minute. Daily tasks skip missed bursts. Timing and progress stay in [`ScheduleStore`](server/schedules.ts), independent of conversation history.
 - A claim checks the captured route, wake sequence, version and occurrence, then consumes the wake while recording a fresh run ID and stable transaction ID. A stale result cannot update a new lease. [Task result validation](server/task-execution.ts) checks progress, notification, completion evidence and continuation bounds. A valid result, its optional outbox row, and the next wake commit together.
 - One delivery loop per account processes outbox order. It retries on activation, fresh work and a shared 15-second sweep. A failed head delivery can delay later messages for that account. Fixed messages bypass model execution but still require a connected Matrix account, room validation and this delivery loop.
+
+## State ownership
+
+The Agent handles creation, configuration and runtime status. It commits a rejected input, its notice and any advisory warning together before Matrix acknowledges the event. Matrix owns live transport and delivery diagnostics per account. The panel and health endpoint read the same projection. A stopped Agent appears stopped. For a desired Agent, a disconnected transport takes precedence, followed by a runtime error, a pending delivery error and any advisory warning.
+
+A model completion can commit a reply during an outage without changing connectivity. Reconnection restores the underlying runtime and delivery diagnostics. Draining the outbox clears only the delivery error. No transition infers the source of an error from its text. If the Gateway exits during startup, the Agent checks whether initialization is still needed when it handles the recovery wake. A late start acknowledgement cannot replace a more recent sync failure.
+
+Task owns schedule changes and answers lease and delivery eligibility queries. Gmail sends scoped disconnect and reconnection commands. An identity change retires tasks, the grant and pending mail in one transaction. These local commands run synchronously inside the caller's transaction, so a failed update also rolls back the related wake and grant changes. Network calls stay outside the transaction.
 
 ## Identity and delivery
 

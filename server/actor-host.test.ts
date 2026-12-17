@@ -5,9 +5,79 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { ActorHost, transaction } from "./actor-host.js";
+import { ActorHost, SerialMailbox, transaction } from "./actor-host.js";
 
 type Mail = { counter: { add: number }; log: { value: number } };
+
+test("a command's immediate mail boundary excludes later arrivals and reused keys", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const host = new ActorHost<Mail>(db, () => 10);
+    host.send("counter", "a", "old", { add: 1 });
+    const end = host.lastSequence("counter", "a");
+    host.send("counter", "b", "other", { add: 2 });
+    host.sendAt("counter", "a", "future", { add: 3 }, 20);
+    assert.equal(host.lastSequence("counter", "a"), end);
+    assert.equal(host.lastSequence("counter", "empty"), 0);
+    host.send("counter", "a", "new", { add: 4 });
+    const snapshot = host.ready("counter", "a", -1, end);
+    assert.deepEqual(snapshot.map((mail) => mail.key), ["old"]);
+    host.receive(snapshot[0], () => true);
+    host.send("counter", "a", "old", { add: 5 });
+    assert.deepEqual(host.ready("counter", "a", -1, end), []);
+  } finally { db.close(); }
+});
+
+test("the host keeps one activation through overlapping signals and retires it after failure or drain", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const host = new ActorHost<Mail>(db);
+    const gate = Promise.withResolvers<void>();
+    let created = 0;
+    class Counter {
+      instance = ++created;
+      async receive(message: string) {
+        if (message === "signal") await gate.promise;
+        if (message === "fail") throw new Error("fixture failure");
+        return this.instance;
+      }
+    }
+    const actors = host.activations<string, Counter>(() => new Counter());
+    const signal = actors.send("a", "signal");
+    assert.equal(await actors.send("a", "next"), 1);
+    assert.equal(await actors.send("b", "other"), 2);
+    assert.equal(actors.get("b"), undefined);
+    await assert.rejects(actors.send("a", "fail"), /fixture failure/);
+    assert.equal(actors.get("a")?.instance, 1);
+    const draining = host.drain();
+    gate.resolve();
+    await draining;
+    assert.equal(await signal, 1);
+    assert.equal(actors.get("a"), undefined);
+    assert.equal(await actors.send("a", "fresh"), 3);
+    await assert.rejects(actors.send("b", "fail"), /fixture failure/);
+    assert.equal(actors.get("b"), undefined);
+  } finally { db.close(); }
+});
+
+test("serial mail coalesces adjacent waiting messages and continues after a failed command", async () => {
+  const seen: string[] = [];
+  const mailbox = new SerialMailbox<string>(async (message) => {
+    seen.push(message);
+    if (message === "fail") throw new Error("fixture failure");
+    return message;
+  }, (last, next) => last.startsWith("wake") && next.startsWith("wake") ? next : undefined);
+  const first = mailbox.send("wake1");
+  const second = mailbox.send("wake2");
+  assert.equal(mailbox.send("wake3"), second);
+  const failure = assert.rejects(mailbox.send("fail"), /fixture failure/);
+  const last = mailbox.send("wake4");
+  assert.equal(mailbox.current, first);
+  assert.equal(mailbox.waiting((m) => m.startsWith("wake")), "wake3");
+  assert.deepEqual(await Promise.all([first, second, failure, last]), ["wake1", "wake3", undefined, "wake4"]);
+  assert.deepEqual(seen, ["wake1", "wake3", "fail", "wake4"]);
+  assert.equal(mailbox.current, undefined);
+});
 
 test("actors receive isolated snapshots in order, reject duplicate keys and ignore retired deliveries", () => {
   const db = new DatabaseSync(":memory:");

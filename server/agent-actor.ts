@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { effect, type Outcome } from "./actor-host.js";
+import { effect, SerialMailbox, type Outcome } from "./actor-host.js";
 import { applicationTools, familyToolInstructions } from "./app-tools.js";
 import { cancelRequest, threadContext, threadReply, type Route, type ThreadReply } from "./conversation.js";
 import { documentPrompt } from "./documents.js";
@@ -11,8 +11,8 @@ import { checkGmail, gmailLookup } from "./gmail-messages.js";
 import { notice, replyPayloads } from "./reply.js";
 import type { RuntimeAgent, RuntimeReply } from "./runtime.js";
 import type { DueTask } from "./schedules.js";
-import type { Agent, Incoming } from "./store.js";
-import type { TaskRun } from "./task-actor.js";
+import type { Agent, Incoming, Settings } from "./store.js";
+import type { GmailResult, TaskRun } from "./task-actor.js";
 import { taskPrompt } from "./task-execution.js";
 import { AppError, image, matrixId, password, required } from "./validation.js";
 
@@ -22,11 +22,11 @@ type AgentCommand =
   | { type: "check"; job: DueTask }
   | { type: "restore" | "refresh" }
   | { type: "lifecycle"; op: Lifecycle; version: unknown }
-  | { type: "edit"; body: Record<string, unknown> }
+  | { type: "create" | "edit"; body: Record<string, unknown> }
   | { type: "delete"; version: unknown }
   | { type: "send"; body: Record<string, unknown> };
 
-type Request = { command: AgentCommand; done: PromiseWithResolvers<unknown> };
+type QueuedCommand = AgentCommand & { through: number };
 type Turn = {
   token: string;
   route: Route;
@@ -34,6 +34,7 @@ type Turn = {
   thread?: ThreadReply;
   initialContext?: string;
   task?: TaskRun;
+  gmailResult?: GmailResult;
   pending?: Incoming["mail"];
   attachment?: boolean;
   gmailBinding?: string;
@@ -41,19 +42,22 @@ type Turn = {
   stopping?: Promise<void>;
 };
 type Cancel = { type: "cancel"; token?: string; item: Incoming };
-export type AgentMessage = AgentCommand | Cancel;
+type Rejected = { type: "rejected"; room: string; event: string; thread?: ThreadReply; reason: string };
+export type AgentMessage = AgentCommand | Cancel | Rejected | { type: "fault"; message: string };
 type Signal =
   | { type: "shutdown" }
   | { type: "settled"; token: string; outcome: Outcome<RuntimeReply> };
 
 /** One active model slot across main, threads and checks. Dormant Agents only have SQLite rows. */
 export class AgentActor {
-  private readonly requests: Request[] = [];
+  private readonly commands = new SerialMailbox<QueuedCommand>(
+    (command) => this.handle(command),
+    (last, next) => last.type === "inbox" && next.type === "inbox" && last.fresh === next.fresh ? next : undefined,
+  );
   private turn?: Turn;
   constructor(readonly id: string, private family: FamilyAgents) {}
 
   get token() { return this.turn?.token; }
-  get idle() { return !this.requests.length; }
   private get store() { return this.family.store; }
 
   /** Cancellation and correlated results enter immediately. Configuration only changes between turns. */
@@ -62,6 +66,11 @@ export class AgentActor {
       case "shutdown":
         this.turn?.controller.abort();
         return Promise.resolve();
+      case "fault":
+        this.store.runtimeStatus(this.id, "Error", message.message);
+        return Promise.resolve();
+      case "rejected":
+        return Promise.resolve(this.reject(message));
       case "cancel":
         return this.cancel(message);
       case "settled":
@@ -69,41 +78,39 @@ export class AgentActor {
         return this.finish(this.turn, message.outcome);
     }
 
-    // Coalesce wakeups. The authoritative requests and their order are already durable.
-    if (message.type === "inbox") {
-      const last = this.requests.at(-1);
-      if (this.requests.length > 1 && last?.command.type === "inbox" && last.command.fresh === message.fresh)
-        return last.done.promise;
-    }
-    const done = Promise.withResolvers<unknown>();
-    this.requests.push({ command: message, done });
-    if (this.requests.length === 1) this.advance();
-    return done.promise;
+    const command = "body" in message ? structuredClone(message) : message;
+    return this.commands.send({ ...command, through: this.store.host.lastSequence("agent", this.id) });
   }
 
-  private advance() {
-    const request = this.requests[0];
-    if (!request) return;
-    void effect(() => this.handle(request.command), (answer) => {
-      this.requests.shift();
-      if (answer.type === "completed") request.done.resolve(answer.result);
-      else request.done.reject(answer.error);
-      this.advance();
-    });
-  }
-
-  private async handle(command: AgentCommand) {
+  private async handle(command: QueuedCommand) {
     const { family, id, store } = this;
     if (family.closing) return;
     switch (command.type) {
-      case "inbox":
-        if (family.paused || !store.agent(id).desired) return;
-        if (await family.matrix.flush(id)) await this.inbox(command.fresh);
+      case "inbox": {
+        if (family.paused || !family.matrix.connected(id)) return;
+        const agent = store.agent(id);
+        if (!agent.desired) return;
+        // A Gateway exit can interrupt first start. Recheck after earlier commands have settled.
+        if (agent.status === "Stopped") await this.initializeRuntime(agent, store.settings());
+        if (await family.matrix.flush(id)) await this.inbox(store.host.ready("agent", id, -1, command.through), command.fresh);
         return;
+      }
       case "check": return this.check(command.job);
       case "restore": case "refresh":
         if (store.agent(id).desired) await this.start(command.type === "refresh");
         return;
+      case "create": {
+        const { body } = command;
+        const owner = store.person(required(body.person_id, "Person"));
+        const { mxid, name, avatar, instructions } = agentFields(body, owner.matrix_id);
+        const secret = password(body.password);
+        store.transaction(() => {
+          store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,avatar,instructions) VALUES(?,?,?,?,?,?)")
+            .run(id, owner.id, mxid, name, avatar, instructions);
+          store.setPassword(id, secret);
+        });
+        return this.start();
+      }
       case "edit": return this.edit(command.body);
       case "lifecycle": {
         store.checkVersion(id, command.version);
@@ -117,7 +124,7 @@ export class AgentActor {
         store.checkVersion(id, command.version);
         await family.disconnect(id);
         store.transaction(() => {
-          store.isolate(id);
+          family.isolate(id);
           store.db.prepare("DELETE FROM agents WHERE id=?").run(id);
         });
         family.gmail.retire(id);
@@ -144,7 +151,7 @@ export class AgentActor {
         store.db.prepare("UPDATE agents SET matrix_id=?,display_name=?,avatar=?,instructions=?,version=version+1 WHERE id=?")
           .run(fields.mxid, fields.name, fields.avatar, fields.instructions, id);
         if (secret) store.setPassword(id, secret);
-        if (changed) store.isolate(id);
+        if (changed) family.isolate(id);
       });
     } catch (error) {
       if (changed && old.desired && !family.paused) await this.start();
@@ -164,18 +171,35 @@ export class AgentActor {
     const agent = store.agent(id), settings = store.settings();
     try {
       if (!settings.homeserver) throw new Error("Configure Matrix Server in Settings first.");
-      if (!refresh || !family.matrix.connected(id)) await family.matrix.connect(agent);
-      let runtimeError: string | undefined;
-      try {
-        if (!settings.model) throw new Error("Configure a default model in Settings first.");
-        await family.codex.initializeAgent({ id, instructions: agent.instructions }, settings);
-      } catch (error) { runtimeError = family.error(error); }
-      const interrupted = store.db.prepare("SELECT 1 FROM inbox WHERE agent_id=? AND state='interrupted' LIMIT 1").get(id);
-      store.status(id, runtimeError ? "Error" : "Running", runtimeError ??
-        (interrupted ? "A previous reply was interrupted. Send a new message to continue." : null));
-      if (!family.paused && await family.matrix.flush(id) && !runtimeError && store.host.ready("agent", id, 1).length)
-        void family.send(id, { type: "inbox" }).catch((error) => store.status(id, "Error", family.error(error)));
-    } catch (error) { store.status(id, "Error", family.error(error)); }
+      if ((!refresh || !family.matrix.connected(id)) && !await family.matrix.connect(agent)) return;
+      const initialized = await this.initializeRuntime(agent, settings);
+      if (!family.paused && await family.matrix.flush(id) && initialized && store.host.ready("agent", id, 1).length)
+        void family.send(id, { type: "inbox" }).catch((error) => store.runtimeStatus(id, "Error", family.error(error)));
+    } catch (error) { store.runtimeStatus(id, "Error", family.error(error)); }
+  }
+
+  private async initializeRuntime(agent: Agent, settings: Settings) {
+    const { id, family, store } = this;
+    try {
+      if (!settings.model) throw new Error("Configure a default model in Settings first.");
+      await family.codex.initializeAgent({ id, instructions: agent.instructions }, settings);
+    } catch (error) {
+      store.runtimeStatus(id, "Error", family.error(error));
+      return false;
+    }
+    const interrupted = store.db.prepare("SELECT 1 FROM inbox WHERE agent_id=? AND state='interrupted' LIMIT 1").get(id);
+    store.runtimeStatus(id, "Running", interrupted ? "A previous reply was interrupted. Send a new message to continue." : null);
+    return true;
+  }
+
+  private reject({ room, event, thread, reason }: Rejected) {
+    const { id, store } = this;
+    return store.transaction(() => {
+      if (!store.enqueue(id, event, room, { body: "", rejected: reason }, "rejected")) return false;
+      notice(store, id, room, event + ":rejected", `I couldn't process this attachment: ${reason}`, thread);
+      store.db.prepare("UPDATE agents SET error=? WHERE id=? AND error IS NULL").run(reason, id);
+      return true;
+    });
   }
 
   private async cancel({ item, token }: Cancel) {
@@ -196,14 +220,13 @@ export class AgentActor {
       turn.pending = undefined;
       turn.controller.abort();
       turn.stopping = family.codex.stopAgent(id).catch(() => {});
-      await this.requests[0]?.done.promise;
+      await this.commands.current;
     } else await family.matrix.flush(id);
   }
 
-  private async inbox(fresh = false) {
+  private async inbox(snapshot: Incoming["mail"][], fresh = false) {
     const { family, id, store } = this;
-    // A finite snapshot lets queued lifecycle commands take their turn under sustained input.
-    for (const mail of store.host.ready("agent", id)) {
+    for (const mail of snapshot) {
       if (family.paused) return;
       const agent = store.agent(id);
       if (!agent.desired || (agent.status !== "Running" && !(fresh && agent.status === "Error"))) return;
@@ -216,7 +239,7 @@ export class AgentActor {
       }
       try { await family.matrix.validate(route); }
       catch (error) {
-        if (family.matrix.connected(id)) store.status(id, "Error", family.error(error));
+        if (family.matrix.connected(id)) store.runtimeStatus(id, "Error", family.error(error));
         return;
       }
       if (family.paused || !family.matrix.connected(id) || !store.current(route)) return;
@@ -275,20 +298,20 @@ export class AgentActor {
     this.turn = turn;
     return effect(async () => {
       if (!store.settings().model) throw new AppError(400, "Configure a default model in Settings first.");
-      const job = turn.task?.claim.schedule;
+      const task = turn.task, job = task?.claim.schedule;
       if (job?.source === "web") family.requireWebSearch();
       let mail;
-      if (job?.gmail) {
+      if (task && job?.gmail) {
         const read = family.gmail.reader(turn.route, job.gmail.binding, signal);
         const batch = await checkGmail(read, job, store.now());
         signal.throwIfAborted();
         await family.matrix.validate(turn.route);
         signal.throwIfAborted();
         if (family.paused || store.gmailBinding(turn.route) !== job.gmail.binding ||
-            store.schedules.get(job, job.id)?.active_run !== turn.token)
+            !family.tasks.receive({ type: "active", claim: task.claim }))
           throw new Error("The Gmail check is no longer active.");
         mail = batch.mail;
-        turn.task!.gmail = { checkpoint: batch.checkpoint, empty: !mail.length };
+        turn.gmailResult = { checkpoint: batch.checkpoint, empty: !mail.length };
         if (!mail.length) return { text: "", images: [] };
       }
       const clear = family.matrix.typing(turn.route, signal);
@@ -320,13 +343,16 @@ export class AgentActor {
       try {
         if (aborted || family.paused) throw new Error("The check was interrupted. Ask to reschedule the task.");
         await family.matrix.validate(route);
-        if (store.host.ready("agent", id).some(({ message }) => message.room_id === route.room_id)) {
-          await this.inbox(true);
+        // Early owner review must respect an already queued lifecycle or configuration change.
+        const barrier = this.commands.waiting((command) => command.type !== "inbox" && command.type !== "check");
+        const snapshot = store.host.ready("agent", id, -1, barrier?.through);
+        if (snapshot.some(({ message }) => message.room_id === route.room_id)) {
+          await this.inbox(snapshot, true);
           await family.matrix.validate(route);
         }
         if (outcome.type === "failed") throw outcome.error;
         if (family.paused || !store.current(route)) throw new Error("The task's routing changed.");
-        family.tasks.receive({ type: "completed", task, reply: outcome.result });
+        family.tasks.receive({ type: "completed", task, reply: outcome.result, gmail: turn.gmailResult });
       } catch (error) {
         family.tasks.receive({ type: "failed", task, message: family.error(error).slice(0, 800), notify: !family.paused && store.current(route) });
       }
@@ -343,7 +369,7 @@ export class AgentActor {
           for (const payload of payloads) store.addOutbox(id, route.room_id,
             { ...payload, ...thread, ...(turn.gmailBinding && { gmail_binding: turn.gmailBinding }) });
           store.finish(id, event, "done");
-          store.status(id, "Running");
+          store.runtimeStatus(id, "Running");
         });
       } catch (error) {
         const message = family.error(error);
@@ -351,7 +377,7 @@ export class AgentActor {
           if (turn.pending && !store.claim(turn.pending)) return;
           store.finish(id, event, family.closing && !turn.stopping ? "interrupted" : "failed");
           if (!family.closing) notice(store, id, route.room_id, `${event}:failed`, message, thread);
-          if (!aborted) store.status(id, "Error", message);
+          if (!aborted) store.runtimeStatus(id, "Error", message);
         });
       }
     }
@@ -396,7 +422,7 @@ export class AgentActor {
   }
 }
 
-export function agentFields(body: Record<string, unknown>, owner: string, old?: Agent) {
+function agentFields(body: Record<string, unknown>, owner: string, old?: Agent) {
   const mxid = matrixId(body.matrix_id), name = required(body.display_name, "Display Name", 255);
   if (mxid === owner) throw new AppError(400, "Agent and owner must have different Matrix accounts.");
   const avatar = body.avatar === undefined ? old?.avatar ?? null : JSON.stringify(image(body.avatar));

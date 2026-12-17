@@ -8,10 +8,10 @@ import { AppError } from "./validation.js";
 import { readTaskResult } from "./task-execution.js";
 
 export type ScheduledDelivery = ScheduleScope & { id: string; version?: number };
-export type TaskRun = {
+export type TaskRun = Readonly<{
   claim: ScheduleClaim; thread?: ThreadReply; initialContext?: string;
-  gmail?: { checkpoint: GmailCheckpoint; empty: boolean };
-};
+}>;
+export type GmailResult = { checkpoint: GmailCheckpoint; empty: boolean };
 type OwnerCommand = { scope: ScheduleScope } & (
   | { type: "create"; input: TaskInput; request: ScheduleRequest }
   | { type: "list" }
@@ -20,10 +20,17 @@ type OwnerCommand = { scope: ScheduleScope } & (
 );
 type Receipt = ReturnType<typeof scheduleReceipt> & { saved?: boolean; cancelled?: boolean };
 type Wake = { type: "wake"; job: DueTask };
+export type GmailLifecycle =
+  | { type: "gmailDisconnected"; agentId: string; binding: string }
+  | { type: "gmailReconnected"; agentId: string; previous: string; binding: string };
+type Lifecycle = GmailLifecycle | { type: "retireAgent"; agentId: string };
+type Query =
+  | { type: "active"; claim: ScheduleClaim }
+  | { type: "deliverable"; task: ScheduledDelivery; route: ScheduleScope };
 type Outcome =
   | { type: "ineligible"; job: DueTask }
   | { type: "retry"; task: TaskRun }
-  | { type: "completed"; task: TaskRun; reply?: RuntimeReply }
+  | { type: "completed"; task: TaskRun; reply?: RuntimeReply; gmail?: GmailResult }
   | { type: "failed"; task: TaskRun; message: string; notify: boolean };
 
 /** One logical actor per task ID. Only the schedule and occurrence rows survive between messages. */
@@ -69,13 +76,25 @@ export class TaskActor {
 
   receive(message: OwnerCommand, requireWeb?: () => void): Receipt | Receipt[];
   receive(message: Wake): TaskRun | undefined;
-  receive(message: Outcome): boolean;
-  receive(message: OwnerCommand | Wake | Outcome, requireWeb?: () => void): Receipt | Receipt[] | TaskRun | undefined | boolean {
+  receive(message: Lifecycle): void;
+  receive(message: Outcome | Query): boolean;
+  receive(message: OwnerCommand | Wake | Outcome | Lifecycle | Query, requireWeb?: () => void):
+    Receipt | Receipt[] | TaskRun | boolean | void {
     if ("scope" in message && !this.store.current(message.scope)) {
       if (message.type === "list") return [];
       throw new AppError(404, "That task was not found in this conversation.");
     }
     switch (message.type) {
+      case "retireAgent": return void this.schedules.cancelAgent(message.agentId);
+      case "gmailDisconnected": return void this.schedules.cancelAgent(message.agentId, message.binding);
+      case "gmailReconnected": return this.schedules.reconnectGmail(message.agentId, message.previous, message.binding);
+      case "active": return this.store.current(message.claim.schedule) && this.schedules.isLeased(message.claim);
+      case "deliverable": {
+        const { task, route } = message;
+        if (task.agent_id !== route.agent_id || task.room_id !== route.room_id || !this.store.current(task)) return false;
+        const current = this.schedules.get(task, task.id);
+        return !!current && current.state !== "cancelled" && current.version === (task.version ?? 1);
+      }
       case "list": return this.schedules.list(message.scope).map(scheduleReceipt);
       case "create": {
         const saved = this.schedules.create(message.scope, message.input, message.request, requireWeb);
@@ -104,9 +123,7 @@ export class TaskActor {
       const claim = this.schedules.claim(job.id, job, job.version, job.wake);
       if (!claim) return;
       // Resolve the original owner event, even if a later edit came from another thread.
-      const source = this.store.db.prepare(`SELECT json_extract(payload, '$.thread_root_id') AS root,
-        json_extract(payload, '$.thread_root_body') AS body FROM inbox WHERE agent_id=? AND room_id=? AND event_id=?`)
-        .get(job.agent_id, job.room_id, claim.source_event_id);
+      const source = this.store.threadSource(job, claim.source_event_id);
       const thread = threadReply(typeof source?.root === "string" ? source.root : undefined, claim.source_event_id);
       return { claim, thread, initialContext: thread ? threadContext(source?.body) : undefined };
     });
@@ -119,7 +136,7 @@ export class TaskActor {
     const enqueue = (txn: string, text: string) => this.store.addOutbox(agent_id, room_id,
       { text, markdown: action !== "message", ...thread, schedule_scope, ...(binding && { gmail_binding: binding }) }, `${txn}-0`);
     if (message.type === "completed") {
-      const gmail = message.task.gmail;
+      const gmail = message.gmail;
       const result = gmail?.empty ? { status: "done" as const, message: null, progress: null, next_check: null }
         : message.reply && readTaskResult(claim.schedule, message.reply);
       return this.schedules.complete(claim, enqueue, result, gmail?.checkpoint);

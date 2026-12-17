@@ -1,6 +1,19 @@
 # Validation records
 
-See [read-only Gmail verification](#read-only-gmail-verification) and [actor host verification](#actor-host-verification) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+See [actor ordering and recovery](#actor-ordering-and-recovery) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+
+## Actor ordering and recovery
+
+Verified locally on 17 December 2026 UTC against the implementation based on `9e23b0a`.
+
+- A clean npm install, TypeScript checks including tests, the production build and all 236 Node tests passed without skips. Rust formatting, Clippy with warnings denied, all 30 Gateway tests and the locked release build passed.
+- [Host tests](server/actor-host.test.ts) cover sequence limits, key reuse, overlapping commands and signals, activation retirement and recovery after a rejected command. [Owner input](server/family-feedback.test.ts) and [scheduled checks](server/family-schedules.test.ts) cover a queued Stop, delayed spool acknowledgement, rejected input rollback and recovery during initial connection or runtime startup.
+- [Agent tests](server/family.test.ts) check health during a model turn, late start acknowledgements, overlapping failures with identical diagnostics and delivery with the original transaction ID. [Gmail tests](server/gmail.test.ts) verify that a failed task retirement rolls back the grant, pending wake and active lease together.
+- A local concurrency check used the compiled host, SQLite and simulated peers. It submitted 1,024 distinct owner requests and 112 duplicates to 16 Agents, delayed some acknowledgements and queued Stop at a different position for each Agent. All 16 progressed concurrently. Each Agent ran one turn at a time, observed its Stop position and delivered each reply once in order after resuming. Both mailboxes drained.
+- An isolated loopback network ran Synapse 1.167.0, two synthetic accounts, the Rust Gateway and probe, the compiled application, Codex CLI 0.177.3 and its matching Code Mode host. With A running, B and C entered the inbox before Stop and D entered after it. A, B and C finished in order. The service reopened the same data directory and processed D only after Start. The Matrix device stayed the same. Terminating the test Gateway during a fifth turn left the Agent offline with a queued reply. Recovery delivered that reply once without repeating inference.
+- Two `npm start` runs on one private test directory verified readiness, the panel, the source archive, file permissions, child process identity, graceful shutdown, lock release and SQLite integrity at schema version 2.
+
+A local Responses peer supplied scripted replies. Google access was simulated. These checks used no personal accounts, external homeserver, remote inference or production deployment.
 
 ## Read-only Gmail verification
 

@@ -9,7 +9,6 @@ import { CodexClient } from "./codex-client.js";
 import { CodexActor, type ChatGptAuthentication } from "./codex-actor.js";
 import { taskResultSchema } from "./task-execution.js";
 import { FamilyAgents } from "./family.js";
-import { Gmail } from "./gmail.js";
 import { Store } from "./store.js";
 import type { RuntimeTools } from "./runtime.js";
 
@@ -195,7 +194,7 @@ test("native application tools upgrade existing history, rotate run capabilities
         return { is_direct: true, encrypted: true, members };
       },
     });
-    const gmail = new Gmail(store, async (request) => {
+    const gmail: typeof fetch = async (request) => {
       const url = new URL(String(request));
       if (url.pathname === "/token") return Response.json({ token_type: "Bearer", access_token: "fixture-access", expires_in: 3600 });
       if (url.pathname.endsWith("/messages")) return Response.json({ messages: [{ id: "receipt" }] });
@@ -204,8 +203,9 @@ test("native application tools upgrade existing history, rotate run capabilities
         payload: { mimeType: "text/plain", headers: [{ name: "Subject", value: "Booking" }],
           body: { data: Buffer.from("Private receipt body").toString("base64url") } },
       });
-    });
+    };
     family = new FamilyAgents(store, gateway as any, runtime, gmail);
+    gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
     const send = (event_id: string, body: string, thread_root_id?: string) => family!.matrix.receive({
       agent_id: "a", sender: owner.matrix_id, room_id: scope.room_id, event_id, body, thread_root_id, is_direct: true, members,
     });

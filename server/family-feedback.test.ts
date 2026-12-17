@@ -40,6 +40,7 @@ function fixture() {
     },
   });
   const family = new FamilyAgents(store, gateway as any, adapter as any);
+  gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
   const event = (event_id = "$one", body = "Please help") => ({
     agent_id: "a", event_id, room_id: "!dm:example.org", sender: owner.matrix_id, body,
     is_direct: true, members: [owner.matrix_id, "@bot:example.org"],
@@ -418,6 +419,25 @@ test("an invalid attachment sends one owner-visible rejection while duplicate ev
   } finally { await f.close(); }
 });
 
+test("a rejected input commits its notice before acknowledgement and preserves a runtime failure", async () => {
+  const f = fixture();
+  try {
+    const bad = { ...f.event("$bad"), rejected: "Unsupported document.", thread_root_id: "$thread" };
+    f.store.runtimeStatus("a", "Error", "Session unavailable.");
+    f.store.db.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'storage failed'); END");
+    await assert.rejects(f.family.matrix.receive(bad), /storage failed/);
+    assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$bad'").get(), undefined);
+    assert.equal(f.gateway.calls.length, 0);
+    f.store.db.exec("DROP TRIGGER fail_notice");
+    await f.family.matrix.receive(bad);
+    assert.equal(f.store.agent("a").error, "Session unavailable.");
+    assert.equal(f.gateway.calls.filter(({ op }) => op === "ack_event").length, 1);
+    const notice = f.gateway.calls.find(({ op }) => op === "send_message")!;
+    assert.equal(notice.args.thread_root_id, "$thread");
+    assert.equal(notice.args.reply_to_event_id, "$bad");
+  } finally { await f.close(); }
+});
+
 test("Matrix cancel interrupts an active reply and rejects files that arrive after cancellation", async () => {
   const f = fixture(), finish = deferred<RuntimeReply>(), stopped = deferred<RuntimeReply>();
   f.adapter.run = async () => { f.calls.runs++; return Promise.race([finish.promise, stopped.promise]); };
@@ -681,6 +701,57 @@ test("a queued stop takes effect before later owner work and start resumes the d
     await f.store.host.drain();
     assert.deepEqual(runs, ["First", "Second"]);
   } finally { gate.resolve(); await f.close(); }
+});
+
+test("coalesced inbox wakeups cannot take later mail across a queued stop", { timeout: 5000 }, async () => {
+  const f = fixture(), gate = deferred<void>(), started = deferred<void>();
+  const runs: string[] = [];
+  f.adapter.run = async (_, __, text) => {
+    runs.push(text);
+    started.resolve();
+    await gate.promise;
+    return { text, images: [] };
+  };
+  const first = f.family.matrix.receive(f.event("$a", "A"));
+  try {
+    await started.promise;
+    const earlier = ["B", "C"].map((text) => f.family.matrix.receive(f.event("$" + text, text)));
+    await settle();
+    const stop = f.family.lifecycle("a", "stop", 1);
+    const later = ["D", "E"].map((text) => f.family.matrix.receive(f.event("$" + text, text)));
+    await settle();
+    gate.resolve();
+    await Promise.all([first, ...earlier, stop, ...later]);
+    assert.deepEqual(runs, ["A", "B", "C"]);
+    assert.deepEqual(f.store.pending("a").map((item) => item.event_id), ["$D", "$E"]);
+    await f.family.lifecycle("a", "start", 2);
+    await f.store.host.drain();
+    assert.deepEqual(runs, ["A", "B", "C", "D", "E"]);
+    assert.equal(f.store.pending("a").length, 0);
+  } finally { gate.resolve(); await f.close(); }
+});
+
+test("a slow spool acknowledgement cannot move an admitted request behind Stop", { timeout: 5000 }, async () => {
+  const f = fixture(), ack = deferred<void>(), requested = deferred<void>();
+  const request = f.gateway.request.bind(f.gateway);
+  f.gateway.request = async (op, args) => {
+    if (op === "ack_event") {
+      requested.resolve();
+      await ack.promise;
+    }
+    return request(op, args);
+  };
+  const receiving = f.family.matrix.receive(f.event());
+  try {
+    await requested.promise;
+    const stop = f.family.lifecycle("a", "stop", 1);
+    ack.resolve();
+    await Promise.all([receiving, stop]);
+    assert.equal(f.calls.runs, 1);
+    assert.equal(f.store.pending("a").length, 0);
+    assert.deepEqual(f.gateway.calls.filter(({ op }) => ["send_message", "stop"].includes(op)).map(({ op }) => op),
+      ["send_message", "stop"]);
+  } finally { ack.resolve(); await f.close(); }
 });
 
 test("a failed attachment insert rolls back the text, attachment and mailbox before reporting the failure", async () => {

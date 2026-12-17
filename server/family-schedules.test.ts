@@ -62,9 +62,10 @@ function fixture(existing?: { dir: string; now: { value: number } }) {
     store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('a',?,'@bot:example.org','Assistant','Running')").run(person.id);
     store.setPassword("a", "fixture-password");
     store.saveSettings({ ...store.settings(), homeserver: "https://matrix.example.org", model: "fixture-model" });
-  } else store.status("a", "Running");
+  } else store.runtimeStatus("a", "Running");
   const runtime = new ScheduledRuntime(), gateway = new ScheduledGateway();
   const family = new FamilyAgents(store, gateway as any, runtime as any);
+  gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
   const scope: ScheduleScope = {
     agent_id: "a", room_id: "!dm:example.org", homeserver: "https://matrix.example.org",
     agent_matrix_id: "@bot:example.org", owner_matrix_id: "@owner:example.org",
@@ -183,7 +184,7 @@ test("stopped Agents pause reminders, while a connected Agent with a model error
     assert.equal(f.gateway.sent().length, 0);
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "pending");
     await f.family.lifecycle("a", "start", f.store.agent("a").version);
-    f.store.status("a", "Error", "The model is unavailable, but Matrix is connected.");
+    f.store.runtimeStatus("a", "Error", "The model is unavailable, but Matrix is connected.");
     await f.family.pollScheduled();
     assert.equal(f.gateway.sent().length, 1);
     assert.match(f.gateway.sent()[0].args.text, /Delayed reminder/);
@@ -797,6 +798,58 @@ test("startup can deliver a fixed reminder while Codex and the Agent session are
   } finally { gate.resolve(); await f.close(); }
 });
 
+test("Gateway recovery during first start initializes the runtime and drains pending input once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const f = fixture(), request = f.gateway.request.bind(f.gateway);
+  let starts = 0, initialized = 0;
+  f.store.runtimeStatus("a", "Stopped");
+  f.gateway.emit("event", { event: "status", agent_id: "a", status: "stopped" });
+  f.gateway.start = async () => { f.gateway.ready = true; };
+  f.gateway.request = async (op, args) => {
+    if (op === "start" && ++starts === 1) {
+      f.gateway.ready = false;
+      f.gateway.emit("crash");
+      throw new Error("Gateway exited during start.");
+    }
+    return request(op, args);
+  };
+  f.runtime.initializeAgent = async () => { initialized++; };
+  try {
+    await f.family.matrix.receive(ownerMessage(f, 1, "Still waiting"));
+    await f.family.init();
+    await f.store.host.drain();
+    assert.equal(f.store.agent("a").status, "Stopped");
+    assert.equal(initialized, 0);
+    assert.equal(f.store.host.ready("agent", "a").length, 1);
+    t.mock.timers.tick(1000);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await f.store.host.drain();
+    assert.equal(starts, 2);
+    assert.equal(initialized, 1);
+    assert.equal(f.store.agent("a").status, "Running");
+    assert.deepEqual(f.runtime.runs.map(({ text }) => text), ["Still waiting"]);
+    assert.equal(f.gateway.sent().length, 1);
+    assert.deepEqual(f.store.host.ready("agent", "a"), []);
+  } finally { await f.close(); }
+});
+
+test("a sync recovery during runtime startup cannot start the same Agent twice", async () => {
+  const f = fixture(), started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  f.store.runtimeStatus("a", "Stopped");
+  let initialized = 0;
+  f.runtime.initializeAgent = async () => { initialized++; started.resolve(); await finish.promise; };
+  try {
+    await f.family.init();
+    await started.promise;
+    for (const status of ["reconnecting", "running"])
+      f.gateway.emit("event", { event: "status", agent_id: "a", status });
+    finish.resolve();
+    await f.store.host.drain();
+    assert.equal(f.store.agent("a").status, "Running");
+    assert.equal(initialized, 1);
+  } finally { finish.resolve(); await f.close(); }
+});
+
 test("Gateway recovery after a failed restart leaves a busy Agent and its runtime error alone", { timeout: 5000 }, async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
   const f = fixture(), started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
@@ -816,7 +869,7 @@ test("Gateway recovery after a failed restart leaves a busy Agent and its runtim
   try {
     await started.promise;
     const warning = "A previous reply was interrupted.";
-    f.store.status("a", "Running", warning);
+    f.store.runtimeStatus("a", "Running", warning);
     f.gateway.ready = false;
     f.gateway.emit("crash");
     await tick(1000);
@@ -878,6 +931,32 @@ test("a room read failure keeps a model wake pending until a verified routing de
     assert.equal(f.runtime.runs.length, 0);
     assert.equal(f.gateway.sent().length, 0);
   } finally { await f.close(); }
+});
+
+test("a check finishing with Stop queued cannot run owner input admitted after Stop", { timeout: 5000 }, async () => {
+  const f = fixture(), entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const task = f.briefing();
+  f.now.value = task.next_run;
+  f.runtime.onRun = async (agent) => {
+    if (!agent.taskSource) return { text: "Owner reply", images: [] };
+    entered.resolve();
+    await finish.promise;
+    return taskReply({ status: "done", message: "Checked" }, true);
+  };
+  const check = f.family.pollScheduled();
+  try {
+    await entered.promise;
+    const stop = f.family.lifecycle("a", "stop", 1);
+    const later = f.family.matrix.receive(ownerMessage(f, 3, "After Stop"));
+    finish.resolve();
+    await Promise.all([check, stop, later]);
+    assert.equal(f.runtime.runs.length, 1);
+    assert.deepEqual(f.store.pending("a").map((item) => item.event_id), ["$owner-3"]);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["Checked"]);
+    await f.family.lifecycle("a", "start", 2);
+    await f.store.host.drain();
+    assert.equal(f.runtime.runs[1].text, "After Stop");
+  } finally { finish.resolve(); await check; await f.close(); }
 });
 
 test("an owner cancellation admitted during final eligibility validation suppresses publication", async () => {

@@ -108,7 +108,7 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
   }
 });
 
-function fixture() {
+function fixture(connected = true) {
   const dir = mkdtempSync(join(tmpdir(), "family-lifecycle-")),
     store = new Store(dir),
     gateway = new FakeGateway();
@@ -142,6 +142,7 @@ function fixture() {
     close: async () => {},
   };
   const family = new FamilyAgents(store, gateway as any, codex as any);
+  if (connected) gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
   const event = {
     event: "message" as const,
     agent_id: "a",
@@ -166,6 +167,44 @@ function fixture() {
     },
   };
 }
+
+test("runtime readiness alone cannot mark a Matrix account connected", async () => {
+  const f = fixture(false);
+  try {
+    assert.equal(f.family.matrix.connected("a"), false);
+    assert.equal(f.store.agent("a").status, "Stopped");
+    await f.family.matrix.receive(f.event);
+    assert.equal(f.calls.runs, 0);
+    assert.equal(f.store.pending("a").length, 1);
+    await f.family.restore();
+    await f.store.host.drain();
+    assert.equal(f.family.matrix.connected("a"), true);
+    assert.equal(f.store.agent("a").status, "Running");
+    assert.equal(f.calls.runs, 1);
+  } finally { await f.close(); }
+});
+
+test("Agent creation snapshots panel input and commits credentials before activation", async () => {
+  const f = fixture();
+  const body = { person_id: f.store.people()[0].id, matrix_id: "@new:example.org", display_name: "New",
+    instructions: "Original", password: "fixture-secret" };
+  try {
+    f.store.db.exec("CREATE TRIGGER fail_credentials BEFORE INSERT ON credentials BEGIN SELECT RAISE(ABORT, 'storage failed'); END");
+    await assert.rejects(f.family.create(body), /storage failed/);
+    assert.equal(f.store.agents().length, 1);
+    assert.equal(f.gateway.calls.length, 0);
+    f.store.db.exec("DROP TRIGGER fail_credentials");
+    const pending = f.family.create(body);
+    body.instructions = "Changed";
+    body.password = "Different";
+    const agent = await pending;
+    assert.equal(agent.instructions, "Original");
+    assert.equal(f.store.password(agent.id), "fixture-secret");
+    assert.equal(agent.status, "Running");
+    assert.equal(f.gateway.calls.find(({ op }) => op === "start")?.args.password, "fixture-secret");
+    assert.doesNotMatch(JSON.stringify(agent), /fixture-secret|password/);
+  } finally { await f.close(); }
+});
 
 test("rejected attachments are acknowledged and a fresh message can continue after a model error", async () => {
   const f = fixture();
@@ -342,6 +381,85 @@ test("a disconnect during owner validation keeps unclaimed input in order, inclu
   }
 });
 
+for (const [status, expected] of [["reconnecting", "Stopped"], ["error", "Error"]]) {
+  test(`a model finishing during Matrix ${status} preserves transport health and queues its reply`, { timeout: 5000 }, async () => {
+    const f = fixture(), entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+    const app = createApp(f.family);
+    const health = async () => (await (await app.request("/api/health")).json()).agents[0];
+    f.codex.run = async () => {
+      f.calls.runs++;
+      entered.resolve();
+      await finish.promise;
+      return { text: "Saved reply", images: [] };
+    };
+    const active = f.family.matrix.receive(f.event);
+    try {
+      await entered.promise;
+      f.gateway.emit("event", { event: "status", agent_id: "a", status, error: "Sync interrupted." });
+      finish.resolve();
+      await active;
+      assert.equal(f.family.matrix.connected("a"), false);
+      assert.deepEqual(await health(), { id: "a", status: expected, error: "Sync interrupted." });
+      const [pending] = f.store.outbox("a");
+      assert.ok(pending);
+      assert.equal(f.gateway.calls.filter(({ op }) => op === "send_message").length, 0);
+      if (status === "reconnecting") {
+        f.gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
+      } else await f.family.lifecycle("a", "restart", 1);
+      await f.store.host.drain();
+      assert.deepEqual(await health(), { id: "a", status: "Running", error: null });
+      assert.deepEqual(f.gateway.calls.filter(({ op }) => op === "send_message").map(({ args }) => args.txn_id), [pending.id]);
+      assert.equal(f.calls.runs, 1);
+    } finally { finish.resolve(); await active; await f.close(); }
+  });
+}
+
+test("a late start acknowledgement or running event cannot revive terminal sync failure", async () => {
+  const f = fixture(), request = f.gateway.request.bind(f.gateway);
+  try {
+    f.gateway.request = async (op, args) => {
+      if (op === "start") {
+        f.gateway.emit("event", { event: "status", agent_id: "a", status: "error", error: "Sync storage failed." });
+        f.gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
+      }
+      return request(op, args);
+    };
+    await f.family.lifecycle("a", "restart", 1);
+    assert.equal(f.family.matrix.connected("a"), false);
+    assert.equal(f.store.agent("a").error, "Sync storage failed.");
+    await f.family.matrix.receive(f.event);
+    assert.equal(f.calls.runs, 0);
+    f.gateway.request = request;
+    await f.family.lifecycle("a", "start", 2);
+    await f.store.host.drain();
+    assert.equal(f.calls.runs, 1);
+    assert.equal(f.store.agent("a").error, null);
+  } finally { await f.close(); }
+});
+
+test("transport, runtime and delivery failures recover independently, even with identical diagnostics", async () => {
+  const f = fixture();
+  try {
+    f.gateway.failSend = true;
+    f.store.addOutbox("a", f.event.room_id, { text: "Retry this" });
+    assert.equal(await f.family.matrix.flush("a"), false);
+    const delivery = f.store.agent("a").error!;
+    assert.match(delivery, /^Reply delivery pending:/);
+    f.store.runtimeStatus("a", "Error", delivery);
+    f.gateway.emit("event", { event: "status", agent_id: "a", status: "reconnecting", error: "Offline." });
+    assert.equal(f.store.agents()[0].error, "Offline.");
+    f.gateway.failSend = false;
+    f.gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
+    await f.store.host.drain();
+    assert.equal(f.store.outbox("a").length, 0);
+    assert.equal(f.store.agent("a").error, delivery);
+    assert.equal(f.store.agent("a").status, "Error");
+    await f.family.refreshRuntimeAgents();
+    assert.equal(f.store.agent("a").error, null);
+    assert.equal(f.store.agent("a").status, "Running");
+  } finally { await f.close(); }
+});
+
 test("Matrix status failures retain useful details while redacting provider secrets", async () => {
   const f = fixture();
   f.codex.sanitizeError = (error: unknown) => String(error).replaceAll("fixture-private-key", "[redacted]");
@@ -365,10 +483,10 @@ test("Matrix reconnection preserves unrelated Agent errors before and during a d
     try {
       for (const duringReconnect of [false, true]) {
         if (duringReconnect) {
-          f.store.status("a", "Running");
+          f.store.runtimeStatus("a", "Running");
           f.gateway.emit("event", { event: "status", agent_id: "a", status: "reconnecting", error: "Temporary Matrix connection failure." });
         }
-        f.store.status("a", status, error);
+        f.store.runtimeStatus("a", status, error);
         f.gateway.emit("event", { event: "status", agent_id: "a", status: "reconnecting", error: "Temporary Matrix connection failure." });
         f.gateway.emit("event", { event: "status", agent_id: "a", status: "Running" });
         assert.equal(f.store.agent("a").status, status);
@@ -645,7 +763,7 @@ test("a reset committed just before termination archives the old Matrix device b
     f.store.enqueue("a", "$old", f.event.room_id, f.event);
     f.store.addOutbox("a", f.event.room_id, { text: "Old reply" });
     f.store.transaction(() => {
-      f.store.isolate("a");
+      f.family.isolate("a");
       f.store.saveSettings({ ...f.store.settings(), homeserver: "https://new.example.org" });
     });
     await f.family.close();

@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import type { Route } from "./conversation.js";
 import type { Store } from "./store.js";
+import type { GmailLifecycle } from "./task-actor.js";
 import { AppError, required } from "./validation.js";
 
 export const gmailCallback = "/api/gmail/oauth/callback";
@@ -66,7 +67,7 @@ export class Gmail {
   private readonly pending = new Map<string, Pending>();
   private readonly connections = new Map<string, Connection>();
 
-  constructor(private store: Store, private http: typeof fetch = fetch) {}
+  constructor(private store: Store, private tasks: { receive(message: GmailLifecycle): void }, private http: typeof fetch = fetch) {}
 
   private existing(person: string) {
     return this.store.db.prepare("SELECT agent_id,binding AS version,secret IS NULL AS revoked FROM gmail_connections WHERE person_id=?")
@@ -165,7 +166,7 @@ export class Gmail {
         AND homeserver=? AND agent_matrix_id=? AND owner_matrix_id=? AND room_id=? AND binding=? AND secret IS NULL`)
         .run(binding, secret, ...identity, p.previous);
       if (!replacement.changes) return;
-      this.store.schedules.reconnectGmail(p.previous, binding);
+      this.tasks.receive({ type: "gmailReconnected", agentId: route.agent_id, previous: p.previous, binding });
     } else {
       const mailbox = this.store.encrypt("mailbox:" + person, p.ready.email.toLowerCase());
       this.store.db.prepare(`INSERT INTO gmail_connections(person_id,agent_id,homeserver,agent_matrix_id,owner_matrix_id,
@@ -197,6 +198,11 @@ export class Gmail {
     }
   }
 
+  /** Remove the grant in the identity change transaction. Abort live readers only after commit. */
+  forget(agent: string) {
+    this.store.db.prepare("DELETE FROM gmail_connections WHERE agent_id=?").run(agent);
+  }
+
   close() {
     for (const p of this.pending.values()) this.cancel(p.person);
     for (const value of this.connections.values()) value.controller.abort();
@@ -217,9 +223,7 @@ export class Gmail {
     try { token = this.credentials(row.version).refresh_token; } catch { /* Local disconnect must always work. */ }
     this.store.transaction(() => {
       this.store.db.prepare("DELETE FROM gmail_connections WHERE binding=?").run(row.version);
-      for (const task of this.store.db.prepare(`SELECT id,room_id FROM schedules WHERE agent_id=?
-        AND json_extract(gmail,'$.binding')=? AND state IN ('pending','running','needs_attention')`).all(row.agent_id, row.version))
-        this.store.schedules.cancel(this.store.scope(row.agent_id, String(task.room_id)), String(task.id));
+      this.tasks.receive({ type: "gmailDisconnected", agentId: row.agent_id, binding: row.version });
     });
     this.retire(row.agent_id);
     if (!token) return { revoked: !!row.revoked };

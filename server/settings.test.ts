@@ -41,6 +41,7 @@ function fixture() {
     },
   });
   const family = new FamilyAgents(store, gateway as any, codex.adapter as any);
+  gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
   const event = (id: string) => ({ agent_id: "a", event_id: id, room_id: "!dm:example.org", sender: owner.matrix_id,
     body: id, is_direct: true, members: [owner.matrix_id, "@bot:example.org"] });
   const next = () => ({ ...store.settings(), model: "dynamic-model", thinking_level: "medium" });
@@ -142,7 +143,7 @@ test("authentication recovery starts missing Matrix clients and preserves existi
   const f = fixture();
   try {
     f.store.saveSettings(f.next());
-    f.store.status("a", "Error", "Sign in with ChatGPT again.");
+    f.store.runtimeStatus("a", "Error", "Sign in with ChatGPT again.");
     f.store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('b',?,'@second:example.org','Second','Error')")
       .run(f.store.people()[0].id);
     await f.family.refreshRuntimeAgents();

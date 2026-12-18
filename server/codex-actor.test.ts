@@ -806,7 +806,7 @@ test("web wakes return the same decision with or without search events and canno
     f.client.notify("item/completed", { threadId, turnId: "other", item: { type: "webSearch", results: [{ url: "https://example.org/stale" }] } });
     f.client.notify("item/completed", { threadId, turnId, item: { type: "imageGeneration", id: "unexpected", status: "completed", result: generatedPng } });
     f.client.emit("approval-denied", { threadId, turnId });
-    const text = JSON.stringify({ status: "done", progress: source, next_check: null, message: "Ready" });
+    const text = JSON.stringify({ tasks: [{ id: "task", status: "done", progress: source, message: "Ready" }], next_check: null });
     f.client.complete(threadId, turnId, text);
     assert.deepEqual(await result, { text });
     f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, text);

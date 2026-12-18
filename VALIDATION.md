@@ -2,6 +2,14 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## One wake per Agent
+
+On 18 December 2026 UTC, 264 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. Both runs used temporary data, local services and scripted responses.
+
+- The [native tool test](server/runtime-tools-native.test.ts) created two mail goals from separate Matrix events in one thread. The real App Server submitted both IDs in one turn, searched the local Gmail fixture once and read the matching message. One goal finished with a reply to its original event. The other kept its progress and the Agent’s next wake.
+- [Agent tests](server/family-schedules.test.ts) checked early and deferred work, independent thread and web permissions, cancellation during a shared turn and the rejection of missing, repeated or unknown task IDs. [Gmail tests](server/gmail.test.ts) exercised shared queries, grant revocation and unrelated work surviving disconnect.
+- [Migration tests](server/migration.test.ts) merged staggered version 4 alarms at the earliest time per Agent, preserving history and unrelated mailbox entries across reopen. [Storage tests](server/schedules.test.ts) verified rollback on a second delivery failure and recovery of pending work without replaying an uncertain turn.
+
 ## Codex task decisions
 
 On 18 December 2026 UTC, 256 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. The tests used scripted model responses and local service fixtures.

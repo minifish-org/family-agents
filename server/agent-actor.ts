@@ -9,7 +9,7 @@ import { RoutingDenied } from "./gateway.js";
 import { gmailLookup } from "./gmail-messages.js";
 import { notice, replyPayloads } from "./reply.js";
 import type { RuntimeAgent, RuntimeReply } from "./runtime.js";
-import type { DueTask } from "./schedules.js";
+import type { AgentWake } from "./schedules.js";
 import type { Agent, Incoming, Settings } from "./store.js";
 import type { TaskRun } from "./task-actor.js";
 import { readTaskResult, taskPrompt } from "./task-execution.js";
@@ -18,7 +18,7 @@ import { AppError, image, matrixId, password, required, type MessageMedia } from
 export type Lifecycle = "start" | "stop" | "restart";
 type AgentCommand =
   | { type: "inbox"; fresh?: boolean }
-  | { type: "check"; job: DueTask }
+  | { type: "check"; wake: AgentWake }
   | { type: "restore" | "refresh" }
   | { type: "lifecycle"; op: Lifecycle; version: unknown }
   | { type: "create" | "edit"; body: Record<string, unknown> }
@@ -91,7 +91,7 @@ export class AgentActor {
         if (await family.matrix.flush(id)) await this.inbox(store.host.ready("agent", id, -1, command.through), command.fresh);
         return;
       }
-      case "check": return this.check(command.job);
+      case "check": return this.check(command.wake);
       case "restore": case "refresh":
         if (store.agent(id).desired) await this.start(command.type === "refresh");
         return;
@@ -274,23 +274,31 @@ export class AgentActor {
     }
   }
 
-  private async check(job: DueTask) {
+  private async check(wake: AgentWake) {
     const { family, id, store } = this;
-    const available = () => !family.paused && family.matrix.connected(id) && store.current(job);
-    if (!available() || !store.settings().model) return;
-    try { await family.matrix.validate(job); }
-    catch (error) {
-      // Transport failures leave an unclaimed wake intact. Only a policy denial pauses it.
-      if (error instanceof RoutingDenied && available()) family.tasks.receive({ type: "ineligible", job });
-      return;
-    }
-    if (!available()) return;
-    const task = family.tasks.receive({ type: "wake", job });
-    if (!task) return;
-    await this.launch({
-      token: task.claim.run_id, controller: new AbortController(), route: job, event: task.claim.source_event_id,
-      thread: task.thread, initialContext: task.initialContext, task,
-    });
+    const available = () => !family.paused && family.matrix.connected(id) && store.agent(id).desired;
+    if (wake.target !== id || !available() || !store.settings().model) return;
+    const groups = family.tasks.receive({ type: "pending", wake });
+    try {
+      for (const group of groups) {
+        if (!available()) break;
+        const route = group.tasks[0];
+        if (!store.current(route)) continue;
+        try { await family.matrix.validate(route); }
+        catch (error) {
+          if (error instanceof RoutingDenied && available()) family.tasks.receive({ type: "ineligible", wake, group });
+          continue;
+        }
+        if (!available()) break;
+        const task = family.tasks.receive({ type: "claim", wake, group });
+        if (!task) continue;
+        const first = task.claims[0];
+        await this.launch({
+          token: first.run_id, controller: new AbortController(), route: first.schedule, event: first.source_event_id,
+          thread: threadReply(task.root, first.source_event_id), initialContext: task.initialContext, task,
+        });
+      }
+    } finally { family.tasks.receive({ type: "release", wake }); }
   }
 
   private launch(turn: Turn, input?: { body: string; media?: MessageMedia }) {
@@ -299,14 +307,14 @@ export class AgentActor {
     this.turn = turn;
     return effect(async () => {
       if (!store.settings().model) throw new AppError(400, "Configure a default model in Settings first.");
-      const job = turn.task?.claim.schedule;
-      if (job?.source === "web") family.requireWebSearch();
+      const claims = turn.task?.claims;
+      if (claims?.[0].schedule.source === "web") family.requireWebSearch();
       signal.throwIfAborted();
       if (family.paused || !family.matrix.connected(id) || !store.current(turn.route))
         throw new Error("The conversation changed before execution.");
       const clear = family.matrix.typing(turn.route, signal);
       try {
-        const text = job ? taskPrompt(job, store.now()) : input!.body;
+        const text = claims ? taskPrompt(claims, store.now()) : input!.body;
         const media = input?.media ? [{ data: input.media.data, mimeType: input.media.mime_type }] : [];
         return await family.codex.run(this.runtimeAgent(store.agent(id), turn, input?.media), store.settings(), text, media);
       } finally { await clear(); }
@@ -333,8 +341,8 @@ export class AgentActor {
         }
         if (outcome.type === "failed") throw outcome.error;
         if (family.paused || !store.current(route)) throw new Error("The task's routing changed.");
-        const result = readTaskResult(outcome.result);
-        family.tasks.receive({ type: "completed", task, result });
+        const result = readTaskResult(outcome.result, task.claims);
+        family.tasks.receive({ type: "completed", task, result, mailBinding: turn.gmailBinding });
       } catch (error) {
         family.tasks.receive({ type: "failed", task, message: family.error(error).slice(0, 800), notify: !family.paused && store.current(route) });
       }
@@ -369,7 +377,7 @@ export class AgentActor {
     const conversationId = turn.thread ? createHash("sha256").update(JSON.stringify([
       scope.agent_id, scope.homeserver, scope.agent_matrix_id, scope.owner_matrix_id, scope.room_id, turn.thread.thread_root_id,
     ])).digest("hex") : undefined;
-    const claim = turn.task?.claim;
+    const claims = turn.task?.claims, claim = claims?.[0];
     const base = {
       id: agent.id, conversationId, initialContext: turn.initialContext, instructions: agent.instructions,
       taskSource: claim?.schedule.source ?? undefined,
@@ -378,14 +386,20 @@ export class AgentActor {
     const origin = claim ? "wake" : media && !voice ? "attachment" : "owner";
     const binding = origin !== "attachment" && this.store.gmailBinding(scope);
     if (claim && (!binding || claim.schedule.tool_binding !== binding || base.taskSource !== "owner")) {
-      if (claim.schedule.tool_used) throw new AppError(403, "Access changed. Reconnect the original account before resuming.");
+      if (claims?.some((item) => item.schedule.tool_used || item.schedule.progress_private)) throw new AppError(403, "Access changed. Reconnect the original account before resuming.");
       return base;
     }
+    if (binding && claims?.some(({ schedule }) => schedule.tool_used || schedule.progress_private))
+      turn.gmailBinding = binding;
     const tools = applicationTools(this.family.tasks, {
       scope, source_event_id: turn.event, now: this.store.now(), origin,
-      gmail: binding ? async (name, args, signal) => {
-        if (claim && !this.family.tasks.receive({ type: "useTool", claim, binding }))
-          throw new AppError(409, "This task or its access grant is no longer active.");
+      taskIds: claims?.map((item) => item.schedule.id),
+      gmail: binding ? async (name, args, signal, taskIds) => {
+        if (claims) {
+          const selected = taskIds ? claims.filter((item) => taskIds.includes(item.schedule.id)) : claims;
+          if (!this.family.tasks.receive({ type: "useTool", claims: selected, binding }))
+            throw new AppError(409, "This task or its access grant is no longer active.");
+        }
         const result = await gmailLookup(this.family.gmail.reader(scope, binding, signal), name, args);
         if (this.store.gmailBinding(scope) !== binding) throw new AppError(403, "Gmail access changed during this request.");
         turn.gmailBinding = binding;
@@ -395,7 +409,7 @@ export class AgentActor {
         const checkTurn = () => {
           turn.controller.signal.throwIfAborted();
           if (this.family.paused || this.turn !== turn || !this.store.current(scope) ||
-              (claim && !this.family.tasks.receive({ type: "active", claim })) ||
+              claims?.some((claim) => !this.family.tasks.receive({ type: "active", claim })) ||
               (turn.gmailBinding && this.store.gmailBinding(scope) !== turn.gmailBinding))
             throw new AppError(409, "This Agent turn is no longer active.");
         };

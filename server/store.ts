@@ -67,14 +67,14 @@ export class Store {
       this.db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
       const migrated = this.transaction(() => {
         const version = Number(this.db.prepare("PRAGMA user_version").get()!.user_version);
-        if (version > 4) throw new Error("This database requires a newer version of Family Agents.");
+        if (version > 5) throw new Error("This database requires a newer version of Family Agents.");
         this.schema();
         const host = new ActorHost<FamilyMail>(this.db, now);
         const schedules = new ScheduleStore(this.db, {
           now, defaultTimeZone: familyTimeZone(), toolBinding: (scope) => this.gmailBinding(scope),
         }, host);
         if (version === 0) this.migrateMessages(host);
-        if (version < 4) this.db.exec("PRAGMA user_version=4");
+        if (version < 5) this.db.exec("PRAGMA user_version=5");
         return { host, schedules };
       });
       this.host = migrated.host;

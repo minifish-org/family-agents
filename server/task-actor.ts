@@ -1,14 +1,14 @@
-import { threadContext, threadReply, type ThreadReply } from "./conversation.js";
+import { threadContext, threadReply } from "./conversation.js";
 import type { FamilyAgents } from "./family.js";
-import { scheduleReceipt, type DueTask, type ScheduleClaim, type ScheduleRequest,
+import { scheduleReceipt, type AgentWake, type PendingTask, type ScheduleClaim, type ScheduleRequest,
   type ScheduleScope, type TaskInput, type TaskUpdate } from "./schedules.js";
 import type { Store } from "./store.js";
 import { AppError } from "./validation.js";
-import type { TaskResult } from "./task-execution.js";
+import type { WakeResult } from "./task-execution.js";
 
 export type ScheduledDelivery = ScheduleScope & { id: string; version?: number };
 export type TaskRun = Readonly<{
-  claim: ScheduleClaim; thread?: ThreadReply; initialContext?: string;
+  claims: ScheduleClaim[]; root?: string; initialContext?: string;
 }>;
 type OwnerCommand = { scope: ScheduleScope } & (
   | { type: "create"; input: TaskInput; request: ScheduleRequest }
@@ -17,45 +17,49 @@ type OwnerCommand = { scope: ScheduleScope } & (
   | { type: "cancel"; id: string; version: number }
 );
 type Receipt = ReturnType<typeof scheduleReceipt> & { saved?: boolean; cancelled?: boolean };
-type Wake = { type: "wake"; job: DueTask };
+type Group = { tasks: PendingTask[]; root?: string; initialContext?: string };
+type Pending = { type: "pending"; wake: AgentWake };
+type Claim = { type: "claim"; wake: AgentWake; group: Group };
 export type ToolAccessChange =
   | { type: "grantDisconnected"; agentId: string; binding: string }
   | { type: "grantReconnected"; agentId: string; previous: string; binding: string };
-type Lifecycle = ToolAccessChange | { type: "retireAgent"; agentId: string };
+type Lifecycle = ToolAccessChange | { type: "retireAgent"; agentId: string }
+  | { type: "release"; wake: AgentWake }
+  | { type: "ineligible"; wake: AgentWake; group: Group };
 type Operation =
   | { type: "active"; claim: ScheduleClaim }
-  | { type: "useTool"; claim: ScheduleClaim; binding: string }
+  | { type: "useTool"; claims: ScheduleClaim[]; binding: string }
   | { type: "deliverable"; task: ScheduledDelivery; route: ScheduleScope };
 type Outcome =
-  | { type: "ineligible"; job: DueTask }
-  | { type: "completed"; task: TaskRun; result: TaskResult }
+  | { type: "completed"; task: TaskRun; result: WakeResult; mailBinding?: string }
   | { type: "failed"; task: TaskRun; message: string; notify: boolean };
 
-/** One logical actor per task ID. Only the schedule and occurrence rows survive between messages. */
+/** One durable wake per Agent. Each task keeps its own authorization, lease and delivery. */
 export class TaskActor {
-  private readonly active = new Set<number>();
+  private readonly active = new Set<string>();
   constructor(private store: Store) {}
   private get schedules() { return this.store.schedules; }
 
   async poll(family: FamilyAgents) {
-    const { store } = this;
-    if (family.paused || !family.matrix.ready || !store.settings().model) return;
+    if (family.paused || !family.matrix.ready || !this.store.settings().model) return;
     const work: Promise<unknown>[] = [];
-    for (const job of this.schedules.due()) {
-      if (this.active.has(job.wake.seq) || !family.matrix.connected(job.agent_id) || !store.current(job)) continue;
-      this.active.add(job.wake.seq);
-      const operation = family.send(job.agent_id, { type: "check", job });
-      work.push(operation.finally(() => this.active.delete(job.wake.seq)));
+    for (const wake of this.schedules.due()) {
+      const id = wake.target;
+      if (this.active.has(id) || !family.matrix.connected(id)) continue;
+      this.active.add(id);
+      const operation = family.send(id, { type: "check", wake });
+      work.push(operation.finally(() => this.active.delete(id)));
     }
     await Promise.allSettled(work);
   }
 
   receive(message: OwnerCommand, requireWeb?: () => void): Receipt | Receipt[];
-  receive(message: Wake): TaskRun | undefined;
+  receive(message: Pending): Group[];
+  receive(message: Claim): TaskRun | undefined;
   receive(message: Lifecycle): void;
   receive(message: Outcome | Operation): boolean;
-  receive(message: OwnerCommand | Wake | Outcome | Lifecycle | Operation, requireWeb?: () => void):
-    Receipt | Receipt[] | TaskRun | boolean | void {
+  receive(message: OwnerCommand | Pending | Claim | Outcome | Lifecycle | Operation, requireWeb?: () => void):
+    Receipt | Receipt[] | Group[] | TaskRun | boolean | void {
     if ("scope" in message && !this.store.current(message.scope)) {
       if (message.type === "list") return [];
       throw new AppError(404, "That task was not found in this conversation.");
@@ -64,7 +68,18 @@ export class TaskActor {
       case "retireAgent": return void this.schedules.cancelAgent(message.agentId);
       case "grantDisconnected": return void this.schedules.cancelAgent(message.agentId, message.binding);
       case "grantReconnected": return this.schedules.reconnect(message.agentId, message.previous, message.binding);
-      case "useTool": return this.store.current(message.claim.schedule) && this.schedules.useTool(message.claim, message.binding);
+      case "pending": return this.groups(message.wake);
+      case "release": return this.schedules.release(message.wake);
+      case "ineligible": return this.schedules.hold(message.wake, message.group.tasks,
+        "This conversation is no longer an eligible owner direct message.");
+      case "claim": {
+        const { tasks, root, initialContext } = message.group;
+        if (!this.store.current(tasks[0])) return;
+        const claims = this.schedules.claim(message.wake, tasks);
+        return claims.length ? { claims, root, initialContext } : undefined;
+      }
+      case "useTool": return message.claims.every((claim) => this.store.current(claim.schedule))
+        && this.schedules.useTool(message.claims, message.binding);
       case "active": return this.store.current(message.claim.schedule) && this.schedules.isLeased(message.claim);
       case "deliverable": {
         const { task, route } = message;
@@ -72,50 +87,57 @@ export class TaskActor {
         const current = this.schedules.get(task, task.id);
         return !!current && current.state !== "cancelled" && current.version === (task.version ?? 1);
       }
-      case "list": return this.schedules.list(message.scope).map(scheduleReceipt);
+      case "list": {
+        const wake = this.schedules.nextWake(message.scope.agent_id);
+        return this.schedules.list(message.scope).map((task) => scheduleReceipt(task, wake));
+      }
       case "create": {
         const saved = this.schedules.create(message.scope, message.input, message.request, requireWeb);
-        return { saved: true, ...scheduleReceipt(saved) };
+        return { saved: true, ...scheduleReceipt(saved, this.schedules.nextWake(saved.agent_id)) };
       }
       case "update": {
         const saved = this.schedules.update(message.scope, message.id, message.version, message.changes, requireWeb);
-        return { saved: true, ...scheduleReceipt(saved) };
+        return { saved: true, ...scheduleReceipt(saved, this.schedules.nextWake(saved.agent_id)) };
       }
       case "cancel": {
         const task = this.schedules.cancel(message.scope, message.id, message.version);
         if (!task) throw new AppError(404, "That task was not found in this conversation.");
-        return { cancelled: task.state === "cancelled", ...scheduleReceipt(task) };
+        return { cancelled: task.state === "cancelled", ...scheduleReceipt(task, null) };
       }
     }
-    if (message.type === "ineligible") {
-      const { job } = message;
-      if (!this.store.current(job)) return false;
-      // A late validation failure cannot consume the wake for an edited or reissued task.
-      return this.store.host.receive(job.wake, () => this.schedules.hold(job, job.id,
-        "This conversation is no longer an eligible owner direct message.", job.version)) ?? false;
-    }
-    if (message.type === "wake") return this.store.transaction(() => {
-      const { job } = message;
-      if (!this.store.current(job)) return;
-      const claim = this.schedules.claim(job.id, job, job.version, job.wake);
-      if (!claim) return;
-      // Resolve the original owner event, even if a later edit came from another thread.
-      const source = this.store.threadSource(job, claim.source_event_id);
-      const thread = threadReply(typeof source?.root === "string" ? source.root : undefined, claim.source_event_id);
-      return { claim, thread, initialContext: thread ? threadContext(source?.body) : undefined };
-    });
 
-    const { claim, thread } = message.task;
-    const { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id } = claim.schedule;
-    const schedule_scope = { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id };
-    const enqueue = (txn: string, text: string, binding?: string) => this.store.addOutbox(agent_id, room_id,
-      { text, markdown: true, ...thread, schedule_scope, ...(binding && { gmail_binding: binding }) }, `${txn}-0`);
-    if (message.type === "completed") return this.schedules.complete(claim, enqueue, message.result);
+    const { claims, root } = message.task;
+    const enqueue = (claim: ScheduleClaim, text: string, binding?: string) => {
+      const { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id } = claim.schedule;
+      const schedule_scope = { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id };
+      this.store.addOutbox(agent_id, room_id, {
+        text, markdown: true, ...threadReply(root, claim.source_event_id), schedule_scope, ...(binding && { gmail_binding: binding }),
+      }, claim.txn_id + "-0");
+    };
+    if (message.type === "completed") return this.schedules.complete(claims, enqueue, message.result, message.mailBinding);
 
     return this.store.transaction(() => {
-      if (!this.schedules.fail(claim, message.message)) return false;
-      if (message.notify) enqueue(claim.txn_id, `Task ${id} paused. ${message.message}`);
-      return true;
+      const paused = claims.filter((claim) => this.schedules.fail(claim, message.message));
+      if (message.notify && paused.length) {
+        const subject = paused.length === 1 ? "Task " + paused[0].schedule.id : paused.length + " tasks";
+        enqueue(paused[0], `${subject} paused. ${message.message}`);
+      }
+      return paused.length > 0;
     });
+  }
+
+  /** Never share a turn across Matrix conversations, web permissions or captured mailbox grants. */
+  private groups(wake: AgentWake): Group[] {
+    const groups = new Map<string, Group>();
+    for (const task of this.schedules.pending(wake)) {
+      if (!this.store.current(task)) continue;
+      const source = this.store.threadSource(task, task.source_event_id);
+      const root = typeof source?.root === "string" ? source.root : undefined;
+      const key = JSON.stringify([task.room_id, root, task.source, task.tool_binding]);
+      let group = groups.get(key);
+      if (!group) groups.set(key, group = { tasks: [], root, initialContext: root ? threadContext(source?.body) : undefined });
+      group.tasks.push(task);
+    }
+    return [...groups.values()];
   }
 }

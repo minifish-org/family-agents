@@ -23,7 +23,7 @@ export type Route = {
 export type FamilyMail = {
   agent: Route;
   matrix: Route;
-  task: { version: number };
+  task: Record<string, never>;
 };
 
 export const cancelRequest = /^(?:cancel|stop|取消|停止|中止)(?:\s*(?:reply|response|processing|当前|本次|回答|回复|处理|生成))*[.!！。]?$/i;

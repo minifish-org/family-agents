@@ -59,7 +59,7 @@ test("Codex can delegate work now without asking the owner for a schedule", asyn
     }
     await assert.rejects(tools.execute("task_create", { text: "Do not save", source: "gmail" }, f.context()), /web or owner/);
     const task = decode(await tools.execute("task_create", { text: "Review the plan" }, f.context()));
-    assert.equal(Date.parse(task.scheduled_for), f.now.value);
+    assert.equal(Date.parse(task.agent_wake), f.now.value);
     assert.equal(task.source, "owner");
     assert.equal(Object.hasOwn(task, "action"), false);
     assert.equal(Object.hasOwn(task, "schedule"), false);
@@ -77,16 +77,18 @@ test("Codex can set a wake beyond one year at creation, on edit and after a turn
     const tools = f.make();
     const delay = 366 * 86400;
     const task = decode(await tools.execute("task_create", { text: "Review the next renewal", delay_seconds: delay }, f.context()));
-    assert.equal(Date.parse(task.scheduled_for), f.now.value + delay * 1000);
+    assert.equal(Date.parse(task.agent_wake), f.now.value + delay * 1000);
     const at = "2030-11-07T19:00:00Z";
     const updated = decode(await tools.execute("task_update", { id: task.id, version: task.version, at }, f.context("edit")));
-    assert.equal(Date.parse(updated.scheduled_for), Date.parse(at));
+    assert.equal(Date.parse(updated.agent_wake), Date.parse(at));
     f.now.value = Date.parse(at);
     for (const next_check of [delay, "2036-11-07T19:00:00Z"]) {
-      const claim = f.schedules.claim(task.id, scope)!;
-      f.schedules.complete(claim, () => assert.fail(), { status: "continue", progress: null, message: null, next_check });
+      const [wake] = f.schedules.due(), claims = f.schedules.claim(wake, f.schedules.pending(wake));
+      f.schedules.complete(claims, () => assert.fail(), {
+        tasks: [{ id: task.id, status: "continue", progress: null, message: null }], next_check,
+      });
       f.now.value = typeof next_check === "number" ? f.now.value + delay * 1000 : Date.parse(next_check);
-      assert.equal(f.schedules.get(scope, task.id)?.next_run, f.now.value);
+      assert.equal(f.schedules.nextWake(scope.agent_id), f.now.value);
     }
   } finally { f.close(); }
 });
@@ -113,7 +115,9 @@ test("one owner task API creates, lists, edits and cancels offline and web tasks
     const ref = { id: created.id, version: created.version };
     const changed = decode(await tools.execute("task_update", { ...ref, at: "2026-11-07T09:00:00+08:00" }, f.context("edit")));
     assert.equal(changed.id, created.id);
-    assert.equal(changed.local_time, "2026-11-07 09:00 Asia/Singapore");
+    assert.equal(changed.requested_for, "2026-11-07T01:00:00.000Z");
+    assert.equal(changed.agent_wake, briefing.agent_wake);
+    assert.equal(listed[0].agent_wake, listed[1].agent_wake);
     assert.equal(changed.version, ref.version + 1);
     await assert.rejects(tools.execute("task_update", { ...ref, delay_seconds: 712 }, f.context("stale")), /changed/);
     await assert.rejects(tools.execute("task_cancel", ref, f.context("stale-cancel")), /changed/);
@@ -122,7 +126,7 @@ test("one owner task API creates, lists, edits and cancels offline and web tasks
       const cancelled = decode(await tools.execute("task_cancel", args, f.context("cancel-" + task.id)));
       assert.equal(cancelled.cancelled, true);
       assert.equal(cancelled.state, "cancelled");
-      assert.equal(cancelled.scheduled_for, undefined);
+      assert.equal(cancelled.agent_wake, undefined);
       assert.deepEqual(decode(await tools.execute("task_cancel", args, f.context("cancel-" + task.id))), cancelled);
     }
     assert.deepEqual(decode(await tools.execute("task_list", {}, f.context("empty"))), []);
@@ -135,8 +139,10 @@ test("the owner can answer a paused task or confirm completion without providing
     const tools = f.make();
     const saved = decode(await tools.execute("task_create", { text: "Help me plan the trip" }, f.context()));
     const pause = () => {
-      const claim = f.schedules.claim(saved.id, scope)!;
-      f.schedules.complete(claim, () => {}, { status: "ask", message: "Which city?", progress: null, next_check: null });
+      const [wake] = f.schedules.due(), claims = f.schedules.claim(wake, f.schedules.pending(wake));
+      f.schedules.complete(claims, () => {}, {
+        tasks: [{ id: saved.id, status: "ask", message: "Which city?", progress: null }], next_check: null,
+      });
     };
     pause();
     const resumed = decode(await tools.execute("task_update", {

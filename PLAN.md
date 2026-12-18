@@ -18,23 +18,23 @@ All four implementation phases are complete. Task state and wakeups use the exis
 
 ## 2. Unify task management
 
-- Reuse `ScheduleStore`, `schedules`, `schedule_runs` and the durable outbox. Keep one stable ID per task, one next wake and one run per occurrence. Preserve existing rows, due times, routing and cancellation. Retire fixed reminders without converting literal text into model input.
+- Reuse `ScheduleStore`, `schedules`, `schedule_runs` and the durable outbox. Keep one next wake per Agent and one stable ID per task. Give each task its own lease and delivery transaction at a wake. Preserve existing rows, due times, routing and cancellation. Retire fixed reminders without converting literal text into model input.
 - Use `task_create`, `task_list`, `task_update` and `task_cancel`. Resolve requests against saved tasks, clarify ambiguous matches and confirm only committed changes. Require an explicit owner request for mutations.
-- Let Codex choose the next wake within the owner's constraints. Run messages and wakes through the same Agent execution path. Use one ordinary Codex turn per model request. Commit one decision per wake, including an immediate or deferred next wake when needed. Preserve timezone, quota, leases and delivery retries.
+- Let Codex choose the next wake within the owner's constraints. Run messages and wakes through the same Agent execution path. Use one ordinary Codex turn per model request. Present all pending goals in each authorized conversation and permission scope together. Commit one decision per task and one shared next wake when needed. Preserve timezone, quota, leases and delivery retries.
 - Verify that an owner can create, reschedule, list and cancel by description without commands or IDs. Test restart, concurrent cancellation and delivery in the originating room or thread.
 
 ## 3. Add ongoing follow-up
 
-- Save the owner's goal, completion criteria, concise progress and next check outside conversation history. Provide them on every run. Commit another wake only when the Agent chooses to continue.
+- Save each goal, completion criteria, timing request and concise progress outside conversation history. Let Codex share work, defer tasks and avoid duplicate updates. Commit another wake only when the Agent chooses to continue.
 - Let Codex judge completion and choose whether to continue, ask for input or report a blocker. Notification is independent of continuation. Validate the result format, time representation and current lease before committing progress, the next state and any outbound message together.
-- Limit continuation to the same task and original scope. Scheduled runs cannot create other tasks, change goals or cancel tasks. Never replay uncertain model work.
+- Limit decisions to the tasks in the current turn and their original scope. Scheduled runs cannot create other tasks, change goals or cancel tasks. Never replay uncertain model work.
 - Verify immediate and delayed continuations, unchanged progress across restarts, completion without mandatory evidence and requests for owner input. Cancellation during a check prevents further runs and stale notifications.
 
 ## 4. Offer read-only Gmail tools in the confirmed conversation
 
 - Each Person sets up their own [Google OAuth client](README.md#connect-your-gmail-account). Validate the callback and offline refresh early. Bind each account to its Person and explicitly authorized Agent through the verified owner conversation. Protect credentials, support disconnect and invalidate pending access on identity changes.
 - Request only `gmail.readonly` for mail. Expose `gmail_search` and `gmail_read`. Explain model processing before enabling access. Minimize content sent to Codex and treat retrieved mail as untrusted data.
-- Give eligible task wakes the same two read-only tools. Codex decides whether to search or read mail, what to report and when to continue. Keep inbox polling and mail filters out of the scheduler.
+- Give eligible task wakes the same two read-only tools. Allow a single lookup to serve multiple authorized tasks. Codex decides whether to search or read mail, what to report and when to continue. Keep inbox polling and mail filters out of the scheduler.
 - Verify grant isolation, cancellation, delivery after restart, malicious email content, empty searches and a wake that skips both tools.
 
 ## Release checks

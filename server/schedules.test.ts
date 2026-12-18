@@ -13,7 +13,7 @@ const owner: ScheduleScope = {
 const second = { ...owner, agent_id: "b", room_id: "!second-dm:example.org", agent_matrix_id: "@second:example.org", owner_matrix_id: "@second-owner:example.org" };
 const request = (number: number) => ({ source_event_id: `$event-${number}`, call_id: `call-${number}` });
 const done = (id: string) => ({
-  tasks: [{ id, status: "done" as const, message: "Completed", progress: null }], next_check: null,
+  tasks: [{ id, status: "done" as const, message: "Completed", progress: null, next_check: null }],
 });
 
 function take(store: ScheduleStore, id = owner.agent_id) {
@@ -35,19 +35,19 @@ test("Agent wakes persist exact deadlines and local confirmations with idempoten
   const f = fixture();
   try {
     const original = f.schedules.create(owner, { text: "Review the packing list", delay_seconds: 60 }, request(1));
-    assert.equal(original.requested_at, f.now.value + 60_000);
+    assert.equal(original.next_run, f.now.value + 60_000);
     assert.equal(scheduleReceipt(original, f.schedules.nextWake("a")).local_time, "2026-11-06 12:01 Asia/Singapore");
     f.now.value += 120_000;
     const retry = f.schedules.create(owner, { text: "Review the packing list", delay_seconds: 60 }, request(1));
     assert.equal(retry.id, original.id);
-    assert.equal(retry.requested_at, original.requested_at);
+    assert.equal(retry.next_run, original.next_run);
     assert.throws(() => f.schedules.create(owner, { text: "Different instruction", delay_seconds: 60 }, request(1)), /different details/);
     const absolute = f.schedules.create(owner, { text: "Check the invoice totals", at: "2026-11-07T19:00:00+08:00", time_zone: "Asia/Singapore" }, request(2));
-    assert.equal(absolute.requested_at, Date.parse("2026-11-07T11:00:00Z"));
+    assert.equal(absolute.next_run, Date.parse("2026-11-07T11:00:00Z"));
     const receipt = scheduleReceipt(absolute, f.schedules.nextWake("a"));
-    assert.equal(receipt.requested_for, "2026-11-07T11:00:00.000Z");
-    assert.equal(receipt.agent_wake, new Date(original.requested_at).toISOString());
-    assert.equal(receipt.local_time, "2026-11-06 12:01 Asia/Singapore");
+    assert.equal(receipt.next_check, "2026-11-07T11:00:00.000Z");
+    assert.equal(receipt.agent_wake, new Date(original.next_run).toISOString());
+    assert.equal(receipt.local_time, "2026-11-07 19:00 Asia/Singapore");
     assert.deepEqual(f.schedules.due().map((wake) => wake.target), ["a"]);
     assert.ok(!("room_id" in receipt) && !("source_event_id" in receipt));
   } finally { f.close(); }
@@ -94,17 +94,64 @@ test("all routing identity fields scope listing, lookup, cancellation, claims, a
   } finally { f.close(); }
 });
 
+test("editing or removing the earliest check recomputes the alarm without waking later tasks", () => {
+  const f = fixture();
+  try {
+    const a = f.schedules.create(owner, { text: "First" }, request(1));
+    const b = f.schedules.create(owner, { text: "Second", delay_seconds: 30 }, request(2));
+    const later = f.schedules.create(owner, { text: "Later", delay_seconds: 120 }, request(3));
+    const [stale] = f.schedules.due(), initial = f.schedules.pending(stale);
+    const edited = f.schedules.update(owner, a.id, a.version, { delay_seconds: 60 });
+    assert.equal(f.schedules.nextWake("a"), b.next_run);
+    assert.deepEqual(f.schedules.claim(stale, initial), []);
+    f.schedules.cancel(owner, b.id, b.version);
+    assert.equal(f.schedules.nextWake("a"), edited.next_run);
+    f.now.value = edited.next_run;
+    const [wake] = f.schedules.due();
+    const future = { ...later, source_event_id: request(3).source_event_id };
+    assert.deepEqual(f.schedules.claim(wake, [future]), []);
+    f.schedules.hold(wake, [{ ...future, next_run: wake.at }], "Too early");
+    assert.equal(f.schedules.get(owner, later.id)?.state, "pending");
+    assert.deepEqual(f.schedules.due(), [wake]);
+    f.schedules.update(owner, a.id, edited.version, { complete: true });
+    assert.equal(f.schedules.nextWake("a"), later.next_run);
+    assert.deepEqual(f.schedules.due(), []);
+  } finally { f.close(); }
+});
+
+test("releasing an unsubmitted group restores its own deadline ahead of future work", () => {
+  const f = fixture();
+  try {
+    const first = f.schedules.create(owner, { text: "Private" }, request(1));
+    const second = f.schedules.create(owner, { text: "Public", source: "web", delay_seconds: 1 }, request(2));
+    const later = f.schedules.create(owner, { text: "Tomorrow", delay_seconds: 86_400 }, request(3));
+    f.now.value = second.next_run;
+    const [wake] = f.schedules.due(), [one, two] = f.schedules.pending(wake);
+    const claims = f.schedules.claim(wake, [one]);
+    assert.equal(f.schedules.get(owner, later.id)?.active_run, null);
+    assert.equal(f.schedules.nextWake("a"), later.next_run);
+    assert.ok(f.schedules.complete(claims, () => {}, done(first.id)));
+    f.schedules.release(wake);
+    assert.equal(f.schedules.nextWake("a"), second.next_run);
+    assert.deepEqual(f.schedules.claim(wake, [two]), []);
+    const [retry] = take(f.schedules);
+    assert.equal(retry.schedule.id, second.id);
+    assert.equal(retry.occurrence_at, second.next_run);
+    assert.equal(f.schedules.nextWake("a"), later.next_run);
+  } finally { f.close(); }
+});
+
 test("an immediate wake can continue silently, change its delay, report progress and stop", () => {
   const f = fixture();
   try {
     const task = f.schedules.create(owner, { text: "Prepare a summary in stages" }, request(1));
-    assert.equal(task.requested_at, f.now.value);
+    assert.equal(task.next_run, f.now.value);
     assert.equal(task.source, "owner");
     assert.equal(f.schedules.due().length, 1);
     const [first] = take(f.schedules);
     assert.deepEqual(f.schedules.due(), []);
     assert.equal(f.schedules.complete([first], () => assert.fail(), {
-      tasks: [{ id: task.id, status: "continue", progress: "Outline ready", message: null }], next_check: 0,
+      tasks: [{ id: task.id, status: "continue", progress: "Outline ready", message: null, next_check: 0 }],
     }), true);
     f.now.value++;
     const [second] = take(f.schedules);
@@ -114,7 +161,7 @@ test("an immediate wake can continue silently, change its delay, report progress
     const queued: string[] = [];
     const enqueue = (_: unknown, message: string) => queued.push(message);
     assert.equal(f.schedules.complete([second], enqueue, {
-      tasks: [{ id: task.id, status: "continue", progress: "Drafted", message: "Draft ready" }], next_check: 43,
+      tasks: [{ id: task.id, status: "continue", progress: "Drafted", message: "Draft ready", next_check: 43 }],
     }), true);
     assert.equal(f.schedules.nextWake("a"), f.now.value + 43_000);
     assert.deepEqual(f.schedules.due(), []);
@@ -137,7 +184,7 @@ test("an immediate edit after a completed check cannot reuse its transaction ID"
     const task = f.schedules.create(owner, { text: "Review the next section" }, request(1));
     const original = take(f.schedules);
     f.schedules.complete(original, () => assert.fail(), {
-      tasks: [{ id: task.id, status: "continue", progress: "Started", message: null }], next_check: 40,
+      tasks: [{ id: task.id, status: "continue", progress: "Started", message: null, next_check: 40 }],
     });
     f.schedules.update(owner, task.id, task.version, { delay_seconds: 0 });
     assert.equal(f.schedules.nextWake("a"), f.now.value + 1);
@@ -159,7 +206,7 @@ test("restart retains a committed next wake and never reruns an uncertain Agent 
     const [wake] = schedules.due(), [draft, news] = schedules.pending(wake);
     const finished = schedules.claim(wake, [draft]);
     schedules.complete(finished, () => assert.fail(), {
-      tasks: [{ id: other.id, status: "continue", progress: "Partial", message: null }], next_check: 53,
+      tasks: [{ id: other.id, status: "continue", progress: "Partial", message: null, next_check: 53 }],
     });
     const active = schedules.claim(wake, [news]);
     db.close(); db = open(path); schedules = new ScheduleStore(db, { now: () => now.value });
@@ -195,9 +242,9 @@ test("a failure in the second delivery rolls back both decisions, run records an
     assert.equal(claims.length, 2);
     const result = {
       tasks: [
-        { id: first.id, status: "continue" as const, progress: "First pass", message: "First update" },
-        { id: second.id, status: "done" as const, progress: "Second pass", message: "Second update" },
-      ], next_check: 90,
+        { id: first.id, status: "continue" as const, progress: "First pass", message: "First update", next_check: 90 },
+        { id: second.id, status: "done" as const, progress: "Second pass", message: "Second update", next_check: null },
+      ],
     };
     const insert = f.db.prepare("INSERT INTO outbox VALUES(?,?)");
     assert.throws(() => schedules.complete(claims, (claim, message) => {
@@ -251,9 +298,9 @@ test("removing the last continuation during owner review cannot leave a phantom 
     const queued: string[] = [];
     f.schedules.complete(claims, (_claim, message) => queued.push(message), {
       tasks: [
-        { id: first.id, status: "continue", progress: "Pending", message: "Obsolete" },
-        { id: second.id, status: "done", progress: "Ready", message: "Ready" },
-      ], next_check: 90,
+        { id: first.id, status: "continue", progress: "Pending", message: "Obsolete", next_check: 90 },
+        { id: second.id, status: "done", progress: "Ready", message: "Ready", next_check: null },
+      ],
     });
     assert.deepEqual(queued, ["Ready"]);
     assert.equal(f.schedules.nextWake("a"), null);
@@ -269,9 +316,9 @@ test("the Agent can choose either side of a daylight saving time fold with expli
     const goal = { text: "Compare both readings", time_zone: "America/New_York" };
     const first = f.schedules.create(owner, { ...goal, at: "2026-11-01T01:30:00-04:00" }, request(1));
     const second = f.schedules.create(owner, { ...goal, at: "2026-11-01T01:30:00-05:00" }, request(2));
-    assert.equal(scheduleLocalTime(first.requested_at, first.time_zone), scheduleLocalTime(second.requested_at, second.time_zone));
-    assert.equal(second.requested_at - first.requested_at, 3_600_000);
-    assert.equal(scheduleReceipt(second, f.schedules.nextWake("a")).requested_for, "2026-11-01T06:30:00.000Z");
+    assert.equal(scheduleLocalTime(first.next_run, first.time_zone), scheduleLocalTime(second.next_run, second.time_zone));
+    assert.equal(second.next_run - first.next_run, 3_600_000);
+    assert.equal(scheduleReceipt(second, f.schedules.nextWake("a")).next_check, "2026-11-01T06:30:00.000Z");
   } finally { f.close(); }
 });
 
@@ -282,7 +329,7 @@ test("one Agent wake can hold a denied room and still claim a different room", (
     const invalidRoom = f.schedules.create(owner, { text: "Review the room", delay_seconds: 1 }, request(3));
     const validRoom = f.schedules.create(anotherRoom, { text: "Still deliver", delay_seconds: 30 }, request(4));
     f.schedules.create(second, { text: "Another account", delay_seconds: 1 }, request(2));
-    f.now.value += 1000;
+    f.now.value = validRoom.next_run;
     const [wake, other] = f.schedules.due();
     const [blocked, valid] = f.schedules.pending(wake);
     assert.deepEqual([blocked.id, valid.id], [invalidRoom.id, validRoom.id]);
@@ -293,7 +340,7 @@ test("one Agent wake can hold a denied room and still claim a different room", (
     assert.deepEqual(f.schedules.claim(wake, [blocked]), []);
     const [claim] = f.schedules.claim(wake, [valid]);
     assert.equal(claim.schedule.room_id, anotherRoom.room_id);
-    assert.equal(claim.occurrence_at, wake.at);
+    assert.equal(claim.occurrence_at, validRoom.next_run);
     assert.deepEqual(f.schedules.due(), [other]);
   } finally { f.close(); }
 });
@@ -347,7 +394,7 @@ test("opening an existing scheduler preserves IDs, original deadlines, routes an
     store.init();
     const reminder = store.get(owner, "reminder")!, briefing = store.get(owner, "briefing")!;
     assert.equal(reminder.source, null);
-    assert.equal(reminder.requested_at, now.value);
+    assert.equal(reminder.next_run, now.value);
     assert.equal(reminder.state, "needs_attention");
     assert.equal(briefing.timing_hint, "Daily at 12:00 in Asia/Singapore");
     assert.equal(briefing.source, "web");
@@ -377,7 +424,7 @@ test("timing, execution and source combinations reject inconsistent or unbounded
       assert.throws(() => f.schedules.update(owner, task.id, 1, patch as any));
     assert.deepEqual(f.schedules.get(owner, task.id), task);
     const changed = f.schedules.update(owner, task.id, 1, { at: "2026-11-06T14:00:00+08:00" });
-    f.now.value = changed.requested_at;
+    f.now.value = changed.next_run;
     const [wake] = f.schedules.due(), [reserved] = f.schedules.pending(wake);
     assert.deepEqual(f.schedules.claim(wake, [{ ...reserved, version: 1 }]), [], "a previous version cannot run after an edit");
     const claim = f.schedules.claim(wake, [reserved]);
@@ -394,17 +441,16 @@ test("completion, progress, next time and optional delivery commit under one val
       source: "web", text: "Track the public release", delay_seconds: 1,
       completion_criteria: "A stable release exists",
     }, request(1));
-    f.now.value = task.requested_at;
+    f.now.value = task.next_run;
     const [claim] = take(f.schedules);
     const next = f.now.value + 2 * 86400_000;
     const result = {
-      tasks: [{ id: task.id, status: "continue" as const, progress: "Beta announced", message: "Beta" }],
-      next_check: new Date(next).toISOString(),
+      tasks: [{ id: task.id, status: "continue" as const, progress: "Beta announced", message: "Beta", next_check: new Date(next).toISOString() }],
     };
     assert.equal(f.schedules.complete([{ ...claim, txn_id: "stale" }], () => assert.fail(), result), false);
     for (const time of ["invalid", "2026-12-10T10:00:00", "2027-02-30T12:00:00Z", new Date(f.now.value).toISOString(),
       -1, 0.5, 8_640_000_000_000, Number.MAX_SAFE_INTEGER]) {
-      assert.throws(() => f.schedules.complete([claim], () => assert.fail(), { ...result, next_check: time }));
+      assert.throws(() => f.schedules.complete([claim], () => assert.fail(), { tasks: [{ ...result.tasks[0], next_check: time }] }));
     }
     assert.throws(() => f.schedules.complete([claim], ({ txn_id: txn }, message) => {
       f.db.prepare("INSERT INTO outbox VALUES(?,?)").run(txn, message);
@@ -416,6 +462,7 @@ test("completion, progress, next time and optional delivery commit under one val
     assert.equal(f.schedules.complete([claim], ({ txn_id: txn }, message) => f.db.prepare("INSERT INTO outbox VALUES(?,?)").run(txn, message), result), true);
     const updated = f.schedules.get(owner, task.id)!;
     assert.equal(updated.progress, "Beta announced");
+    assert.equal(updated.next_run, next);
     assert.equal(f.schedules.nextWake("a"), next);
     assert.equal(updated.state, "pending");
     assert.equal(updated.text, task.text);

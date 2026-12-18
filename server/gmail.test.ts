@@ -19,9 +19,9 @@ const initialTime = Date.parse("2026-11-06T04:00:00Z");
 const context = () => ({ signal: new AbortController().signal, callId: randomUUID() });
 function result(prompt: string, message: string | null, next_check: number | null = 600, progress: string | null = null): RuntimeReply {
   const tasks = JSON.parse(prompt.split("\n")[1]).tasks.map(({ id }: { id: string }, index: number) => ({
-    id, status: next_check === null ? "done" : "continue", message: index ? null : message, progress: index ? null : progress,
+    id, status: next_check === null ? "done" : "continue", message: index ? null : message, progress: index ? null : progress, next_check,
   }));
-  return { text: JSON.stringify({ tasks, next_check }) };
+  return { text: JSON.stringify({ tasks }) };
 }
 const rawMessage = (id: string, stamp: number, snippet = "Your parcel arrived") => ({
   id, internalDate: String(stamp), snippet,
@@ -213,7 +213,7 @@ test("Google offline consent uses a browser-bound, single-use callback, S256 and
     assert.doesNotMatch(JSON.stringify(status), /private-secret|refresh-fixture|access-fixture|fake-code/);
     const task = f.create();
     assert.equal(task.tool_binding, null);
-    f.clock.value = task.requested_at;
+    f.clock.value = task.next_run;
     await f.family.pollScheduled();
     assert.equal(f.runs.length, 1);
     assert.equal(f.runs[0].agent.tools, undefined);
@@ -545,19 +545,21 @@ test("the same private task can skip Gmail, search an empty inbox, then read a m
   } finally { await f.close(); }
 });
 
-test("a single Gmail lookup serves two staggered goals and Codex chooses one next wake", async () => {
+test("a single Gmail lookup serves aligned goals and only a continuing goal runs again", async () => {
   const f = fixture();
   try {
     const binding = await f.connect();
-    const important = f.create(), review = f.create({ text: "Watch for a review email", delay_seconds: 710 });
+    const important = f.create();
+    f.clock.value += 110_000;
+    const review = f.create({ text: "Watch for a review email", at: new Date(important.next_run).toISOString() });
     const before = f.google.calls.length;
-    f.clock.value = important.requested_at;
+    f.clock.value = important.next_run;
     const later = new Date(f.clock.value + 600_000).toISOString();
     f.google.messages.set("abc", rawMessage("abc", initialTime + 540_000, "Review approved"));
     f.options.run = async (agent, text) => {
       const { tasks } = JSON.parse(text.split("\n")[1]);
       assert.deepEqual(tasks.map(({ id }: any) => id), [important.id, review.id]);
-      assert.equal(Date.parse(tasks[1].requested_for), review.requested_at);
+      assert.equal(Date.parse(tasks[1].scheduled_for), review.next_run);
       assert.deepEqual(agent.tools!.definitions.map((d) => d.name), ["gmail_search", "gmail_read"]);
       assert.ok(agent.tools!.definitions.every((d) => (d.inputSchema.required as string[]).includes("task_ids")));
       for (const ids of [undefined, [], [review.id, "foreign-task"], [review.id, review.id]])
@@ -566,9 +568,9 @@ test("a single Gmail lookup serves two staggered goals and Codex chooses one nex
       const found = await search(agent, "is:unread", [important.id, review.id]);
       assert.match(found.text, /Review approved/);
       return { text: JSON.stringify({ tasks: [
-        { id: review.id, status: "done", progress: "Approved", message: "The review was approved." },
-        { id: important.id, status: "continue", progress: "Mailbox checked", message: null },
-      ], next_check: later }) };
+        { id: review.id, status: "done", progress: "Approved", message: "The review was approved.", next_check: null },
+        { id: important.id, status: "continue", progress: "Mailbox checked", message: null, next_check: later },
+      ] }) };
     };
     await Promise.all([f.family.pollScheduled(), f.family.pollScheduled()]);
     assert.equal(f.runs.length, 1);
@@ -583,9 +585,9 @@ test("a single Gmail lookup serves two staggered goals and Codex chooses one nex
       assert.equal(saved.tool_binding, binding);
       assert.equal(saved.tool_used, 1);
     }
-    f.clock.value = review.requested_at;
+    f.clock.value = Date.parse(later) - 1;
     await f.family.pollScheduled();
-    assert.equal(f.runs.length, 1, "the old per-task time never causes a second lookup");
+    assert.equal(f.runs.length, 1, "no additional lookup before the next check");
     f.options.run = async (agent, text) => {
       assert.doesNotMatch(text, /Watch for a review email/);
       assert.match(text, /Mailbox checked/);
@@ -599,6 +601,55 @@ test("a single Gmail lookup serves two staggered goals and Codex chooses one nex
     assert.equal(f.store.schedules.nextWake("a"), null);
     assert.equal(f.sends.length, 1);
     assert.equal(f.store.schedules.get(f.scope(), important.id)?.state, "done");
+  } finally { await f.close(); }
+});
+
+test("two inbox checks can stay aligned across a restart while tomorrow's task waits until 08:00", async () => {
+  let f = fixture();
+  try {
+    await f.connect();
+    const a = f.create(), b = f.create({ text: "Check for receipts", delay_seconds: 610 });
+    const c = f.create({ text: "Prepare the morning plan", at: "2026-11-07T08:00:00+08:00" });
+    f.clock.value = b.next_run;
+    for (const pass of [1, 2]) {
+      f.options.run = async (agent, text) => {
+        const { tasks } = JSON.parse(text.split("\n")[1]);
+        assert.deepEqual(tasks.map((task: any) => task.id), [a.id, b.id]);
+        assert.ok(!text.includes(c.id) && !text.includes(c.text));
+        assert.equal(f.store.schedules.get(f.scope(), c.id)?.active_run, null);
+        assert.equal(f.store.schedules.nextWake("a"), c.next_run);
+        await search(agent, "is:unread", [a.id, b.id]);
+        f.clock.value += 137;
+        return result(text, null, pass === 1 ? 600 : null);
+      };
+      await f.family.pollScheduled();
+      assert.equal(f.runs.length, 1);
+      assert.equal(f.google.calls.filter(({ url }) => url.pathname.endsWith("/messages")).length, pass);
+      assert.equal(f.store.db.prepare("SELECT count(*) n FROM schedule_runs WHERE schedule_id=?").get(c.id)!.n, 0);
+      if (pass === 1) {
+        const next = f.clock.value + 600_000;
+        const { dir, clock, google } = f;
+        await f.close(true);
+        f = fixture({ dir, clock, google });
+        for (const task of [a, b]) assert.equal(f.store.schedules.get(f.scope(), task.id)!.next_run, next);
+        assert.equal(f.store.schedules.nextWake("a"), next);
+        f.clock.value = next;
+      }
+    }
+    assert.equal(f.store.schedules.nextWake("a"), c.next_run);
+    assert.deepEqual(f.store.schedules.list(f.scope()).map((task) => task.id), [c.id]);
+    f.clock.value = c.next_run - 1;
+    await f.family.pollScheduled();
+    assert.equal(f.runs.length, 1);
+    f.options.run = async (_, text) => {
+      assert.deepEqual(JSON.parse(text.split("\n")[1]).tasks.map((task: any) => task.id), [c.id]);
+      return result(text, "Morning plan ready", null);
+    };
+    f.clock.value++;
+    await f.family.pollScheduled();
+    assert.equal(f.runs.length, 2);
+    assert.deepEqual(f.sends.map(({ text }) => text), ["Morning plan ready"]);
+    assert.equal(f.store.schedules.nextWake("a"), null);
   } finally { await f.close(); }
 });
 
@@ -621,7 +672,7 @@ test("a delegation cannot gain access to a different grant, Agent, room or a lat
       }
       return result(text, null, null);
     };
-    f.clock.value = earlier.requested_at;
+    f.clock.value = earlier.next_run;
     await f.family.pollScheduled();
     assert.deepEqual(visible, ["a"]);
     assert.equal(f.runs.length, 5);
@@ -649,7 +700,7 @@ test("a cancelled lease cannot start a Gmail lookup after room validation", asyn
       await search(agent).catch((e) => { error = e; });
       return result(text, "Obsolete response");
     };
-    f.clock.value = task.requested_at;
+    f.clock.value = task.next_run;
     await f.family.pollScheduled();
     assert.match(String(error), /no longer active/);
     assert.equal(f.google.calls.length, before);
@@ -670,15 +721,16 @@ test("an owner cancellation aborts the pending Gmail request and pauses only tha
       started.resolve(signal);
       return new Promise<Response>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     };
-    f.options.run = async (agent, text) => { await search(agent, "in:inbox", [task.id]); return result(text, "Late mail"); };
-    f.clock.value = task.requested_at;
+    f.options.run = async (agent, text) => { await search(agent, "in:inbox"); return result(text, "Late mail"); };
+    f.clock.value = task.next_run;
     const running = f.family.pollScheduled();
     const signal = await started.promise;
     await Promise.all([f.dm("cancel"), running]);
     assert.ok(signal.aborted);
     assert.equal(f.store.gmailBinding(f.scope()), grant);
     assert.equal(f.store.schedules.get(task, task.id)?.state, "needs_attention");
-    assert.equal(f.store.schedules.get(later, later.id)?.state, "needs_attention", "the whole submitted turn is uncertain");
+    assert.equal(f.store.schedules.get(later, later.id)?.state, "pending");
+    assert.equal(f.store.schedules.nextWake("a"), later.next_run);
     assert.equal(f.sends.length, 1);
     assert.match(f.sends[0].text, /interrupted/);
     await f.family.pollScheduled();
@@ -712,11 +764,11 @@ test("a question about new mail stays in the bound delivery and out of task list
     f.options.run = async (agent, text) => {
       await search(agent);
       return { text: JSON.stringify({ tasks: [
-        { id: job.id, status: "ask", message: "Is private-order-123 yours?", progress: "Private marker" },
-      ], next_check: null }) };
+        { id: job.id, status: "ask", message: "Is private-order-123 yours?", progress: "Private marker", next_check: null },
+      ] }) };
     };
     f.options.failDelivery = true;
-    f.clock.value = job.requested_at;
+    f.clock.value = job.next_run;
     await f.family.pollScheduled();
     const [out] = f.store.outbox("a");
     assert.equal(JSON.parse(out.payload).gmail_binding, binding);
@@ -737,7 +789,7 @@ test("delivery retries the same transaction across restart without replaying the
       await search(agent);
       return result(text, "New parcel", 600, "Reviewed");
     };
-    f.clock.value = task.requested_at;
+    f.clock.value = task.next_run;
     f.options.failDelivery = true;
     await f.family.pollScheduled();
     const txn = f.sends.at(-1).txn_id;
@@ -784,7 +836,7 @@ test("a failed search goes back to the Agent, which can change the query or repo
   try {
     await f.connect();
     const task = f.create();
-    f.clock.value = task.requested_at;
+    f.clock.value = task.next_run;
     const errors: string[] = [];
     f.google.override = ({ url }) => {
       if (url.searchParams.get("q") === "wrong") return Response.json({ error: "private-diagnostics" }, { status: 403 });
@@ -796,8 +848,8 @@ test("a failed search goes back to the Agent, which can change the query or repo
         return result(text, null, 13);
       }
       return { text: JSON.stringify({ tasks: [
-        { id: task.id, status: "blocked", message: "Please check Gmail access.", progress: "Lookup failed." },
-      ], next_check: null }) };
+        { id: task.id, status: "blocked", message: "Please check Gmail access.", progress: "Lookup failed.", next_check: null },
+      ] }) };
     };
     await f.family.pollScheduled();
     const get = () => f.store.schedules.get(f.scope(), task.id)!;
@@ -826,7 +878,7 @@ test("disconnect retires in-flight and queued owner and scheduled results, prese
     f.google.messages.set("one", rawMessage("one", f.clock.value + 10));
     f.options.failDelivery = true;
     f.options.run = async (agent, text) => {
-      if (agent.tools) await search(agent, "is:unread", agent.taskSource && agent.id === "a" ? [due.id] : undefined);
+      if (agent.tools) await search(agent, "is:unread");
       return agent.taskSource ? result(text, "Mail summary") : { text: "Mail reply" };
     };
     await f.dm("Show unread mail");
@@ -850,6 +902,7 @@ test("disconnect retires in-flight and queued owner and scheduled results, prese
     assert.equal(f.sends.length, sent);
     assert.equal(f.store.schedules.get(f.scope(), due.id)?.state, "cancelled");
     assert.equal(f.store.schedules.get(f.scope(), offline.id)?.state, "pending");
+    assert.equal(f.store.schedules.nextWake("a"), offline.next_run);
     assert.equal(f.store.schedules.get(f.scope("c"), otherTask.id)?.state, "pending");
   } finally { await f.close(); }
 });
@@ -858,16 +911,18 @@ test("mail in a shared turn protects every output without retiring unrelated wor
   const f = fixture();
   try {
     const binding = await f.connect();
-    const mail = f.create(), plan = f.create({ text: "Plan a walk" });
+    const mail = f.create(), plan = f.create({ text: "Plan a walk", delay_seconds: 600 });
+    f.clock.value = mail.next_run;
     f.options.failDelivery = true;
     f.options.run = async (agent) => {
       await search(agent, "in:inbox", [mail.id]);
       return { text: JSON.stringify({ tasks: [
-        { id: mail.id, status: "continue", progress: "Checked", message: null },
-        { id: plan.id, status: "continue", progress: "Private marker", message: "Private result" },
-      ], next_check: 60 }) };
+        { id: mail.id, status: "continue", progress: "Checked", message: null, next_check: 30 },
+        { id: plan.id, status: "continue", progress: "Private marker", message: "Private result", next_check: 60 },
+      ] }) };
     };
     await f.family.pollScheduled();
+    assert.equal(f.store.schedules.nextWake("a"), f.clock.value + 30_000);
     assert.equal(f.store.schedules.get(f.scope(), plan.id)?.tool_used, 0);
     assert.equal(f.store.schedules.get(f.scope(), mail.id)?.tool_used, 1);
     assert.equal(JSON.parse(f.store.outbox("a")[0].payload).gmail_binding, binding);
@@ -895,13 +950,13 @@ test("a failed task retirement rolls back the Gmail disconnect, wake and active 
   const f = fixture();
   try {
     const binding = await f.connect(), running = f.create(), pending = f.create();
-    f.clock.value = running.requested_at;
+    f.clock.value = running.next_run;
     const [wake] = f.store.schedules.due();
     const [first, second] = f.store.schedules.pending(wake);
     const earlier = f.store.schedules.claim(wake, [second]);
     assert.ok(f.store.schedules.useTool(earlier, binding));
     f.store.schedules.complete(earlier, () => {}, {
-      tasks: [{ id: pending.id, status: "continue", progress: null, message: null }], next_check: 0,
+      tasks: [{ id: pending.id, status: "continue", progress: null, message: null, next_check: 0 }],
     });
     f.clock.value++;
     const [claim] = f.store.schedules.claim(wake, [first]);

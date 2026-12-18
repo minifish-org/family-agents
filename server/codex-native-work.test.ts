@@ -147,7 +147,7 @@ test("a resumed wake rejects Sleep and can use a restricted helper in one turn",
   f.root.push("Saved");
   await f.run("Review this later.");
   const threadId = f.thread();
-  const result = JSON.stringify({ tasks: [{ id: "task", status: "done", message: "Checked", progress: null }], next_check: null });
+  const result = JSON.stringify({ tasks: [{ id: "task", status: "done", message: "Checked", progress: null, next_check: null }] });
   f.root.push(call("clock", "sleep", { duration_ms: 1 }), spawn, wait, result);
   f.child.push(exec('text(ALL_TOOLS.map(t => t.name));' + patch("wake.txt")), "Reviewed");
   const reply = await f.runtime.run({ id: "a", taskSource: "owner" }, defaults, "Review this now.");
@@ -179,7 +179,7 @@ test("a wake can use its read-only tools without granting them to a native helpe
     },
   };
   const lookup = exec('text(await tools.mcp__family_app__gmail_search({query:"subject:receipt"}));');
-  const reply = JSON.stringify({ tasks: [{ id: "task", status: "done", message: null, progress: null }], next_check: null });
+  const reply = JSON.stringify({ tasks: [{ id: "task", status: "done", message: null, progress: null, next_check: null }] });
   f.root.push(spawn, wait, lookup, reply);
   f.child.push(lookup, "No access");
   assert.equal((await f.runtime.run({ id: "a", taskSource: "owner", tools }, defaults, "Review mail.")).text, reply);

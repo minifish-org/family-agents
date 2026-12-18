@@ -2,6 +2,14 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Per-task check times
+
+On 18 December 2026 UTC, all 270 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. The tests used temporary data, local service fixtures and scripted model responses.
+
+- The [native tool test](server/runtime-tools-native.test.ts) created two inbox checks in separate turns. The second used `task_list` and copied the first check’s exact timestamp into `task_create`. The real App Server sent both tasks in one turn with one search. Each task received its own decision.
+- The [Gmail tests](server/gmail.test.ts) advanced a controlled clock through two shared checks and a restart. Equal delays stayed aligned. A third task due at 08:00 stayed out of both prompts and had no run record until its own deadline. After both checks finished, the single alarm moved to 08:00.
+- [Storage tests](server/schedules.test.ts) checked edits, cancellations, stale claims, late wakes and released reservations. [Migration tests](server/migration.test.ts) kept previously aligned version 5 checks together, preserved later deadlines and recovered unsubmitted work without replaying interrupted turns.
+
 ## One wake per Agent
 
 On 18 December 2026 UTC, 264 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. Both runs used temporary data, local services and scripted responses.

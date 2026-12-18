@@ -82,7 +82,7 @@ test("migration preserves prior credentials, private files, routes, ordering, pr
       const scope = store.scope("a", "!dm");
       assert.deepEqual(store.outbox("a")[0].mail.message, scope);
       const goal = store.schedules.get(scope, "goal")!;
-      assert.deepEqual([goal.requested_at, goal.version, goal.progress, goal.completion_criteria], [5000, 4, "Merchant approved", "I confirm receipt"]);
+      assert.deepEqual([goal.next_run, goal.version, goal.progress, goal.completion_criteria], [5000, 4, "Merchant approved", "I confirm receipt"]);
       assert.ok(!("checks" in goal) && !("unchanged" in goal));
       assert.deepEqual({ ...store.db.prepare("SELECT checks,unchanged FROM schedules WHERE id='goal'").get() }, { checks: 29, unchanged: 2 });
       assert.equal(store.db.prepare("SELECT txn_id FROM schedule_runs WHERE id='run'").get()!.txn_id, "previous-txn");
@@ -99,7 +99,7 @@ test("migration preserves prior credentials, private files, routes, ordering, pr
         assert.equal(claim.source_event_id, "$request");
         // This continuation would previously have hit both automatic pause limits.
         assert.ok(store.schedules.complete([claim], () => assert.fail(), {
-          tasks: [{ id: goal.id, status: "continue", progress: null, message: null }], next_check: 0,
+          tasks: [{ id: goal.id, status: "continue", progress: null, message: null, next_check: 0 }],
         }));
         const next = store.schedules.get(scope, "goal")!;
         assert.deepEqual([next.state, store.schedules.nextWake("a"), next.progress], ["pending", now + 1, goal.progress]);
@@ -131,7 +131,7 @@ test("upgrading a version 1 mailbox removes only fixed reminder wakes and preser
   db.close();
   const store = new Store(dir, () => 5000);
   try {
-    assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 5);
+    assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 6);
     const preserved = mailbox.filter((row) => row.seq !== 81);
     Object.assign(preserved[0], { target: "a", body: "{}" });
     assert.deepEqual(store.db.prepare("SELECT * FROM actor_messages ORDER BY seq").all(), preserved);
@@ -172,7 +172,7 @@ test("upgrading version 2 keeps committed output and turns old recurrence into c
   const store = new Store(dir, () => 5000);
   try {
     const scope = store.scope("a", "!dm");
-    assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 5);
+    assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 6);
     assert.deepEqual(store.outbox("a").map(({ id, payload }) => [id, payload]), [["z", reply]]);
     assert.equal(store.db.prepare("SELECT state FROM schedule_runs WHERE id='interrupted'").get()!.state, "done");
     assert.equal(store.schedules.get(scope, "reminder")!.version, 1);
@@ -182,7 +182,7 @@ test("upgrading version 2 keeps committed output and turns old recurrence into c
     assert.equal(claim.schedule.timing_hint, "Daily at 19:00 in Asia/Singapore");
     assert.equal(claim.occurrence_at, 5000);
     store.schedules.complete([claim], () => assert.fail(), {
-      tasks: [{ id: "goal", status: "done", progress: null, message: null }], next_check: null,
+      tasks: [{ id: "goal", status: "done", progress: null, message: null, next_check: null }],
     });
     assert.equal(store.schedules.get(scope, "goal")!.state, "done");
     assert.equal(store.db.prepare("SELECT COUNT(*) AS n FROM actor_messages WHERE actor='task'").get()!.n, 0);
@@ -211,10 +211,10 @@ for (const version of [2, 3]) {
     for (let attempt = 0; attempt < 2; attempt++) {
       const store = new Store(dir, () => 5000);
       try {
-        assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 5);
+        assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 6);
         const [wake] = store.schedules.due();
         const task = store.schedules.get(store.scope("a", "!dm"), "goal")!;
-        assert.deepEqual([task.id, task.version, wake.seq, task.requested_at], ["goal", 4, 42, 5000]);
+        assert.deepEqual([task.id, task.version, wake.seq, task.next_run], ["goal", 4, 42, 5000]);
         assert.equal(task.source, "owner");
         assert.equal(task.text, "Watch for a refund");
         assert.equal(task.tool_binding, "private-grant");
@@ -256,7 +256,7 @@ test("version 4 folds staggered alarms per Agent and keeps original requests and
   for (const pass of [1, 2]) {
     const store = new Store(dir, () => 4000);
     try {
-      assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 5);
+      assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 6);
       assert.deepEqual(store.db.prepare("SELECT seq,actor,target,at FROM actor_messages ORDER BY seq").all().map(Object.values),
         [[11, "matrix", "a", 0], [12, "task", "a", 4000], [13, "task", "b", 6000]]);
       assert.equal(store.db.prepare("SELECT txn_id FROM schedule_runs WHERE id='run'").get()!.txn_id, "previous-txn");
@@ -264,13 +264,87 @@ test("version 4 folds staggered alarms per Agent and keeps original requests and
       if (pass === 2) {
         const [wake] = store.schedules.due();
         const claims = store.schedules.claim(wake, store.schedules.pending(wake));
-        assert.deepEqual(claims.map(({ schedule: s }) => [s.id, s.requested_at, s.progress, s.version]),
-          [["goal", 5000, "Merchant approved", 4], ["reminder", 4000, "Second checkpoint", 1]]);
-        assert.ok(claims.every((claim) => claim.occurrence_at === 4000));
+        assert.deepEqual(claims.map(({ schedule: s }) => [s.id, s.next_run, s.progress, s.version]),
+          [["reminder", 4000, "Second checkpoint", 1]]);
+        assert.equal(claims[0].occurrence_at, 4000);
+        assert.equal(store.schedules.nextWake("a"), 5000);
         assert.equal(store.schedules.nextWake("b"), 6000);
       }
     } finally { store.close(); }
   }
+});
+
+test("version 5 keeps aligned checks on the saved alarm and leaves a later request until its own time", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-task-checks-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = previous(dir);
+  db.exec(`CREATE TABLE actor_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,target TEXT NOT NULL,
+    key TEXT NOT NULL,at INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(actor,target,key));
+    INSERT INTO actor_messages VALUES(25,'task','a','wake',9000,'{}');
+    UPDATE schedules SET kind='briefing',source='owner',state='pending',active_run=NULL,next_run=4000,
+      text='Another goal',progress='Second checkpoint' WHERE id='reminder';
+    UPDATE schedule_runs SET state='done',occurrence_at=8000;
+    INSERT INTO schedules SELECT 'tomorrow',agent_id,room_id,homeserver,agent_matrix_id,owner_matrix_id,kind,'Later',time_zone,
+      time,50000,state,active_run,last_error,'$later',call_id,request_hash,created,updated,version,source,
+      completion_criteria,NULL,checks,unchanged FROM schedules WHERE id='goal';
+    PRAGMA user_version=5`);
+  db.close();
+  let now = 8999;
+  const store = new Store(dir, () => now);
+  try {
+    assert.equal(store.db.prepare("PRAGMA user_version").get()!.user_version, 6);
+    assert.deepEqual(store.schedules.due(), []);
+    assert.equal(store.schedules.nextWake("a"), 9000);
+    now++;
+    const [wake] = store.schedules.due();
+    assert.equal(wake.seq, 25);
+    const claims = store.schedules.claim(wake, store.schedules.pending(wake));
+    assert.deepEqual(claims.map(({ schedule: s }) => [s.id, s.next_run, s.progress, s.version]),
+      [["goal", 9000, "Merchant approved", 4], ["reminder", 9000, "Second checkpoint", 1]]);
+    assert.equal(store.schedules.nextWake("a"), 50000);
+    assert.ok(store.schedules.complete(claims, () => assert.fail(), { tasks: claims.map(({ schedule }, i) => ({
+      id: schedule.id, status: "continue", next_check: i ? 20 : 10, progress: null, message: null,
+    })) }));
+  } finally { store.close(); }
+  now = 19_000;
+  const reopened = new Store(dir, () => now);
+  try {
+    const scope = reopened.scope("a", "!dm");
+    assert.deepEqual(["goal", "reminder", "tomorrow"].map((id) => reopened.schedules.get(scope, id)!.next_run),
+      [19_000, 29_000, 50_000]);
+    const [wake] = reopened.schedules.due();
+    assert.deepEqual(reopened.schedules.pending(wake).map((task) => task.id), ["goal"]);
+    assert.equal(reopened.db.prepare("SELECT count(*) n FROM schedule_runs").get()!.n, 4);
+    assert.equal(reopened.db.prepare("SELECT txn_id FROM schedule_runs WHERE id='run'").get()!.txn_id, "previous-txn");
+    assert.deepEqual(reopened.db.prepare("PRAGMA foreign_key_check").all(), []);
+  } finally { reopened.close(); }
+});
+
+test("version 5 restores an unsubmitted reservation ahead of a future alarm without replaying an active turn", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-reserved-check-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const db = previous(dir);
+  db.exec(`CREATE TABLE actor_messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,target TEXT NOT NULL,
+    key TEXT NOT NULL,at INTEGER NOT NULL,body TEXT NOT NULL,UNIQUE(actor,target,key));
+    INSERT INTO actor_messages VALUES(26,'task','a','wake',20000,'{}');
+    UPDATE schedules SET active_run='25' WHERE id='goal';
+    UPDATE schedule_runs SET occurrence_at=8000 WHERE id='run';
+    UPDATE schedules SET kind='briefing',source='web' WHERE id='reminder';
+    INSERT INTO schedules SELECT 'later',agent_id,room_id,homeserver,agent_matrix_id,owner_matrix_id,kind,'Later',time_zone,
+      time,6000,state,NULL,last_error,'$later',call_id,request_hash,created,updated,version,source,
+      completion_criteria,NULL,checks,unchanged FROM schedules WHERE id='goal';
+    PRAGMA user_version=5`);
+  db.close();
+  const store = new Store(dir, () => 10_000);
+  try {
+    const scope = store.scope("a", "!dm");
+    assert.equal(store.schedules.get(scope, "reminder")?.state, "needs_attention");
+    const [wake] = store.schedules.due();
+    const [retry] = store.schedules.claim(wake, store.schedules.pending(wake));
+    assert.equal(retry.schedule.id, "goal");
+    assert.equal(retry.occurrence_at, 8001);
+    assert.equal(store.schedules.nextWake("a"), 20_000);
+  } finally { store.close(); }
 });
 
 test("a failed migration rolls back all DDL, recovery and mail and can safely be retried", (t) => {
@@ -295,12 +369,12 @@ test("a newer schema is rejected before changing any pending or running state", 
   const dir = mkdtempSync(join(tmpdir(), "family-newer-schema-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = previous(dir);
-  db.exec("PRAGMA user_version=6");
+  db.exec("PRAGMA user_version=7");
   db.close();
   assert.throws(() => new Store(dir), /requires a newer version/);
   const saved = new DatabaseSync(join(dir, "application.sqlite"), { readOnly: true });
   try {
-    assert.equal(saved.prepare("PRAGMA user_version").get()!.user_version, 6);
+    assert.equal(saved.prepare("PRAGMA user_version").get()!.user_version, 7);
     assert.equal(saved.prepare("SELECT state FROM inbox WHERE event_id='$running'").get()!.state, "running");
     assert.equal(saved.prepare("SELECT status FROM agents WHERE id='a'").get()!.status, "Running");
     assert.equal(saved.prepare("SELECT 1 FROM sqlite_schema WHERE name='actor_messages'").get(), undefined);

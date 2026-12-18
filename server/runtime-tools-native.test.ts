@@ -44,7 +44,7 @@ test("native application tools upgrade existing history, rotate run capabilities
         const tasks = label === "OFFLINE TASK" ? [{ id: "offline" }] : JSON.parse(label.split("\n")[1]).tasks;
         const [{ id, goal, previous_progress }] = tasks;
         const answer = (status: string, message: string | null, progress: string | null, next_check: number | null) =>
-          JSON.stringify({ tasks: [{ id, status, message, progress }], next_check });
+          JSON.stringify({ tasks: [{ id, status, message, progress, next_check }] });
         if (goal === "Check Gmail for new receipts.") {
           if (!seen.has(label)) {
             seen.add(label);
@@ -57,9 +57,9 @@ test("native application tools upgrade existing history, rotate run capabilities
                 'text(await tools.mcp__family_app__gmail_read({message_id,task_ids}));',
               ].join("\n") };
           } else item.content[0].text = JSON.stringify({ tasks: [
-            { id: tasks[1].id, status: "continue", message: null, progress: "Checked the booking" },
-            { id, status: "done", message: "New receipt", progress: null },
-          ], next_check: 600 });
+            { id: tasks[1].id, status: "continue", message: null, progress: "Checked the booking", next_check: 600 },
+            { id, status: "done", message: "New receipt", progress: null, next_check: null },
+          ] });
         } else if (previous_progress === null)
           item.content[0].text = answer("continue", null, "Reviewed the order", 0);
         else if (previous_progress === "Reviewed the order")
@@ -248,7 +248,7 @@ test("native application tools upgrade existing history, rotate run capabilities
       assert.ok(id, "the native tool created a task");
       const saved = store.schedules.get(scope, id)!;
       assert.equal(saved.version, index + 1);
-      assert.equal(saved.requested_at, now + (index ? 86400_000 : 3600_000));
+      assert.equal(saved.next_run, now + (index ? 86400_000 : 3600_000));
       assert.equal(saved.state, index === 2 ? "cancelled" : "pending");
       assert.equal(deliveries.at(-1).text, "Finished " + text);
     }
@@ -257,7 +257,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     taskPrograms.set(followUp, 'text(await tools.mcp__family_app__task_create({text:"Review the order and follow up about collection",source:"owner",completion_criteria:"Ready for collection"}));');
     await send("$follow-up", followUp, "$parcel");
     const [task] = store.schedules.list(scope);
-    assert.equal(task.requested_at, now);
+    assert.equal(task.next_run, now);
     assert.equal(task.completion_criteria, "Ready for collection");
     const replies = deliveries.length;
     const before = configurations.length;
@@ -319,21 +319,26 @@ test("native application tools upgrade existing history, rotate run capabilities
     const watch = "Check my mail for new receipts.";
     taskPrograms.set(watch, 'text(await tools.mcp__family_app__task_create({text:"Check Gmail for new receipts.",completion_criteria:"A new receipt arrived",delay_seconds:600}));');
     await send("$watch", watch, "$mail");
-    const booking = "Keep an eye on changes to my booking too.";
-    taskPrograms.set(booking, 'text(await tools.mcp__family_app__task_create({text:"Watch Gmail for booking changes.",delay_seconds:750}));');
-    await send("$booking", booking, "$mail");
-    const monitor = store.schedules.list(scope).find((t) => t.text === "Watch Gmail for booking changes.")!;
-    assert.equal(monitor.requested_at, now + 750_000);
-    assert.equal(store.schedules.nextWake("a"), now + 600_000);
     const mailTask = store.schedules.list(scope).find((t) => t.text === "Check Gmail for new receipts.")!;
     assert.equal(mailTask.source, "owner");
-    assert.equal(mailTask.requested_at, now + 600_000);
+    assert.equal(mailTask.next_run, now + 600_000);
+    now += 21_537;
+    const booking = "Keep an eye on changes to my booking too.";
+    taskPrograms.set(booking, [
+      'const tasks = JSON.parse((await tools.mcp__family_app__task_list({})).content[0].text);',
+      'const at = tasks.find(t => t.text === "Check Gmail for new receipts.").next_check;',
+      'text(await tools.mcp__family_app__task_create({text:"Watch Gmail for booking changes.",at}));',
+    ].join("\n"));
+    await send("$booking", booking, "$mail");
+    const monitor = store.schedules.list(scope).find((t) => t.text === "Watch Gmail for booking changes.")!;
+    assert.equal(monitor.next_run, mailTask.next_run);
+    assert.equal(store.schedules.nextWake("a"), mailTask.next_run);
     assert.deepEqual(queries, ["subject:Booking"]);
     const metadataOf = (request: any) => JSON.parse(request.client_metadata["x-codex-turn-metadata"]);
     const ownerTurn = metadataOf(requests.at(-1));
     const count = requests.length;
     await runtime.deactivate();
-    now = mailTask.requested_at;
+    now = mailTask.next_run;
     await family.pollScheduled();
     assert.ifError(fixtureError);
     assert.equal(requests.length, count + 2);
@@ -407,7 +412,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     const spokenTask = "Review my travel plans later.";
     taskPrograms.set(spokenTask, 'text(await tools.mcp__family_app__task_create({text:"Review travel plans",delay_seconds:3600}));');
     await send("$voice-task", spokenTask, "$mail", marked);
-    assert.equal(store.schedules.list(scope).find((t) => t.text === "Review travel plans")?.requested_at, now + 3_600_000);
+    assert.equal(store.schedules.list(scope).find((t) => t.text === "Review travel plans")?.next_run, now + 3_600_000);
     const spokenRead = "Check my booking by voice.";
     taskPrograms.set(spokenRead, taskPrograms.get(read)!);
     await send("$voice-read", spokenRead, "$mail", marked);

@@ -193,7 +193,7 @@ test("stopped Agents leave due work pending and process one wake after downtime"
     assert.match(f.gateway.sent()[0].args.text, /Verified news/);
     assert.equal(f.runtime.runs.length, 1);
     const context = JSON.parse(f.runtime.runs[0].text.split("\n")[1]);
-    assert.equal(Date.parse(context.scheduled_for), schedule.requested_at);
+    assert.equal(Date.parse(context.tasks[0].scheduled_for), schedule.next_run);
     assert.equal(Date.parse(context.now), f.now.value);
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "done");
   } finally { await f.close(); }
@@ -386,10 +386,9 @@ const release = {
 } as const;
 const releaseUrl = "https://example.org/releases";
 function taskReply(text: string, result: Record<string, unknown>): RuntimeReply {
-  const { next_check = null, ...decision } = result;
   const tasks = JSON.parse(text.split("\n")[1]).tasks.map(({ id }: { id: string }) =>
-    ({ id, progress: null, message: null, ...decision }));
-  return { text: JSON.stringify({ tasks, next_check }) };
+    ({ id, progress: null, message: null, next_check: null, ...result }));
+  return { text: JSON.stringify({ tasks }) };
 }
 
 test("a threaded follow-up continues silently across two restarts and keeps the original task and conversation", async () => {
@@ -459,7 +458,7 @@ test("Codex can ask for confirmation when the owner made it part of the task", a
       source: "owner", text: "Check with me about the refund.",
       completion_criteria: "I confirm that the money reached my account.", delay_seconds: 1,
     }, f.request(1));
-    f.now.value = task.requested_at;
+    f.now.value = task.next_run;
     f.runtime.onRun = async (agent, text) => {
       assert.equal(agent.taskSource, "owner");
       assert.equal(agent.tools, undefined);
@@ -519,7 +518,7 @@ test("Codex can pause silently on a blocker and resume from saved progress on re
   const f = fixture();
   try {
     const task = f.store.schedules.create(f.scope, release, f.request(1));
-    f.now.value = task.requested_at;
+    f.now.value = task.next_run;
     f.runtime.onRun = async (_agent, text) => taskReply(text, { status: "blocked", progress: "The release page moved." });
     await f.family.pollScheduled();
     const paused = f.store.schedules.get(f.scope, task.id)!;
@@ -552,7 +551,7 @@ test("a natural-language cancellation received during a check invalidates its qu
   const gate = new Promise<void>((resolve) => { resume = resolve; });
   try {
     const job = f.store.schedules.create(f.scope, release, f.request(1));
-    f.now.value = job.requested_at;
+    f.now.value = job.next_run;
     f.runtime.onRun = async (agent, input) => {
       if (agent.taskSource) {
         started();
@@ -607,7 +606,7 @@ test("malformed decisions pause without publishing the proposed message or retry
     for (const [i, reply] of replies.entries()) {
       const job = f.store.schedules.create(f.scope, release, f.request(i + 1));
       f.runtime.onRun = async (_, text) => reply(text);
-      f.now.value = job.requested_at;
+      f.now.value = job.next_run;
       await f.family.pollScheduled();
       const current = f.store.schedules.get(f.scope, job.id)!;
       assert.equal(current.state, "needs_attention", "case " + i);
@@ -632,7 +631,7 @@ test("Codex decides when a public or private task meets the supplied criteria", 
       source: "owner", text: "Summarize our trip plan", completion_criteria: "All three days covered",
     } as const].entries()) {
       const job = f.store.schedules.create(f.scope, input, f.request(i));
-      f.now.value = job.requested_at;
+      f.now.value = job.next_run;
       f.runtime.onRun = async (agent, text) => {
         assert.equal(agent.taskSource, input.source);
         assert.equal(JSON.parse(text.split("\n")[1]).tasks[0].completion_criteria, input.completion_criteria);
@@ -691,7 +690,7 @@ test("an edit or cancellation invalidates unsent task messages, including during
     const f = fixture();
     try {
       const job = f.store.schedules.create(f.scope, release, f.request(1));
-      f.now.value = job.requested_at;
+      f.now.value = job.next_run;
       f.runtime.onRun = async (_agent, text) => taskReply(text, {
         status: "continue", progress: "Preview", message: "No stable release yet.", next_check: new Date(f.now.value + 86400_000).toISOString(),
       });
@@ -711,7 +710,7 @@ test("an edit or cancellation invalidates unsent task messages, including during
   }
 });
 
-test("one wake includes later requests and Codex independently finishes, defers and continues goals", async () => {
+test("a later goal stays out of the prompt until its first check and can then choose its own continuation", async () => {
   const f = fixture();
   try {
     f.runtime.nativeSearch = false;
@@ -723,14 +722,13 @@ test("one wake includes later requests and Codex independently finishes, defers 
       assert.equal(agent.tools, undefined);
       const context = JSON.parse(text.split("\n")[1]);
       assert.equal(Object.hasOwn(context, "schedule"), false);
-      if (context.tasks.length === 2) {
-        assert.deepEqual(context.tasks.map((item: any) => item.goal), [draft.text, review.text]);
-        assert.equal(Date.parse(context.tasks[1].requested_for), first + 21_000);
-        return { text: JSON.stringify({ tasks: [
-          { id: review.id, status: "continue", message: null, progress: null },
-          { id: draft.id, status: "done", message: "A new poem", progress: "Delivered" },
-        ], next_check: 21 }) };
+      assert.equal(context.tasks.length, 1);
+      if (context.tasks[0].id === draft.id) {
+        assert.ok(!text.includes(review.id) && !text.includes(review.text));
+        assert.equal(f.store.schedules.nextWake("a"), review.next_run);
+        return taskReply(text, { status: "done", message: "A new poem", progress: "Delivered" });
       }
+      assert.equal(Date.parse(context.tasks[0].scheduled_for), f.now.value);
       assert.equal(context.tasks[0].goal, review.text);
       if (context.tasks[0].previous_progress === null) return taskReply(text, {
         status: "continue", next_check: new Date(target).toISOString(), progress: "Draft", message: "Here is the draft",
@@ -781,8 +779,8 @@ test("a shared wake isolates threads and web access, retaining each original eve
       assert.equal(agent.taskSource, names[0] === goals[3] ? "web" : "owner");
       const next_check = names[0] === goals[2] ? 41 : 300;
       return { text: JSON.stringify({ tasks: tasks.map((task: any) => ({
-        id: task.id, status: "continue", message: task.goal + " ready", progress: "Checked",
-      })).reverse(), next_check }) };
+        id: task.id, status: "continue", message: task.goal + " ready", progress: "Checked", next_check,
+      })).reverse() }) };
     };
     const start = f.gateway.sent().length;
     assert.equal(f.store.schedules.due().length, 1);
@@ -806,9 +804,9 @@ test("owner changes admitted during a shared wake invalidate only the affected r
       started.resolve();
       await resume.promise;
       return { text: JSON.stringify({ tasks: [
-        { id: stop.id, status: "done", message: "Do not deliver", progress: "Obsolete" },
-        { id: keep.id, status: "continue", message: "Second report", progress: "In progress" },
-      ], next_check: 600 }) };
+        { id: stop.id, status: "done", message: "Do not deliver", progress: "Obsolete", next_check: null },
+        { id: keep.id, status: "continue", message: "Second report", progress: "In progress", next_check: 600 },
+      ] }) };
     }
     await taskTool(agent, "task_cancel", { id: stop.id, version: stop.version });
     await taskTool(agent, "task_create", { text: "A new request", delay_seconds: 60 });
@@ -830,21 +828,21 @@ test("owner changes admitted during a shared wake invalidate only the affected r
   } finally { resume.resolve(); await poll; await f.close(); }
 });
 
-test("missing, repeated, unknown or independently timed decisions cannot partially publish a shared wake", async () => {
-  for (const fault of ["missing", "duplicate", "unknown", "nested", "no-wake", "extra-wake", "invalid-time"]) {
+test("missing, repeated, unknown or invalid decisions cannot partially publish a shared wake", async () => {
+  for (const fault of ["missing", "duplicate", "unknown", "global", "missing-time", "no-wake", "extra-wake", "invalid-time"]) {
     const f = fixture();
     try {
       const one = f.check(1), two = f.check(2);
       f.now.value += 1000;
-      const first = { id: one.id, progress: "Partial", message: "Do not deliver", status: "done" };
-      const second = { ...first, id: two.id, status: fault === "extra-wake" ? "done" : "continue" };
+      const first = { id: one.id, progress: "Partial", message: "Do not deliver", status: "done", next_check: null };
+      const next_check = fault === "no-wake" ? null : fault === "invalid-time" ? "tomorrow" : 15;
+      const second = { ...first, id: two.id, status: fault === "extra-wake" ? "done" : "continue", next_check };
       const tasks: object[] = [first, second];
       if (fault === "missing") tasks.pop();
       if (fault === "duplicate") second.id = one.id;
       if (fault === "unknown") second.id = "other";
-      if (fault === "nested") tasks[1] = { ...second, next_check: 10 };
-      const next_check = fault === "no-wake" ? null : fault === "invalid-time" ? "tomorrow" : 15;
-      f.runtime.onRun = async () => ({ text: JSON.stringify({ tasks, next_check }) });
+      if (fault === "missing-time") tasks[1] = { ...second, next_check: undefined };
+      f.runtime.onRun = async () => ({ text: JSON.stringify({ tasks, ...(fault === "global" && { next_check }) }) });
       await f.family.pollScheduled();
       assert.equal(f.runtime.runs.length, 1);
       for (const task of f.store.schedules.list(f.scope)) {
@@ -867,7 +865,7 @@ test("a connected Agent without a model leaves all wakes pending until setup", a
     assert.match(f.store.agent("a").error!, /default model/);
     const offline = f.store.schedules.create(f.scope, { text: "Review my notes" }, f.request(1));
     const web = f.briefing();
-    f.now.value = web.requested_at;
+    f.now.value = web.next_run;
     await f.family.pollScheduled();
     assert.equal(f.store.schedules.get(f.scope, offline.id)!.state, "pending");
     assert.equal(f.store.schedules.get(f.scope, web.id)!.state, "pending");
@@ -916,7 +914,7 @@ test("inbox recovery preserves voice access to task changes and keeps unmarked a
       [["Upload", "$owner-1"], ["Saved", "$owner-2"]]);
     const [saved] = f.store.schedules.list(f.scope);
     assert.equal(f.store.schedules.list(f.scope).length, 1);
-    assert.equal(saved.requested_at, f.now.value + 60_000);
+    assert.equal(saved.next_run, f.now.value + 60_000);
     f.runtime.onRun = async (agent) => {
       const [{ id, version }] = await taskTool(agent, "task_list", {});
       await taskTool(agent, "task_update", { id, version, delay_seconds: 120 });
@@ -964,12 +962,12 @@ test("a continuation rejects duplicate results and stale validations for the pre
   const f = fixture();
   try {
     const task = f.check();
-    f.now.value = task.requested_at;
+    f.now.value = task.next_run;
     const [old] = f.store.schedules.due();
     const [group] = f.family.tasks.receive({ type: "pending", wake: old });
     const first = f.family.tasks.receive({ type: "claim", wake: old, group })!;
     assert.equal(f.family.tasks.receive({ type: "completed", task: first,
-      result: { tasks: [{ id: task.id, status: "continue", progress: "Reviewing", message: null }], next_check: 0 } }), true);
+      result: { tasks: [{ id: task.id, status: "continue", progress: "Reviewing", message: null, next_check: 0 }] } }), true);
     f.now.value++;
     const [current] = f.store.schedules.due();
     assert.equal(current.target, old.target);
@@ -981,7 +979,7 @@ test("a continuation rejects duplicate results and stale validations for the pre
     const next = f.family.tasks.receive({ type: "claim", wake: current, group: currentGroup })!;
     assert.notEqual(next.claims[0].txn_id, first.claims[0].txn_id);
     assert.notEqual(next.claims[0].run_id, first.claims[0].run_id);
-    const result = { tasks: [{ id: task.id, status: "done" as const, progress: null, message: "Finished" }], next_check: null };
+    const result = { tasks: [{ id: task.id, status: "done" as const, progress: null, message: "Finished", next_check: null }] };
     assert.equal(f.family.tasks.receive({ type: "completed", task: first, result }), false);
     assert.equal(f.family.tasks.receive({ type: "completed", task: next, result }), true);
     assert.equal(f.family.tasks.receive({ type: "completed", task: next, result }), false);
@@ -1007,12 +1005,12 @@ test("a busy Agent does not block independent Agents or duplicate a wake across 
     if (agent.id === "a") { entered.resolve(); await gate.promise; }
     return taskReply(text, { status: "done", message: "Checked" });
   };
-  f.now.value = job.requested_at;
+  f.now.value = job.next_run;
   const first = f.family.pollScheduled();
   try {
     await entered.promise;
     const other = f.check(3, route);
-    f.now.value = other.requested_at;
+    f.now.value = other.next_run;
     await Promise.all(Array.from({ length: 12 }, () => f.family.pollScheduled()));
     assert.equal(f.gateway.sent().length, 1);
     assert.equal(f.gateway.sent()[0].args.agent_id, "b");
@@ -1031,7 +1029,7 @@ test("startup waits for the Agent session before processing due work", { timeout
   f.runtime.initializeAgent = async () => { entered.resolve(); await gate.promise; };
   try {
     const job = f.check();
-    f.now.value = job.requested_at;
+    f.now.value = job.next_run;
     await f.family.init();
     await entered.promise;
     const polling = f.family.pollScheduled();
@@ -1128,7 +1126,7 @@ test("Gateway recovery after a failed restart leaves a busy Agent and its runtim
     assert.equal(attempts, 3);
     assert.equal(f.family.matrix.connected("a"), true);
     const job = f.check(2);
-    f.now.value = job.requested_at;
+    f.now.value = job.next_run;
     const polling = f.family.pollScheduled();
     assert.equal(f.store.schedules.get(f.scope, job.id)?.state, "pending");
     assert.equal(f.runtime.runs.length, 1);
@@ -1147,7 +1145,7 @@ test("Gateway loss before a check preserves its wake, while loss after inference
     const f = fixture();
     try {
       const job = f.briefing();
-      f.now.value = job.requested_at;
+      f.now.value = job.next_run;
       const [wake] = f.store.host.ready("task");
       f.gateway.afterValidate = () => {
         if (f.gateway.validations !== (beforeClaim ? 1 : 2)) return;
@@ -1174,7 +1172,7 @@ test("a room read failure keeps a model wake pending until a verified routing de
   const f = fixture();
   try {
     const job = f.briefing();
-    f.now.value = job.requested_at;
+    f.now.value = job.next_run;
     f.gateway.afterValidate = () => { throw new Error("Temporary timeout"); };
     await f.family.pollScheduled();
     assert.equal(f.store.schedules.get(f.scope, job.id)?.state, "pending");
@@ -1190,7 +1188,7 @@ test("a room read failure keeps a model wake pending until a verified routing de
 test("a check finishing with Stop queued cannot run owner input admitted after Stop", { timeout: 5000 }, async () => {
   const f = fixture(), entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
   const task = f.briefing();
-  f.now.value = task.requested_at;
+  f.now.value = task.next_run;
   f.runtime.onRun = async (agent, text) => {
     if (!agent.taskSource) return { text: "Owner reply" };
     entered.resolve();
@@ -1216,7 +1214,7 @@ test("a check finishing with Stop queued cannot run owner input admitted after S
 test("an owner cancellation admitted during final eligibility validation suppresses publication", async () => {
   const f = fixture(), arrived = Promise.withResolvers<void>(), releaseCheck = Promise.withResolvers<void>();
   const task = f.store.schedules.create(f.scope, release, f.request(1));
-  f.now.value = task.requested_at;
+  f.now.value = task.next_run;
   const request = f.gateway.request.bind(f.gateway);
   f.gateway.request = async (op, args) => {
     const result = await request(op, args);

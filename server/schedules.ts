@@ -34,8 +34,8 @@ export type Schedule = ScheduleScope & {
   progress_private: number;
   text: string;
   time_zone: string;
-  /** Original or edited timing context. Only the Agent mailbox drives the clock. */
-  requested_at: number;
+  /** Next check while pending, or the last scheduled occurrence otherwise. */
+  next_run: number;
   state: ScheduleState;
   active_run: string | null;
   last_error: string | null;
@@ -54,8 +54,7 @@ type Options = {
   now?: () => number; defaultTimeZone?: string; maxActivePerAgent?: number; recover?: boolean;
   toolBinding?: (scope: ScheduleScope) => string | undefined;
 };
-type StoredSchedule = Omit<Schedule, "requested_at" | "timing_hint"> & {
-  next_run: number;
+type StoredSchedule = Omit<Schedule, "timing_hint"> & {
   gmail?: string | null;
   checks?: number;
   unchanged?: number;
@@ -128,8 +127,8 @@ export function scheduleReceipt(task: Schedule, wake: number | null) {
     text: task.text, state: task.state, time_zone: task.time_zone,
     ...(task.source && { source: task.source }),
     ...(task.timing_hint && { timing_hint: task.timing_hint }),
-    ...(active && { requested_for: new Date(task.requested_at).toISOString() }),
-    ...(active && wake !== null && { agent_wake: new Date(wake).toISOString(), local_time: scheduleLocalTime(wake, task.time_zone) }),
+    ...(task.state === "pending" && { next_check: new Date(task.next_run).toISOString(), local_time: scheduleLocalTime(task.next_run, task.time_zone) }),
+    ...(active && wake !== null && { agent_wake: new Date(wake).toISOString() }),
     ...(task.completion_criteria && { completion_criteria: task.completion_criteria }),
     ...(!task.tool_used && !task.progress_private && task.progress && { progress: task.progress }),
     ...(task.last_error && { message: task.last_error }),
@@ -152,7 +151,7 @@ function wakeTime(choice: string | number, now: number): number {
 function taskFields(input: TaskUpdate, now: number, defaultZone: string, prior?: Schedule) {
   const fields = ["text", "source", "time_zone", "at", "delay_seconds", "completion_criteria", "owner_update"];
   if (Object.keys(input).some((key) => !fields.includes(key)))
-    throw new AppError(400, "Specify the goal and an optional wake for the Agent.");
+    throw new AppError(400, "Specify the goal and an optional check time for this task.");
   const source = input.source === undefined ? prior?.source ?? "owner" : input.source;
   if (source !== "web" && source !== "owner") throw new AppError(400, "Choose web or owner as the task source.");
   const text = required(input.text === undefined ? prior?.text : input.text, "Task instructions", 2048);
@@ -189,6 +188,7 @@ export class ScheduleStore {
       if (version < 4 && columns.has("gmail")) this.upgradeMailTasks();
       if (version < 3) this.upgradeTasks();
       if (version < 5) this.upgradeWakes();
+      if (version === 5) this.restoreChecks();
       if (options.recover !== false) this.recoverInterrupted();
     });
   }
@@ -246,7 +246,7 @@ export class ScheduleStore {
     }
   }
 
-  /** Fold old per-task alarms into one per Agent. Preserve the original dates as prompt context. */
+  /** Fold old per-task alarms into one per Agent without changing the task deadlines. */
   private upgradeWakes() {
     const legacy = this.db.prepare(`SELECT m.seq,s.agent_id FROM actor_messages m JOIN schedules s ON s.id=m.target
       WHERE m.actor='task' AND m.key='wake' AND s.state='pending' ORDER BY m.at,m.seq`).all();
@@ -262,45 +262,42 @@ export class ScheduleStore {
     }
   }
 
+  /** Version 5 kept the initial request in next_run and advanced only the shared alarm. */
+  private restoreChecks() {
+    this.db.exec(`UPDATE schedules AS s SET next_run=max(next_run,
+      coalesce((SELECT at FROM actor_messages WHERE actor='task' AND target=s.agent_id AND key='wake'
+        AND s.active_run IS NULL),next_run),
+      coalesce((SELECT max(occurrence_at)+1 FROM schedule_runs WHERE schedule_id=s.id),next_run))
+      WHERE state='pending'`);
+    for (const { agent_id } of this.db.prepare(`SELECT agent_id FROM schedules WHERE state='pending'
+      UNION SELECT target FROM actor_messages WHERE actor='task'`).all()) this.syncWake(String(agent_id));
+  }
+
   nextWake(agentId: string): number | null {
     const row = this.db.prepare("SELECT at FROM actor_messages WHERE actor='task' AND target=? AND key='wake'").get(agentId);
     return row ? Number(row.at) : null;
   }
 
-  /** A new owner request or another isolated conversation may bring the single alarm forward. */
-  private arm(agentId: string, at: number, replace = false) {
-    const prior = this.nextWake(agentId);
-    // Same-millisecond edits and immediate continuations need a fresh occurrence and Matrix transaction.
-    const last = this.db.prepare(`SELECT max((SELECT max(occurrence_at) FROM schedule_runs WHERE schedule_id=s.id)) AS at
-      FROM schedules s WHERE agent_id=? AND state IN ('pending','running')`).get(agentId)!.at;
-    if (prior !== null && !replace) at = Math.min(prior, at);
-    if (last !== null) at = Math.max(at, Number(last) + 1);
-    if (prior === at) return;
+  /** Reserved tasks already belong to a wake. Only unclaimed checks need a clock entry. */
+  private syncWake(agentId: string) {
+    const at = this.db.prepare(`SELECT min(next_run) AS at FROM schedules
+      WHERE agent_id=? AND state='pending' AND active_run IS NULL`).get(agentId)!.at;
+    if (at === this.nextWake(agentId)) return;
     this.host.stop("task", agentId);
-    this.host.sendAt("task", agentId, "wake", {}, at);
-  }
-
-  private hasWaiting(agentId: string, exceptId?: string) {
-    return !!this.db.prepare(`SELECT 1 FROM schedules WHERE agent_id=? AND state='pending'
-      AND active_run IS NULL AND id IS NOT ? LIMIT 1`).get(agentId, exceptId ?? null);
-  }
-
-  private disarmIfIdle(agentId: string) {
-    if (!this.hasWaiting(agentId)) this.host.stop("task", agentId);
+    if (at !== null) this.host.sendAt("task", agentId, "wake", {}, Number(at));
   }
 
   private record(row: unknown): Schedule | null {
     if (!row) return null;
     const value = row as StoredSchedule;
     const { source_event_id: _, call_id: __, request_hash: ___, kind, time, interval_minutes,
-      gmail: _legacy, checks: _checks, unchanged: _unchanged, next_run, ...task } = value;
+      gmail: _legacy, checks: _checks, unchanged: _unchanged, ...task } = value;
     // A saved cadence is context for the Agent. It never schedules the next occurrence here.
     const hint = time ? `Daily at ${time} in ${task.time_zone}` : interval_minutes ? `Every ${interval_minutes} minutes` : undefined;
     return {
       ...task,
       source: kind === "reminder" ? null : task.source ?? "web",
       ...(hint && kind !== "reminder" && { timing_hint: hint }),
-      requested_at: next_run,
     };
   }
 
@@ -334,7 +331,7 @@ export class ScheduleStore {
         VALUES(?,?,?,?,?,?,'briefing',?,?,?,'pending',?,?,?,?,?,?,?,?)`)
         .run(id, ...values, fields.text, fields.zone, at, event, call, hash, now, now,
           fields.source, fields.criteria, fields.source === "owner" ? this.toolBinding?.(scope) ?? null : null);
-      this.arm(scope.agent_id, at);
+      this.syncWake(scope.agent_id);
       return this.get(scope, id)!;
     });
   }
@@ -351,7 +348,7 @@ export class ScheduleStore {
         if (input.complete !== true || Object.keys(input).length !== 1)
           throw new AppError(400, "Use complete by itself to finish the task.");
         this.db.prepare("UPDATE schedules SET state='done',active_run=NULL,version=version+1,last_error=NULL,updated=? WHERE id=?").run(now, task.id);
-        this.disarmIfIdle(task.agent_id);
+        this.syncWake(task.agent_id);
         return this.get(scope, id)!;
       }
       if (!Object.keys(input).length && task.state !== "needs_attention")
@@ -368,14 +365,15 @@ export class ScheduleStore {
       const binding = fields.source === "owner" ? this.toolBinding?.(scope) ?? null : null;
       if (task.tool_used && fields.source === "owner" && binding !== task.tool_binding)
         throw new AppError(403, "The original access grant is unavailable. Reconnect before resuming this task.");
+      // An immediate resume must not reuse the previous occurrence or its Matrix transaction.
+      const last = this.db.prepare("SELECT max(occurrence_at) AS at FROM schedule_runs WHERE schedule_id=?").get(task.id)!.at;
+      const next = fields.next === undefined ? task.next_run : Math.max(fields.next, Number(last ?? -1) + 1);
       this.db.prepare(`UPDATE schedules SET text=?,time_zone=?,next_run=?,source=?,completion_criteria=?,tool_binding=?,tool_used=?,
         time=CASE WHEN ? THEN time END,interval_minutes=CASE WHEN ? THEN interval_minutes END,
         progress=?,progress_private=?,version=version+1,state='pending',active_run=NULL,last_error=NULL,updated=? WHERE id=?`)
-        .run(fields.text, fields.zone, fields.next ?? task.requested_at, fields.source, fields.criteria, binding,
+        .run(fields.text, fields.zone, next, fields.source, fields.criteria, binding,
           binding ? task.tool_used : 0, +keepHint, +keepHint, progress, keepProgress ? task.progress_private : 0, now, task.id);
-      if (fields.next !== undefined || task.active_run) {
-        this.arm(scope.agent_id, fields.next ?? now, !this.hasWaiting(scope.agent_id, task.id));
-      }
+      this.syncWake(scope.agent_id);
       return this.get(scope, id)!;
     });
   }
@@ -389,7 +387,7 @@ export class ScheduleStore {
           throw new AppError(409, "This task changed. List tasks before cancelling it.");
         this.db.prepare("UPDATE schedules SET state='cancelled',version=version+1,active_run=NULL,last_error=NULL,updated=? WHERE id=?").run(this.now(), schedule.id);
         this.db.prepare("UPDATE schedule_runs SET state='cancelled',updated=? WHERE schedule_id=? AND state IN ('pending','running','needs_attention')").run(this.now(), schedule.id);
-        this.disarmIfIdle(schedule.agent_id);
+        this.syncWake(schedule.agent_id);
       }
       return this.get(scope, schedule.id);
     });
@@ -408,7 +406,7 @@ export class ScheduleStore {
       this.db.prepare("UPDATE schedule_runs SET state='needs_attention',updated=? WHERE schedule_id=? AND state='running'")
         .run(now, task.id);
     }
-    this.disarmIfIdle(agentId);
+    this.syncWake(agentId);
   }
 
   /** A disconnected grant retires only tasks that used it. */
@@ -426,7 +424,7 @@ export class ScheduleStore {
       // A shared turn may have seen mail while working on an unrelated goal. Retain the goal without that context.
       if (binding) this.db.prepare(`UPDATE schedules SET progress=NULL,progress_private=0
         WHERE agent_id=? AND tool_binding=? AND tool_used=0 AND progress_private=1`).run(id, binding);
-      this.disarmIfIdle(id);
+      this.syncWake(id);
       return retired.length;
     });
   }
@@ -438,27 +436,29 @@ export class ScheduleStore {
     const ready = this.host.ready("task", wake.target, 1)[0];
     if (ready?.seq !== wake.seq || ready.at !== wake.at) return [];
     return this.db.prepare(`SELECT * FROM schedules WHERE agent_id=? AND state='pending' AND active_run IS NULL
-      ORDER BY created,rowid`).all(wake.target).map((row) => ({
+      AND next_run<=? ORDER BY next_run,created,rowid`).all(wake.target, this.now()).map((row) => ({
         ...this.record(row)!, source_event_id: String(row.source_event_id),
       }));
   }
 
   /** The first validated group consumes the alarm and reserves the rest for this same wake. */
   private reserve(wake: AgentWake, tasks: PendingTask[]) {
-    const token = String(wake.seq);
+    const token = String(wake.seq), now = this.now();
     const read = this.db.prepare(`SELECT active_run FROM schedules WHERE id=? AND ${scopeWhere}
-      AND state='pending' AND version=? AND source_event_id=? AND kind='briefing' AND coalesce(source,'web')=? AND tool_binding IS ?`);
+      AND state='pending' AND version=? AND source_event_id=? AND kind='briefing' AND coalesce(source,'web')=? AND tool_binding IS ?
+      AND next_run=? AND next_run<=?`);
     const reserved: PendingTask[] = [], fresh: PendingTask[] = [];
     for (const task of tasks) {
       if (task.agent_id !== wake.target) continue;
-      const row = read.get(task.id, ...scopeValues(task), task.version, task.source_event_id, task.source, task.tool_binding);
+      const row = read.get(task.id, ...scopeValues(task), task.version, task.source_event_id, task.source, task.tool_binding, task.next_run, now);
       if (row?.active_run === token) reserved.push(task);
       if (row?.active_run === null) fresh.push(task);
     }
     if (reserved.length || !fresh.length || this.nextWake(wake.target) !== wake.at) return reserved;
     return this.host.receive(wake, () => {
-      this.db.prepare(`UPDATE schedules SET active_run=? WHERE agent_id=? AND state='pending' AND active_run IS NULL`)
-        .run(token, wake.target);
+      this.db.prepare(`UPDATE schedules SET active_run=? WHERE agent_id=? AND state='pending' AND active_run IS NULL AND next_run<=?`)
+        .run(token, wake.target, now);
+      this.syncWake(wake.target);
       return fresh;
     }) ?? [];
   }
@@ -468,7 +468,7 @@ export class ScheduleStore {
     transaction(this.db, () => {
       const pending = this.db.prepare(`UPDATE schedules SET active_run=NULL
         WHERE agent_id=? AND state='pending' AND active_run=?`).run(wake.target, String(wake.seq));
-      if (pending.changes && this.nextWake(wake.target) === null) this.arm(wake.target, wake.at);
+      if (pending.changes) this.syncWake(wake.target);
     });
   }
 
@@ -485,16 +485,16 @@ export class ScheduleStore {
     return transaction(this.db, () => {
       const now = this.now(), claims: ScheduleClaim[] = [];
       for (const task of this.reserve(wake, tasks)) {
-        const run = randomUUID(), txn = "schedule-" + createHash("sha256").update(`${task.id}:${wake.at}`).digest("hex");
+        const run = randomUUID(), txn = "schedule-" + createHash("sha256").update(`${task.id}:${task.next_run}`).digest("hex");
         const saved = this.db.prepare(`INSERT INTO schedule_runs VALUES(?,?,?,?,'running',NULL,?,?)
-          ON CONFLICT(schedule_id,occurrence_at) DO NOTHING`).run(run, task.id, wake.at, txn, now, now);
+          ON CONFLICT(schedule_id,occurrence_at) DO NOTHING`).run(run, task.id, task.next_run, txn, now, now);
         if (!saved.changes) {
           this.hold(wake, [task], "This occurrence was already processed. Review the task before resuming.");
           continue;
         }
         this.db.prepare("UPDATE schedules SET state='running',active_run=?,last_error=NULL,updated=? WHERE id=?").run(run, now, task.id);
         claims.push({ schedule: this.get(task, task.id)!, source_event_id: task.source_event_id,
-          run_id: run, txn_id: txn, occurrence_at: wake.at });
+          run_id: run, txn_id: txn, occurrence_at: task.next_run });
       }
       return claims;
     });
@@ -517,7 +517,7 @@ export class ScheduleStore {
   private leased(claim: ScheduleClaim) {
     const current = this.get(claim.schedule, claim.schedule.id);
     if (!current || current.state !== "running" || current.active_run !== claim.run_id
-      || current.version !== claim.schedule.version) return null;
+      || current.version !== claim.schedule.version || current.next_run !== claim.occurrence_at) return null;
     const run = this.db.prepare("SELECT txn_id FROM schedule_runs WHERE id=? AND schedule_id=? AND occurrence_at=? AND state='running'")
       .get(claim.run_id, current.id, claim.occurrence_at);
     return run?.txn_id === claim.txn_id ? current : null;
@@ -530,18 +530,19 @@ export class ScheduleStore {
       const decisions = new Map(result.tasks.map((item) => [item.id, item]));
       if (decisions.size !== claims.length || result.tasks.length !== claims.length ||
           claims.some(({ schedule }) => !decisions.has(schedule.id))) throw new AppError(400, "Expected one decision per task.");
-      // An owner message may have cancelled one task while its siblings can still commit.
+      // Resolve all delays against one instant. Even an immediate check needs a fresh occurrence.
+      const now = this.now(), earliest = Math.max(...claims.map((claim) => claim.occurrence_at)) + 1;
       const live = claims.flatMap((claim) => {
         const current = this.leased(claim);
-        return current ? [{ claim, current, decision: decisions.get(current.id)! }] : [];
+        if (!current) return [];
+        const decision = decisions.get(current.id)!;
+        if ((decision.status === "continue") !== (decision.next_check !== null))
+          throw new AppError(400, "Choose a next check only for a continuing task.");
+        const next = decision.next_check === null ? current.next_run : Math.max(wakeTime(decision.next_check, now), earliest);
+        return [{ claim, current, decision, next }];
       });
       if (!live.length) return false;
-      const now = this.now();
-      const continuing = live.some(({ decision }) => decision.status === "continue");
-      if (result.tasks.some((task) => task.status === "continue") !== (result.next_check !== null))
-        throw new AppError(400, "Choose one Agent wake only when work continues.");
-      const next = continuing ? wakeTime(result.next_check!, now) : null;
-      for (const { claim, current, decision } of live) {
+      for (const { claim, current, decision, next } of live) {
         const sensitive = current.tool_used || current.progress_private || mailBinding;
         const binding = mailBinding ?? (sensitive ? current.tool_binding : undefined);
         if (sensitive && (!binding || current.tool_binding !== binding || binding !== this.toolBinding?.(current)))
@@ -554,11 +555,11 @@ export class ScheduleStore {
         }
         const attention = binding ? "Review this task in the original conversation." : message?.slice(0, 1024);
         this.db.prepare("UPDATE schedule_runs SET state='done',updated=? WHERE id=? AND state='running'").run(now, claim.run_id);
-        this.db.prepare(`UPDATE schedules SET state=?,active_run=NULL,last_error=?,progress=?,progress_private=?,updated=?
-          WHERE id=?`).run(state, state === "needs_attention" ? attention ?? null : null, progress ?? current.progress,
+        this.db.prepare(`UPDATE schedules SET state=?,active_run=NULL,next_run=?,last_error=?,progress=?,progress_private=?,updated=?
+          WHERE id=?`).run(state, next, state === "needs_attention" ? attention ?? null : null, progress ?? current.progress,
             progress === null ? current.progress_private : Number(!!binding), now, current.id);
       }
-      if (next !== null) this.arm(live[0].current.agent_id, next);
+      this.syncWake(live[0].current.agent_id);
       return true;
     });
   }
@@ -581,7 +582,7 @@ export class ScheduleStore {
       this.db.prepare("UPDATE schedules SET state='needs_attention',active_run=NULL,last_error=?,updated=? WHERE state='running'").run(message, now);
       // No model call was submitted for a reservation that never became a running lease.
       for (const row of this.db.prepare("UPDATE schedules SET active_run=NULL WHERE state='pending' AND active_run IS NOT NULL RETURNING agent_id").all())
-        if (this.nextWake(String(row.agent_id)) === null) this.arm(String(row.agent_id), now);
+        this.syncWake(String(row.agent_id));
     });
   }
 }

@@ -52,7 +52,7 @@ test("Codex can delegate work now without asking the owner for a schedule", asyn
     const tools = f.make();
     const schema = familyToolDefinitions[0].inputSchema;
     assert.deepEqual(schema.required, ["text"]);
-    assert.match(familyToolInstructions(), /Choose the next wake yourself/);
+    assert.match(familyToolInstructions(), /Choose when to check each task/);
     for (const [key, value] of Object.entries({ action: "message", schedule: "daily", interval_minutes: 10, time: "10:30", gmail_query: "in:inbox", gmail_empty_delay_seconds: 60 })) {
       assert.ok(!Object.hasOwn(schema.properties as object, key));
       await assert.rejects(tools.execute("task_create", { text: "Do not save", [key]: value }, f.context()), /unsupported/);
@@ -85,11 +85,34 @@ test("Codex can set a wake beyond one year at creation, on edit and after a turn
     for (const next_check of [delay, "2036-11-07T19:00:00Z"]) {
       const [wake] = f.schedules.due(), claims = f.schedules.claim(wake, f.schedules.pending(wake));
       f.schedules.complete(claims, () => assert.fail(), {
-        tasks: [{ id: task.id, status: "continue", progress: null, message: null }], next_check,
+        tasks: [{ id: task.id, status: "continue", progress: null, message: null, next_check }],
       });
       f.now.value = typeof next_check === "number" ? f.now.value + delay * 1000 : Date.parse(next_check);
       assert.equal(f.schedules.nextWake(scope.agent_id), f.now.value);
     }
+  } finally { f.close(); }
+});
+
+test("a new task can copy a compatible check from task_list without moving earlier work", async () => {
+  const f = fixture();
+  try {
+    const tools = f.make();
+    f.now.value += 137;
+    const first = decode(await tools.execute("task_create", { text: "Watch receipts", delay_seconds: 600 }, f.context()));
+    const earlier = decode(await tools.execute("task_create", { text: "Review notes", delay_seconds: 60 }, f.context("notes")));
+    f.now.value += 5103;
+    const tasks = decode(await tools.execute("task_list", {}, f.context("list")));
+    const match = tasks.find((task: any) => task.id === first.id);
+    assert.equal(match.next_check, first.next_check);
+    assert.equal(match.agent_wake, earlier.next_check);
+    const second = decode(await tools.execute("task_create", { text: "Watch bookings", at: match.next_check }, f.context("second")));
+    assert.equal(second.next_check, first.next_check);
+    assert.equal(second.agent_wake, earlier.next_check);
+    await tools.execute("task_cancel", { id: earlier.id, version: earlier.version }, f.context("cancel"));
+    f.now.value = Date.parse(first.next_check);
+    const wakes = f.schedules.due();
+    assert.equal(wakes.length, 1);
+    assert.deepEqual(f.schedules.pending(wakes[0]).map((task) => task.id), [first.id, second.id]);
   } finally { f.close(); }
 });
 
@@ -115,8 +138,10 @@ test("one owner task API creates, lists, edits and cancels offline and web tasks
     const ref = { id: created.id, version: created.version };
     const changed = decode(await tools.execute("task_update", { ...ref, at: "2026-11-07T09:00:00+08:00" }, f.context("edit")));
     assert.equal(changed.id, created.id);
-    assert.equal(changed.requested_for, "2026-11-07T01:00:00.000Z");
-    assert.equal(changed.agent_wake, briefing.agent_wake);
+    assert.equal(changed.next_check, "2026-11-07T01:00:00.000Z");
+    assert.equal(changed.local_time, "2026-11-07 09:00 Asia/Singapore");
+    assert.equal(changed.agent_wake, briefing.next_check);
+    assert.notEqual(changed.agent_wake, changed.next_check);
     assert.equal(listed[0].agent_wake, listed[1].agent_wake);
     assert.equal(changed.version, ref.version + 1);
     await assert.rejects(tools.execute("task_update", { ...ref, delay_seconds: 712 }, f.context("stale")), /changed/);
@@ -141,7 +166,7 @@ test("the owner can answer a paused task or confirm completion without providing
     const pause = () => {
       const [wake] = f.schedules.due(), claims = f.schedules.claim(wake, f.schedules.pending(wake));
       f.schedules.complete(claims, () => {}, {
-        tasks: [{ id: saved.id, status: "ask", message: "Which city?", progress: null }], next_check: null,
+        tasks: [{ id: saved.id, status: "ask", message: "Which city?", progress: null, next_check: null }],
       });
     };
     pause();

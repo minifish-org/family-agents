@@ -20,12 +20,12 @@ All four implementation phases are complete. Task state and wakeups use the exis
 
 - Reuse `ScheduleStore`, `schedules`, `schedule_runs` and the durable outbox. Keep one next wake per Agent and one stable ID per task. Give each task its own lease and delivery transaction at a wake. Preserve existing rows, due times, routing and cancellation. Retire fixed reminders without converting literal text into model input.
 - Use `task_create`, `task_list`, `task_update` and `task_cancel`. Resolve requests against saved tasks, clarify ambiguous matches and confirm only committed changes. Require an explicit owner request for mutations.
-- Let Codex choose the next wake within the owner's constraints. Run messages and wakes through the same Agent execution path. Use one ordinary Codex turn per model request. Present all pending goals in each authorized conversation and permission scope together. Commit one decision per task and one shared next wake when needed. Preserve timezone, quota, leases and delivery retries.
+- Let Codex choose each task’s next check within the owner's constraints. Run messages and wakes through the same Agent execution path. Use one ordinary Codex turn per model request. Present only due goals in each authorized conversation and permission scope. Commit one decision per task and keep one Agent wake at the earliest pending check. Preserve timezone, quota, leases and delivery retries.
 - Verify that an owner can create, reschedule, list and cancel by description without commands or IDs. Test restart, concurrent cancellation and delivery in the originating room or thread.
 
 ## 3. Add ongoing follow-up
 
-- Save each goal, completion criteria, timing request and concise progress outside conversation history. Let Codex share work, defer tasks and avoid duplicate updates. Commit another wake only when the Agent chooses to continue.
+- Save each goal, completion criteria, next check and concise progress outside conversation history. Let Codex align compatible checks, share work and avoid duplicate updates.
 - Let Codex judge completion and choose whether to continue, ask for input or report a blocker. Notification is independent of continuation. Validate the result format, time representation and current lease before committing progress, the next state and any outbound message together.
 - Limit decisions to the tasks in the current turn and their original scope. Scheduled runs cannot create other tasks, change goals or cancel tasks. Never replay uncertain model work.
 - Verify immediate and delayed continuations, unchanged progress across restarts, completion without mandatory evidence and requests for owner input. Cancellation during a check prevents further runs and stale notifications.

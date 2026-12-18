@@ -1,6 +1,8 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { privateDirectory } from "./codex-workspace.js";
+import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { AppError } from "./validation.js";
 import type { InitializeParams } from "./generated/codex/InitializeParams.js";
 import type { InitializeResponse } from "./generated/codex/InitializeResponse.js";
 
@@ -18,6 +20,24 @@ type Options = {
   shutdownTimeoutMs?: number;
 };
 
+/** Verify each component before creating or changing private Codex state. */
+export function privateDirectory(parent: string, ...parts: string[]) {
+  try {
+    let path = resolve(parent);
+    if (realpathSync(path) !== path) throw new Error();
+    for (const part of parts) {
+      path = join(path, part);
+      const info = lstatSync(path, { throwIfNoEntry: false });
+      if (!info) mkdirSync(path, { mode: 0o700 });
+      else if (!info.isDirectory() || (process.getuid && info.uid !== process.getuid())) throw new Error();
+      else if ((info.mode & 0o777) !== 0o700) chmodSync(path, 0o700);
+    }
+    return path;
+  } catch {
+    throw new AppError(400, "The private Codex directory is unsafe or unavailable. Check its permissions and remove links.");
+  }
+}
+
 // A thread override replaces the features table. Reuse the safety settings
 // for scheduled checks. Only the application task clock can start a follow-up.
 export const codexFeatures = {
@@ -32,7 +52,6 @@ export const codexFeatures = {
 /** One restartable stdio app-server connection, shared by all Codex Agent threads. */
 export class CodexClient extends EventEmitter {
   readonly homeDir: string;
-  readonly cwd: string;
   private readonly isolatedHome: string;
   private child?: ChildProcessWithoutNullStreams;
   private starting?: Promise<void>;
@@ -47,7 +66,6 @@ export class CodexClient extends EventEmitter {
     super();
     const root = privateDirectory(dataDir, "codex");
     this.homeDir = privateDirectory(root, "home");
-    this.cwd = privateDirectory(root, "workspace");
     this.isolatedHome = privateDirectory(root, "host-home");
   }
 
@@ -110,7 +128,7 @@ export class CodexClient extends EventEmitter {
     env.CODEX_HOME = this.homeDir;
     if (this.accessToken) env.FAMILY_CODEX_SIWC_TOKEN = this.accessToken;
     const child = spawn(this.options.binary ?? process.env.CODEX_BIN ?? "codex", this.options.args ?? this.arguments(), {
-      cwd: this.cwd,
+      cwd: this.isolatedHome,
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -152,7 +170,7 @@ export class CodexClient extends EventEmitter {
     child.once("exit", () => this.fail(child, new Error("Codex App Server disconnected. Send a new message to reconnect; the interrupted turn will not be replayed.")));
     const params: InitializeParams = {
       clientInfo: { name: "family_agents", title: "Family Agents", version: "2.0.0" },
-      // The pinned protocol gates workspace roots, named permissions and turn context on this flag.
+      // The pinned protocol gates environment selection, named permissions and turn context on this flag.
       capabilities: { experimentalApi: true, requestAttestation: false },
     };
     try {

@@ -9,7 +9,6 @@ import { CodexActor, type CodexConnection, type ChatGptAuthentication } from "./
 
 class FakeCodex extends EventEmitter implements CodexConnection {
   readonly homeDir: string;
-  readonly cwd: string;
   calls: Array<{ method: string; params: any }> = [];
   onTurn?: (params: any, id: string) => unknown | Promise<unknown>;
   authenticated = true;
@@ -22,14 +21,12 @@ class FakeCodex extends EventEmitter implements CodexConnection {
   turnCounter = 0;
   threadCounter = 0;
   readonly loadedThreads = new Set<string>();
-  readonly workspaces = new Map<string, string>();
+  readonly threadDirectories = new Map<string, string>();
   private loadedCredential?: string;
   constructor(dir: string) {
     super();
     this.homeDir = join(dir, "codex", "home");
-    this.cwd = join(dir, "codex", "workspace");
     mkdirSync(this.homeDir, { recursive: true });
-    mkdirSync(this.cwd, { recursive: true });
     writeFileSync(join(this.homeDir, "auth.json"), JSON.stringify({ auth_mode: "apikey", OPENAI_API_KEY: "fixture-original-key" }));
     this.loadedCredential = readFileSync(join(this.homeDir, "auth.json"), "utf8");
   }
@@ -59,14 +56,14 @@ class FakeCodex extends EventEmitter implements CodexConnection {
     }
     if (result.thread) {
       this.loadedThreads.add(result.thread.id);
-      this.workspaces.set(result.thread.id, params.cwd);
+      this.threadDirectories.set(result.thread.id, params.cwd);
       Object.assign(result, {
         cwd: params.cwd, runtimeWorkspaceRoots: params.runtimeWorkspaceRoots, approvalPolicy: params.approvalPolicy,
         activePermissionProfile: { id: params.permissions },
       });
     }
     if (method === "thread/read") result = { thread: {
-      id: params.threadId, cwd: this.workspaces.get(params.threadId), parentThreadId: null,
+      id: params.threadId, cwd: this.threadDirectories.get(params.threadId), parentThreadId: null,
     } };
     if (method === "thread/unsubscribe") result = { status: this.loadedThreads.delete(params.threadId) ? "unsubscribed" : "notLoaded" };
     if (method === "thread/loaded/list") result = { data: [...this.loadedThreads] };
@@ -262,18 +259,20 @@ test("early streaming completion returns final text only and preserves image inp
     assert.deepEqual(turn.input[1], { type: "image", url: "data:image/png;base64,aGVsbG8=" });
     assert.equal(turn.permissions, "family_agent");
     assert.equal(turn.sandboxPolicy, undefined);
-    assert.deepEqual(turn.runtimeWorkspaceRoots, [turn.cwd]);
+    assert.deepEqual(turn.runtimeWorkspaceRoots, []);
+    assert.deepEqual(turn.environments, []);
+    assert.equal(turn.cwd, undefined);
+    assert.match(turn.additionalContext.family_agents_current.value, /no local file access/);
     const start = f.client.calls.find((call) => call.method === "thread/start")!.params;
     assert.match(start.developerInstructions, /Agent A only/);
     assert.equal(start.config.web_search, "live");
     assert.equal(start.approvalPolicy, "on-request");
     assert.equal(start.permissions, "family_agent");
-    assert.deepEqual(start.runtimeWorkspaceRoots, [start.cwd]);
-    const profile = start.config.permissions.family_agent;
-    assert.equal(profile.filesystem[":root"], "deny");
-    assert.equal(profile.filesystem[":workspace_roots"]["."], "write");
-    assert.equal(profile.filesystem[":workspace_roots"]["**/*"], "deny");
-    assert.equal(profile.network.enabled, false);
+    assert.deepEqual(start.runtimeWorkspaceRoots, []);
+    assert.deepEqual(start.environments, []);
+    assert.equal(start.config.permissions, undefined);
+    assert.equal(start.cwd, join(f.dir, "codex", "agents", "a"));
+    assert.equal(existsSync(join(start.cwd, "workspace")), false);
     assert.equal(start.config.features, undefined);
     assert.equal(statSync(start.cwd).mode & 0o777, 0o700);
     assert.equal(start.dynamicTools, undefined);
@@ -286,7 +285,8 @@ test("early streaming completion returns final text only and preserves image inp
 test("private Codex paths are omitted from replies and diagnostics", async () => {
   const f = fixture();
   try {
-    f.client.onTurn = ({ threadId, cwd }, turnId) =>
+    const cwd = join(f.dir, "codex", "agents", "a");
+    f.client.onTurn = ({ threadId }, turnId) =>
       f.client.complete(threadId, turnId, `Saved \`${cwd}/note.txt\` and sandbox:${cwd}/copy.txt [source](https://example.org)`);
     const reply = await f.runtime.run({ id: "a" }, defaults, "Summarize my notes.");
     assert.equal(reply.text, "Saved `[private path]` and [private path] [source](https://example.org)");
@@ -294,56 +294,48 @@ test("private Codex paths are omitted from replies and diagnostics", async () =>
   } finally { await f.close(); }
 });
 
-test("workspace components, existing entries and private thread mappings cannot alias another owner", async () => {
+test("private state directories and thread mappings cannot alias another owner", async () => {
   const f = fixture();
   try {
     const agents = join(f.dir, "codex", "agents");
-    const a = join(agents, "a"), b = join(agents, "b"), work = join(a, "workspace");
+    const a = join(agents, "a"), b = join(agents, "b");
     await f.runtime.initializeAgent({ id: "a" }, defaults);
     await f.runtime.initializeAgent({ id: "b" }, defaults);
     const target = join(b, "private.txt");
-    writeFileSync(target, "other owner");
+    const foreign = JSON.stringify({ version: 1, threadId: "other-owner", submitted: true });
+    writeFileSync(target, foreign);
     symlinkSync(b, join(agents, "alias"));
     symlinkSync(b, join(a, "threads"));
     await assert.rejects(f.runtime.run({ id: "alias" }, defaults, "Linked Agent"), /unsafe/);
     await assert.rejects(f.runtime.run({ id: "a", conversationId: "a".repeat(64) }, defaults, "Linked threads"), /unsafe/);
-    symlinkSync(target, join(a, "thread.json"));
-    await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Linked mapping"), /mapping is invalid/);
-    unlinkSync(join(a, "thread.json"));
-    assert.equal(f.client.turnCounter, 0);
-    f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Private");
-    await f.runtime.run({ id: "a" }, defaults, "Warm session");
     for (const link of [symlinkSync, linkSync]) {
-      link(target, join(work, "alias"));
-      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Linked file"), /unsafe/);
-      unlinkSync(join(work, "alias"));
+      link(target, join(a, "thread.json"));
+      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Linked mapping"), /mapping is invalid/);
+      unlinkSync(join(a, "thread.json"));
     }
-    rmSync(work, { recursive: true });
-    symlinkSync(b, work);
-    await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Replaced workspace"), /unsafe/);
+    assert.equal(f.client.turnCounter, 0);
     await f.runtime.stopAgent("a");
     await f.runtime.stopAgent("alias");
     await f.runtime.stopAgent("unused");
     assert.equal(existsSync(join(agents, "unused")), false);
     assert.equal(f.client.loadedThreads.size, 0);
-    assert.equal(f.client.turnCounter, 1);
-    assert.equal(readFileSync(target, "utf8"), "other owner");
+    assert.equal(readFileSync(target, "utf8"), foreign);
   } finally { await f.close(); }
 });
 
-test("Codex must confirm the requested workspace and profile before a turn or saved mapping", async () => {
+test("Codex must confirm the conversation, empty roots and profile before a turn or saved mapping", async () => {
   const f = fixture();
   try {
     const request = f.client.request.bind(f.client);
     for (const override of [
-      { cwd: f.dir }, { runtimeWorkspaceRoots: [f.dir, f.client.homeDir] },
+      { cwd: f.dir }, { runtimeWorkspaceRoots: [f.client.homeDir] }, { runtimeWorkspaceRoots: undefined }, { runtimeWorkspaceRoots: "" },
       { activePermissionProfile: null }, { approvalPolicy: "never" },
     ]) {
       f.client.request = async <T>(method: string, params: any) => {
         const result = await request<T>(method, params);
         return method === "thread/start" ? { ...result, ...override } : result;
       };
-      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Try"), /confirm the private conversation workspace/);
+      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Try"), /confirm the conversation permissions/);
     }
     assert.equal(f.client.turnCounter, 0);
     assert.equal(existsSync(join(f.dir, "codex", "agents", "a", "thread.json")), false);
@@ -365,6 +357,22 @@ test("cold recovery rejects a copied thread mapping before resuming another owne
   } finally { await f.close(); }
 });
 
+test("an older thread needs no scratch directory and cannot be reassigned to another Agent", async () => {
+  const f = fixture();
+  try {
+    const dir = join(f.dir, "codex", "agents", "a");
+    await f.runtime.initializeAgent({ id: "a" }, defaults);
+    writeFileSync(join(dir, "thread.json"), JSON.stringify({ version: 1, threadId: "previous", submitted: true }));
+    f.client.threadDirectories.set("previous", join(dir, "..", "b", "workspace"));
+    await assert.rejects(f.runtime.initializeAgent({ id: "a" }, defaults), /does not belong/);
+    f.client.threadDirectories.set("previous", join(dir, "workspace"));
+    await f.runtime.initializeAgent({ id: "a" }, defaults);
+    assert.equal(existsSync(join(dir, "workspace")), false);
+    assert.equal(f.client.threadDirectories.get("previous"), dir);
+    assert.equal(f.client.turnCounter, 0);
+  } finally { await f.close(); }
+});
+
 test("persistent Codex threads resume after deactivation and never silently replace missing history", async () => {
   const f = fixture();
   try {
@@ -374,6 +382,8 @@ test("persistent Codex threads resume after deactivation and never silently repl
     await f.runtime.initializeAgent({ id: "a", instructions: "Updated" }, defaults);
     const resume = f.client.calls.find((call) => call.method === "thread/resume")!.params;
     assert.equal(resume.threadId, "thread-1");
+    assert.deepEqual(resume.runtimeWorkspaceRoots, []);
+    assert.equal(resume.config.permissions, undefined);
     assert.equal(resume.excludeTurns, true);
     assert.deepEqual(resume.initialTurnsPage, { limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
     assert.match(resume.developerInstructions, /Updated/);
@@ -422,7 +432,8 @@ test("Matrix threads keep separate Codex history while the Agent's main conversa
       const mapping = join(dir, "thread.json");
       assert.equal(statSync(mapping).mode & 0o777, 0o600);
       assert.equal(JSON.parse(readFileSync(mapping, "utf8")).threadId, nativeThread);
-      assert.ok(turns.filter(({ params }) => params.threadId === nativeThread).every(({ params }) => params.cwd === join(dir, "workspace")));
+      assert.equal(f.client.threadDirectories.get(nativeThread), dir);
+      assert.equal(existsSync(join(dir, "workspace")), false);
     }
     assert.equal(f.client.threadCounter, 3);
   } finally { await f.close(); }
@@ -710,30 +721,37 @@ test("cached native ChatGPT credentials require explicit selection before author
   } finally { await f.close(); }
 });
 
-test("briefing search evidence requires completed nonempty structured results rather than a search attempt", async () => {
+test("web activity still restricts tools without adding search metadata to replies", async () => {
   const f = fixture();
   try {
-    let results: unknown = null;
-    f.client.onTurn = (params, turnId) => {
-      f.client.notify("item/started", { threadId: params.threadId, turnId, item: { type: "webSearch", id: "search", results: [{ shouldNotCount: true }] } });
-      f.client.notify("item/completed", { threadId: params.threadId, turnId, item: { type: "webSearch", id: "search", results } });
-      f.client.complete(params.threadId, turnId, "Search handled.");
-    };
-    assert.equal((await f.runtime.run({ id: "a" }, defaults, "Denied search")).usedWebSearch, undefined);
-    for (const empty of [[], [null, {}, "", 0], [{ error: "Search denied" }]]) {
-      results = empty;
-      assert.equal((await f.runtime.run({ id: "a" }, defaults, "No results")).usedWebSearch, undefined);
+    for (const results of [[], [{ error: "Search denied" }], [{ url: "https://example.org/news" }]]) {
+      let retrieved = false;
+      f.client.onTurn = ({ threadId }, turnId) => {
+        f.client.notify("item/completed", { threadId, turnId, item: { type: "webSearch", id: "search", results } });
+        f.client.complete(threadId, turnId, "Search handled.");
+      };
+      const reply = await f.runtime.run({ id: "a", tools: {
+        definitions: [], async execute() { return { text: "" }; }, onRetrieval() { retrieved = true; },
+      } }, defaults, "Look up the event");
+      assert.equal(retrieved, true);
+      assert.deepEqual(reply, { text: "Search handled." });
     }
-    results = [{ url: "https://example.org/current-news", title: "Current source" }];
-    let retrieved = false;
-    const reply = await f.runtime.run({ id: "a", tools: {
-      definitions: [], async execute() { return { text: "" }; }, onRetrieval() { retrieved = true; },
-    } }, defaults, "Search succeeded");
-    assert.equal(retrieved, true);
-    assert.equal(reply.usedWebSearch, true);
-    assert.deepEqual(reply.webSources, ["https://example.org/current-news"]);
-    results = null;
-    assert.equal((await f.runtime.run({ id: "a" }, defaults, "Another check")).webSources, undefined);
+  } finally { await f.close(); }
+});
+
+test("private wakes reject unexpected web activity only on the current turn", async () => {
+  const f = fixture();
+  try {
+    const agent = { id: "a", taskSource: "owner" as const };
+    for (const stale of [true, false]) {
+      f.client.onTurn = ({ threadId }, turnId) => {
+        f.client.notify("item/started", { threadId, turnId: stale ? "earlier" : turnId, item: { type: "webSearch" } });
+        f.client.complete(threadId, turnId, "Result");
+      };
+      const result = f.runtime.run(agent, defaults, "Private work");
+      if (stale) assert.deepEqual(await result, { text: "Result" });
+      else await assert.rejects(result, /Web search is unavailable for private tasks/);
+    }
   } finally { await f.close(); }
 });
 
@@ -772,7 +790,7 @@ test("scheduled turns are scoped to the selected connection and restore ordinary
   } finally { await f.close(); }
 });
 
-test("web wakes have separate search evidence and cannot use owner capabilities", async () => {
+test("web wakes return the same decision with or without search events and cannot use owner capabilities", async () => {
   const f = fixture();
   try {
     writeFileSync(join(f.client.homeDir, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "fixture-native-token" } }));
@@ -790,7 +808,7 @@ test("web wakes have separate search evidence and cannot use owner capabilities"
     f.client.emit("approval-denied", { threadId, turnId });
     const text = JSON.stringify({ status: "done", progress: source, next_check: null, message: "Ready" });
     f.client.complete(threadId, turnId, text);
-    assert.deepEqual(await result, { text, usedWebSearch: true, webSources: [source] });
+    assert.deepEqual(await result, { text });
     f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, text);
     assert.deepEqual(await f.runtime.run(agent, defaults, "Next wake"), { text });
   } finally { await f.close(); }
@@ -1156,9 +1174,10 @@ test("an explicit provider switch forks saved native history without replaying p
     const fork = f.client.calls.find((call) => call.method === "thread/fork")!;
     assert.equal(fork.params.threadId, "thread-1"); assert.equal(fork.params.modelProvider, "openai");
     assert.equal(fork.params.excludeTurns, true);
-    assert.deepEqual(fork.params.runtimeWorkspaceRoots, [join(f.dir, "codex", "agents", "a", "workspace")]);
+    assert.equal(fork.params.cwd, join(f.dir, "codex", "agents", "a"));
+    assert.deepEqual(fork.params.runtimeWorkspaceRoots, []);
     assert.equal(fork.params.permissions, "family_agent");
-    assert.equal(fork.params.config.permissions.family_agent.filesystem[":root"], "deny");
+    assert.equal(fork.params.config.permissions, undefined);
     assert.equal(f.client.turnCounter, 2);
     assert.deepEqual(f.client.calls.filter((call) => call.method === "turn/start").map((call) => call.params.input[0].text), ["First message", "Second message"]);
     const mapping = JSON.parse(readFileSync(join(f.dir, "codex", "agents", "a", "thread.json"), "utf8"));

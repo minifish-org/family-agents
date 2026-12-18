@@ -48,26 +48,37 @@ Only work that must survive a restart enters this mailbox. Typing, RPC frames, v
 - Control inputs can reach an active Agent while a model runs. Completion must match the active token. Cancellation captures the turn at admission and matches its room and thread after validation. The original input is already claimed when a turn becomes active. The Agent commits the cancellation receipt before interrupting it. A delayed cancel cannot interrupt a later turn. Typing clears before publication or the next turn.
 - Codex multiplexes independent native threads. Each request belongs to a specific process connection. The adapter discards responses from a retired connection, buffers early notifications until the turn ID is known and revokes per-turn capabilities on completion or cancellation. Only a current owner turn can authorize mutations. Task wakes cannot manage tasks. An authorized private wake can use the same two read-only Gmail tools as the owner.
 - One clock checks due wakes every second. A task has at most one current wake or running lease. Paused Agents retain deadlines. A late wake runs once. The goal, bounded progress and next deadline stay in [`ScheduleStore`](server/schedules.ts) across restarts and conversation compaction.
-- A claim checks the captured route, wake sequence, version and occurrence, then consumes the wake while recording a fresh run ID and stable transaction ID. A stale result cannot update a new lease. [Task result validation](server/task-execution.ts) checks progress, notification, completion evidence and continuation bounds. A valid result, its optional outbox row, and the next wake commit together.
+- A claim checks the captured route, wake sequence, version and occurrence, then consumes the wake while recording a fresh run ID and stable transaction ID. A stale result cannot update a new lease. [Task result validation](server/task-execution.ts) checks the response shape and payload sizes. [ScheduleStore](server/schedules.ts) resolves any requested time and commits progress, the optional outbox row and the optional next wake together.
 - One delivery loop per account processes outbox order. It retries on activation, fresh work and a shared 15-second sweep. A failed head delivery can delay later messages for that account.
 
 ## How an Agent chooses its next wake
 
 An owner delegates a goal in Matrix. Codex can do ordinary work in the same request. For work that needs a separate wake, Codex calls `task_create` with self-contained instructions, including any timing or notification constraints. It can choose a delay in seconds, an absolute time with a UTC offset, or the next available turn by omitting both. The shared clock never calls a model to decide which tasks are due.
 
-The wake enters the same Agent slot as a conversation turn. Codex receives the saved goal, the original deadline, the current clock, the timezone, progress and any completion criteria. Only `continue` can propose a `next_check`, either a relative delay measured from the commit or a future timestamp. A zero delay is eligible on the next clock poll. A separate optional message lets the Agent continue silently or send a result while working. `done` ends the task, `ask` pauses with a question and `blocked` pauses for review. The Agent cannot change its authorization, rewrite the goal or create work for a different task.
+The wake enters the same Agent slot as a conversation turn. Codex receives the saved goal, the scheduled time, the current clock, the timezone, progress and any completion criteria. It decides what evidence is sufficient and whether it needs input from the owner. The Host applies that decision directly.
+
+| Codex decision | Task state | Next wake |
+| --- | --- | --- |
+| `done` | `done` | None |
+| `continue` | `pending` | One delay from commit or a future timestamp supplied in `next_check` |
+| `ask` | `needs_attention` | None, send the question to the owner |
+| `blocked` | `needs_attention` | None, retain any progress and deliver any supplied explanation |
+
+Zero seconds requests the next available turn. Repeated progress, elapsed time and prior run counts never change the decision. A null progress field keeps the last saved value. A null message keeps the wake silent. The Agent cannot change its authorization, rewrite the goal or create work for a different task.
 
 ## One turn per message or wake
 
 Owner messages and task wakes enter the same [Agent execution path](server/agent-actor.ts). Each model request submits one `turn/start`. The [Codex adapter](server/codex-actor.ts) accepts results for that thread and turn. The turn can include many tool calls. It holds one execution slot and a process lease for up to ten minutes, including any native helpers. The shared process and thread feature overrides disable Goals and Sleep. Codex can read the clock. Only a saved task can schedule another wake.
 
-Each wake holds one occurrence lease and produces one validated result. A decision to continue commits progress and one new wake. Even an immediate wake gets a fresh occurrence, transaction ID and turn. Between wakes the Agent can handle other work. Search evidence belongs to the current turn. Invalid results pause the task.
+Each wake holds one occurrence lease. Even an immediate wake gets a fresh occurrence, transaction ID and turn. Between wakes the Agent can handle other work. Invalid results pause the task. Web activity limits subsequent tool access in the same turn. The Host does not collect search URLs to judge task completion.
 
-Persistent threads use Codex defaults for Multi Agent. When available, helpers inherit the request’s [workspace permissions](server/codex-workspace.ts). Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
+Persistent threads use Codex defaults for Multi Agent. Helpers inherit the same denial of local file access. Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
 
 The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
 
-Each conversation has a single workspace root next to its private thread mapping. Verify the stored thread’s working directory before recovery and check the effective root and permission profile on start, resume and fork. Wakes have no workspace access or image delivery.
+The [Codex client](server/codex-client.ts) starts the shared process in its private host home. The directory containing each `thread.json` identifies its conversation in Codex metadata. Before resuming a saved thread, verify its ID, parent and recorded directory. An older thread can name that same directory’s former `workspace/` child. Compare the path without opening or creating it.
+
+The [adapter](server/codex-actor.ts) passes empty runtime roots on start, resume, fork and every turn. Omitting the list lets Codex select the working directory. It also selects an empty environment list at thread start and on every turn, including the first turn after a resume or fork. The `family_agent` profile denies filesystem access and command networking. Messages and task wakes use the same policy. Inline media, native tools and application tool calls remain available according to the turn’s scope.
 
 ## State ownership
 

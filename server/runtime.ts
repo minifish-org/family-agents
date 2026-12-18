@@ -40,9 +40,6 @@ export type MediaInput = Pick<RuntimeAttachment, "data" | "mimeType">;
 export interface RuntimeReply {
   text: string;
   attachments?: RuntimeAttachment[];
-  usedWebSearch?: boolean;
-  /** Direct source URLs from completed native searches in the current turn. */
-  webSources?: string[];
 }
 export interface RuntimeModel {
   id: string;

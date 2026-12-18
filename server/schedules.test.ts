@@ -49,8 +49,8 @@ test("schedule input validation rejects ambiguous, invalid, past, oversized, and
   try {
     for (const values of [
       { at: "2026-11-07T19:00:00" }, { at: "2027-02-30T19:00:00+08:00" }, { at: "2026-11-07T25:00:00Z" },
-      { at: "2026-11-05T19:00:00Z" }, { at: "2030-11-07T19:00:00Z" }, { delay_seconds: -1 }, { delay_seconds: 1.5 },
-      { delay_seconds: 365 * 86400 + 1 }, { delay_seconds: 1, at: "2026-11-07T19:00:00Z" },
+      { at: "2026-11-05T19:00:00Z" }, { delay_seconds: -1 }, { delay_seconds: 1.5 },
+      { delay_seconds: 8_640_000_000_000 }, { delay_seconds: 1, at: "2026-11-07T19:00:00Z" },
     ]) assert.throws(() => f.schedules.create(owner, { text: "Check", ...values }, request(1)));
     assert.throws(() => f.schedules.create(owner, { text: "Check", delay_seconds: 1, time_zone: "CST" }, request(1)), /IANA/);
     assert.throws(() => f.schedules.create(owner, { text: "Check", delay_seconds: 1, time_zone: "Invalid/Place" }, request(1)), /IANA/);
@@ -299,8 +299,8 @@ test("completion, progress, next time and optional delivery commit under one val
     const next = f.now.value + 2 * 86400_000;
     const result = { status: "continue", progress: "Beta announced", next_check: new Date(next).toISOString(), message: "Beta" } as const;
     assert.equal(f.schedules.complete({ ...claim, txn_id: "stale" }, () => assert.fail(), result), false);
-    for (const time of ["invalid", "2026-12-10T10:00:00", "2027-02-30T12:00:00Z", new Date(f.now.value + 59_000).toISOString(), 3599, -1, 0.5, 31_536_001,
-      new Date(f.now.value + 366 * 86400_000).toISOString()]) {
+    for (const time of ["invalid", "2026-12-10T10:00:00", "2027-02-30T12:00:00Z", new Date(f.now.value).toISOString(),
+      -1, 0.5, 8_640_000_000_000, Number.MAX_SAFE_INTEGER]) {
       assert.throws(() => f.schedules.complete(claim, () => assert.fail(), { ...result, next_check: time }));
     }
     assert.throws(() => f.schedules.complete(claim, (txn, message) => {

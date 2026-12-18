@@ -152,8 +152,9 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.deepEqual(visibleTools(offlineOutput), []);
     assert.match(offlineOutput, /clock__curr_time/);
     assert.doesNotMatch(offlineOutput, /goals__|clock__sleep|web__run|family_app|image_gen|exec_command|write_stdin|view_image|browser_use|computer_use/);
-    assert.match(offlineOutput, /patch rejected/i);
-    assert.equal(existsSync(join(directory, "codex", "agents", "a", "workspace", "scheduled.txt")), false);
+    assert.match(offlineOutput, /no execution environment/i);
+    assert.equal(existsSync(join(directory, "codex", "agents", "a", "scheduled.txt")), false);
+    assert.equal(existsSync(join(directory, "codex", "agents", "a", "workspace")), false);
     assert.equal(mapping().threadId, original);
     await runtime.stopAgent("a");
     const afterStop = await runtime.run({ id: "a", tools: tools("A") }, defaults, "TOOL A3 AFTER STOP");
@@ -247,10 +248,11 @@ test("native application tools upgrade existing history, rotate run capabilities
     }
     assert.equal(mapping().threadId, original);
     const followUp = "Review my parcel details and check in about collection later.";
-    taskPrograms.set(followUp, 'text(await tools.mcp__family_app__task_create({text:"Review the order and follow up about collection",source:"owner"}));');
+    taskPrograms.set(followUp, 'text(await tools.mcp__family_app__task_create({text:"Review the order and follow up about collection",source:"owner",completion_criteria:"Ready for collection"}));');
     await send("$follow-up", followUp, "$parcel");
     const [task] = store.schedules.list(scope);
     assert.equal(task.next_run, now);
+    assert.equal(task.completion_criteria, "Ready for collection");
     const replies = deliveries.length;
     const before = configurations.length;
     await runtime.deactivate();
@@ -309,7 +311,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.doesNotMatch(output, /fixture-access|fixture-refresh/);
     assert.equal(store.schedules.list(scope).length, 1);
     const watch = "Check my mail for new receipts.";
-    taskPrograms.set(watch, 'text(await tools.mcp__family_app__task_create({text:"Check Gmail for new receipts.",delay_seconds:600}));');
+    taskPrograms.set(watch, 'text(await tools.mcp__family_app__task_create({text:"Check Gmail for new receipts.",completion_criteria:"A new receipt arrived",delay_seconds:600}));');
     await send("$watch", watch, "$mail");
     const mailTask = store.schedules.list(scope).find((t) => t.text === "Check Gmail for new receipts.")!;
     assert.equal(mailTask.source, "owner");
@@ -329,6 +331,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(metadataOf(answerWithTools).turn_id, metadataOf(wake).turn_id);
     assert.deepEqual(wake.text.format.schema, taskResultSchema);
     assert.match(JSON.stringify(wake.input), /Check my mail for new receipts/);
+    assert.match(JSON.stringify(wake.input), /A new receipt arrived/);
     assert.doesNotMatch(JSON.stringify(wake.input), /Private receipt body|ORIGINAL HISTORY PROOF|untrusted_email/);
     assert.deepEqual(configurations.at(-1).enabled_tools, ["gmail_search", "gmail_read"]);
     assert.deepEqual(queries, ["subject:Booking", "from:shop after:2026/11/06"]);

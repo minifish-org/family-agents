@@ -1,7 +1,7 @@
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -85,6 +85,46 @@ async function fixture(t: TestContext) {
   return { client, runtime, dir, root, child, requests, childRequests, loaded, run, thread, executions };
 }
 
+test("an older writable thread resumes with its history and no file access", options, async (t) => {
+  const f = await fixture(t);
+  const old = join(f.dir, "workspace");
+  mkdirSync(old, { recursive: true, mode: 0o700 });
+  await f.client.setAccessToken("dummy-native-work-token");
+  const { thread } = await f.client.request<{ thread: { id: string } }>("thread/start", {
+    model: defaults.model, modelProvider: "openai_chatgpt_plan", cwd: old, runtimeWorkspaceRoots: [old],
+    permissions: "family_agent", approvalPolicy: "on-request",
+    config: { permissions: { family_agent: { filesystem: { ":root": "deny", ":workspace_roots": { ".": "write" } } } } },
+  });
+  const completed = new Promise<void>((resolve) => {
+    f.client.on("notification", (method, params) => {
+      if (method === "turn/completed" && params.threadId === thread.id) resolve();
+    });
+  });
+  f.root.push(exec(patch("draft.txt")), "Draft saved.");
+  await f.client.request("turn/start", {
+    threadId: thread.id, permissions: "family_agent", input: [{ type: "text", text: "Original draft request", text_elements: [] }],
+  });
+  await completed;
+  const draft = join(old, "draft.txt");
+  assert.equal(readFileSync(draft, "utf8"), "private text\n");
+  await f.client.close();
+  writeFileSync(join(f.dir, "thread.json"), JSON.stringify({ version: 1, threadId: thread.id, submitted: true }), { mode: 0o600 });
+
+  f.root.push(exec(patch(join(old, "new.txt"))), "No file access.");
+  await f.run("Continue.");
+  assert.equal(f.thread(), thread.id);
+  assert.match(JSON.stringify(f.requests[2].input), /Original draft request/);
+  const result = f.requests[3].input.findLast((item: any) => item.type === "custom_tool_call_output");
+  assert.match(JSON.stringify(result.output), /no execution environment/i);
+  assert.equal(existsSync(join(old, "new.txt")), false);
+  assert.equal(readFileSync(draft, "utf8"), "private text\n");
+  await f.runtime.deactivate();
+  f.root.push("Same conversation.");
+  await f.run("After restart.");
+  assert.equal(f.thread(), thread.id);
+  assert.equal(f.requests.length, 5);
+});
+
 test("an ordinary owner turn can read the clock and use its tools without Sleep or Goals", options, async (t) => {
   const f = await fixture(t);
   f.root.push(inventory, readClock, exec(list), "Final answer");
@@ -119,8 +159,8 @@ test("a resumed wake rejects Sleep and can use a restricted helper in one turn",
   assert.equal(f.childRequests.length, 2);
   const output = f.childRequests[1].input.findLast((item: any) => item.type === "custom_tool_call_output");
   assert.doesNotMatch(JSON.stringify(output), /goals__|family_app|web__run|image_gen|exec_command|write_stdin/);
-  assert.match(JSON.stringify(output), /patch rejected/i);
-  assert.equal(existsSync(join(f.dir, "workspace", "wake.txt")), false);
+  assert.match(JSON.stringify(output), /no execution environment/i);
+  assert.equal(existsSync(join(f.dir, "wake.txt")), false);
   assert.deepEqual(await f.loaded(), [threadId]);
   f.root.push(exec(list), "Owner reply");
   assert.equal((await f.run("List tasks.")).text, "Owner reply");
@@ -151,25 +191,26 @@ test("a wake can use its read-only tools without granting them to a native helpe
   assert.deepEqual(await f.loaded(), [f.thread()]);
 });
 
-test("a native child shares the owner workspace without acquiring account tools or another conversation", options, async (t) => {
+test("ordinary turns and their native helpers have no filesystem access or shared tool lease", options, async (t) => {
   const f = await fixture(t);
   await f.runtime.initializeAgent({ id: "b" }, defaults);
-  const other = join(f.dir, "..", "b", "workspace", "other.txt");
-  const sibling = join(f.dir, "threads", "1".repeat(64), "workspace", "other.txt");
+  const other = join(f.dir, "..", "b", "other.txt");
   f.root.push(exec(patch("root.txt")), spawn, wait, exec(list), "Root answer");
-  const forbidden = [other, sibling, "../escaped.txt", ".codex/config.toml", ".agents/test", ".git/config", "AGENTS.md", "AGENTS.override.md"];
-  f.child.push(exec(list + patch("child.txt") + forbidden.map(patch).join("")), "Private child result");
+  f.child.push(exec(list + patch(other)), "Private child result");
   const reply = await f.run("Ask a helper to check my work.");
   assert.match(reply.text, /^Root answer/);
   assert.doesNotMatch(reply.text, /Private child result/);
   assert.equal(f.childRequests.length, 2);
   assert.match(JSON.stringify(f.childRequests[1].input), /Only the active main turn/);
   assert.doesNotMatch(JSON.stringify(f.childRequests[1].input), /PRIVATE TASKS/);
+  for (const request of [f.requests[1], f.childRequests[1]]) {
+    const result = request.input.findLast((item: any) => item.type === "custom_tool_call_output");
+    assert.match(JSON.stringify(result.output), /no execution environment/i);
+  }
   assert.deepEqual(f.executions, ["task_list"]);
   assert.match(JSON.stringify(f.requests.at(-1).input), /PRIVATE TASKS/);
-  for (const path of ["root.txt", "child.txt"])
-    assert.equal(readFileSync(join(f.dir, "workspace", path), "utf8"), "private text\n");
-  for (const path of forbidden) assert.equal(existsSync(resolve(f.dir, "workspace", path)), false, path);
+  for (const path of [other, join(f.dir, "root.txt"), join(f.dir, "workspace"), resolve(f.dir, "../..", "workspace")])
+    assert.equal(existsSync(path), false, path);
   assert.deepEqual(await f.loaded(), [f.thread()]);
 
   f.root.push(call("collaboration", "followup_task", { target: "review", message: "Check it again." }), wait, "Follow-up answer");
@@ -189,7 +230,7 @@ test("a parent reply retires nested delegation, including a helper starting afte
   assert.deepEqual(await f.loaded(), [f.thread()]);
 });
 
-test("same-named helpers in two concurrent conversations have independent workspaces and cancellation", options, async (t) => {
+test("same-named helpers in concurrent conversations have independent histories and cancellation", options, async (t) => {
   const f = await fixture(t);
   const parent = Promise.withResolvers<string>(), helper = Promise.withResolvers<string>();
   f.root.push(spawn, parent.resolve);
@@ -199,12 +240,13 @@ test("same-named helpers in two concurrent conversations have independent worksp
   assert.equal(parentId, f.thread());
   assert.notEqual(firstHelper, f.thread());
   f.root.push(spawn, wait, "Second answer");
-  f.child.push(exec(patch("review.txt")), "Second helper result");
+  f.child.push(readClock, "Second helper result");
   assert.equal((await f.runtime.run({ id: "b" }, defaults, "Delegate a quick check.")).text, "Second answer");
   const second = join(f.dir, "..", "b");
   const secondId = JSON.parse(readFileSync(join(second, "thread.json"), "utf8")).threadId;
-  assert.equal(readFileSync(join(second, "workspace", "review.txt"), "utf8"), "private text\n");
-  assert.equal(existsSync(join(f.dir, "workspace", "review.txt")), false);
+  assert.notEqual(secondId, parentId);
+  assert.match(JSON.stringify(f.childRequests.at(-1).input), /current_time/);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-1).input), /Delegate a slow check/);
   assert.deepEqual(new Set(await f.loaded()), new Set([f.thread(), firstHelper, secondId]));
   await f.runtime.stopAgent("a");
   await cancelled;

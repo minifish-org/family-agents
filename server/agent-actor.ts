@@ -333,7 +333,7 @@ export class AgentActor {
         }
         if (outcome.type === "failed") throw outcome.error;
         if (family.paused || !store.current(route)) throw new Error("The task's routing changed.");
-        const result = readTaskResult(task.claim.schedule, outcome.result);
+        const result = readTaskResult(outcome.result);
         family.tasks.receive({ type: "completed", task, result });
       } catch (error) {
         family.tasks.receive({ type: "failed", task, message: family.error(error).slice(0, 800), notify: !family.paused && store.current(route) });

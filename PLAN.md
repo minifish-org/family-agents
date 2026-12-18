@@ -14,7 +14,7 @@ All four implementation phases are complete. Task state and wakeups use the exis
 
 - Remove Pi dependencies, provider settings, API routes, runtime selection and switching. Keep one shared Codex App Server, native thread persistence and compaction, separate Agent and Matrix thread histories, permission restrictions and all three explicit Codex connections.
 - Preserve Pi files and saved settings on disk. Never convert or replay old conversations. On a Pi installation, require explicit Codex configuration before inference. Keep the panel available while model authentication is unavailable.
-- Verify fresh setup and upgrades from both runtimes. Test restart, thread isolation, credentials, tools, image delivery and live search. Keep the existing native login and search evidence requirements for web briefings.
+- Verify fresh setup and upgrades from both runtimes. Test restart, thread isolation, credentials, tools, image delivery and live search. Keep native login for public web tasks and disable web search for private tasks.
 
 ## 2. Unify task management
 
@@ -26,9 +26,9 @@ All four implementation phases are complete. Task state and wakeups use the exis
 ## 3. Add ongoing follow-up
 
 - Save the owner's goal, completion criteria, concise progress and next check outside conversation history. Provide them on every run. Commit another wake only when the Agent chooses to continue.
-- For explicitly authorized follow-up, let Codex propose completion, a next check or a question for the owner. Decide separately whether to notify. Validate evidence, timing bounds and the current lease before committing progress, the next state and any outbound message together.
-- Limit continuation to the same task and original scope. Scheduled runs cannot create other tasks, change goals or cancel tasks. Pause for owner input when evidence is insufficient or progress stalls. Never replay uncertain model work.
-- Verify a refund across multiple checks with no previous conversation context. Merchant approval alone cannot establish receipt. Owner confirmation ends the task. Cancellation during a check prevents further runs and stale notifications.
+- Let Codex judge completion and choose whether to continue, ask for input or report a blocker. Notification is independent of continuation. Validate the result format, time representation and current lease before committing progress, the next state and any outbound message together.
+- Limit continuation to the same task and original scope. Scheduled runs cannot create other tasks, change goals or cancel tasks. Never replay uncertain model work.
+- Verify immediate and delayed continuations, unchanged progress across restarts, completion without mandatory evidence and requests for owner input. Cancellation during a check prevents further runs and stale notifications.
 
 ## 4. Offer read-only Gmail tools in the confirmed conversation
 

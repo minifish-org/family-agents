@@ -6,8 +6,7 @@ import { effect, type Outcome } from "./actor-host.js";
 import { readOnlyToolDefinitions } from "./app-tools.js";
 import { taskResultInstructions, taskResultSchema } from "./task-execution.js";
 import { AppError } from "./validation.js";
-import { CodexClient, codexFeatures } from "./codex-client.js";
-import { conversationWorkspace, privateDirectory, workspacePermissions } from "./codex-workspace.js";
+import { CodexClient, codexFeatures, privateDirectory } from "./codex-client.js";
 import { ChatGptAuth } from "./chatgpt-auth.js";
 import { generatedImage, MAX_GENERATED_IMAGE_BYTES } from "./codex-image.js";
 import { RuntimeToolServer, type RuntimeToolLease } from "./runtime-tool-server.js";
@@ -36,13 +35,12 @@ import type { Turn } from "./generated/codex/v2/Turn.js";
 /** Structural transport boundary also allows deterministic protocol tests. */
 export interface CodexConnection extends EventEmitter {
   readonly homeDir: string;
-  readonly cwd: string;
   start(): Promise<void>;
   request<T = unknown>(method: string, params?: unknown): Promise<T>;
   setAccessToken(accessToken?: string): Promise<void>;
   close(): Promise<void>;
 }
-type Session = { agentId: string; conversationId?: string; threadId: string; instructions: string; cwd: string; submitted: boolean; taskSource?: RuntimeAgent["taskSource"]; applicationTools: boolean };
+type Session = { agentId: string; conversationId?: string; threadId: string; instructions: string; submitted: boolean; taskSource?: RuntimeAgent["taskSource"]; applicationTools: boolean };
 type AssistantMessage = { text: string; phase?: string | null; completed: boolean };
 type Notification = { type: "notification"; method: string; params: any }
   | { type: "denied"; params: { threadId?: string; turnId?: string } };
@@ -68,8 +66,6 @@ type Active = {
   generatedItems: Set<string>;
   generatedBytes: number;
   imageDeliveryFailed: boolean;
-  usedWebSearch: boolean;
-  webSources?: Set<string>;
   done: Promise<RuntimeReply>;
   resolve: (reply: RuntimeReply) => void;
   reject: (error: Error) => void;
@@ -673,7 +669,6 @@ export class CodexActor implements AgentRuntime {
   }
 
   private async loadSession(agent: RuntimeAgent, dir: string, defaults: RuntimeDefaults, toolConfig?: Record<string, any>): Promise<Session> {
-    const cwd = conversationWorkspace(dir);
     const existing = this.sessions.get(dir);
     const instructions = agent.instructions ?? "";
     if (existing?.instructions === instructions && !toolConfig && !agent.taskSource && !existing.taskSource) return existing;
@@ -687,11 +682,12 @@ export class CodexActor implements AgentRuntime {
     }
     let threadId = existing?.submitted ? existing.threadId : saved?.submitted ? saved.threadId : undefined;
     if (threadId && !existing?.submitted) {
-      // Verify the original workspace before resume can override the saved cwd.
+      // Check the original mapping before resume can replace cwd. Older threads
+      // recorded a child path. Compare its name without opening or recreating it.
       const params: ThreadReadParams = { threadId, includeTurns: false };
       const { thread } = await this.request<ThreadReadResponse>("thread/read", params);
-      if (thread?.id !== threadId || thread.cwd !== cwd || thread.parentThreadId !== null)
-        throw new AppError(400, "The saved Codex thread does not belong to this conversation workspace.");
+      if (thread?.id !== threadId || thread.parentThreadId !== null || (thread.cwd !== dir && thread.cwd !== join(dir, "workspace")))
+        throw new AppError(400, "The saved Codex thread does not belong to this conversation.");
     }
     if (existing) await this.unloadSession(dir);
     else if ((toolConfig || agent.taskSource) && threadId) {
@@ -699,22 +695,24 @@ export class CodexActor implements AgentRuntime {
       await this.unloadThread(threadId);
     }
     const common = {
-      cwd, runtimeWorkspaceRoots: [cwd] as string[], model: defaults.model, modelProvider: this.processToken ? "openai_chatgpt_plan" : "openai", approvalPolicy: "on-request", permissions: "family_agent",
+      // The mapping directory identifies the conversation. Codex otherwise
+      // defaults its runtime roots to cwd when the list is omitted.
+      cwd: dir, runtimeWorkspaceRoots: [] as string[], model: defaults.model,
+      modelProvider: this.processToken ? "openai_chatgpt_plan" : "openai", approvalPolicy: "on-request", permissions: "family_agent",
       developerInstructions: [assistantInstructions, instructions].filter(Boolean).join("\n\n"),
       config: {
         web_search: agent.taskSource && agent.taskSource !== "web" ? "disabled" : "live",
-        ...(agent.taskSource ? { features: { ...codexFeatures, image_generation: false } }
-          : { permissions: workspacePermissions(!this.processToken) }),
+        ...(agent.taskSource && { features: { ...codexFeatures, image_generation: false } }),
         project_doc_max_bytes: 0, thread_unload_delay_secs: 0,
         // Disabled entries still require a valid native transport configuration.
         mcp_servers: { family_app: { enabled: false, url: "http://127.0.0.1:9/mcp" } }, ...toolConfig,
       },
     } as const;
     let response: ThreadStartResponse | ThreadResumeResponse | ThreadForkResponse;
-    const checkWorkspace = (opened: typeof response) => {
-      if (opened.cwd !== cwd || opened.runtimeWorkspaceRoots?.length !== 1 || opened.runtimeWorkspaceRoots[0] !== cwd ||
+    const checkSession = (opened: typeof response) => {
+      if (opened.cwd !== dir || !Array.isArray(opened.runtimeWorkspaceRoots) || opened.runtimeWorkspaceRoots.length !== 0 ||
           opened.activePermissionProfile?.id !== common.permissions || opened.approvalPolicy !== common.approvalPolicy)
-        throw new AppError(502, "Codex did not confirm the private conversation workspace. No message was sent.");
+        throw new AppError(502, "Codex did not confirm the conversation permissions. No message was sent.");
     };
     if (threadId) {
       // Codex retains the media history. Only the latest turn ID and status are needed for recovery.
@@ -724,7 +722,7 @@ export class CodexActor implements AgentRuntime {
       };
       try {
         response = await this.request<ThreadResumeResponse>("thread/resume", params);
-        checkWorkspace(response);
+        checkSession(response);
         if (response.thread.id !== threadId) throw new AppError(502, "Codex resumed a different conversation. No message was sent.");
       } catch (error) {
         if (!(error instanceof Error) || (error as Error & { reason?: string }).reason !== "modelProviderMismatch") throw error;
@@ -732,7 +730,7 @@ export class CodexActor implements AgentRuntime {
         // connection switch; this neither resubmits a message nor discards the source.
         const fork: ThreadForkParams = { ...common, threadId, ephemeral: false, excludeTurns: true };
         response = await this.request<ThreadForkResponse>("thread/fork", fork);
-        checkWorkspace(response);
+        checkSession(response);
         if (!response.thread.id || response.thread.id === threadId || response.modelProvider !== common.modelProvider)
           throw new AppError(502, "Codex could not continue the saved history with this connection. No message was sent.");
         threadId = response.thread.id;
@@ -749,15 +747,15 @@ export class CodexActor implements AgentRuntime {
       }
     } else {
       const params: ThreadStartParams = {
-        ...common, ephemeral: false, allowProviderModelFallback: false,
+        ...common, environments: [], ephemeral: false, allowProviderModelFallback: false,
       };
       response = await this.request<ThreadStartResponse>("thread/start", params);
-      checkWorkspace(response);
+      checkSession(response);
       threadId = response.thread.id;
       if (typeof threadId !== "string" || !threadId) throw new AppError(502, "Codex did not create a conversation.");
       this.saveMapping(dir, threadId, false, agent.conversationId);
     }
-    const session = { agentId: agent.id, conversationId: agent.conversationId, threadId, instructions, cwd,
+    const session = { agentId: agent.id, conversationId: agent.conversationId, threadId, instructions,
       submitted: !!(existing?.submitted || saved?.submitted), taskSource: agent.taskSource, applicationTools: !!toolConfig };
     if ([...this.sessions.entries()].some(([otherDir, other]) => otherDir !== dir && other.threadId === threadId))
       throw new AppError(400, "Two conversations have the same saved Codex thread. Restore the correct mapping before continuing.");
@@ -809,7 +807,6 @@ export class CodexActor implements AgentRuntime {
       // Defer new threads so switching an unused Agent never tries to resume missing history.
       if (this.readMapping(dir, agent.conversationId)?.submitted || this.sessions.get(dir)?.submitted)
         await this.ensureSession(agent, dir, defaults);
-      else conversationWorkspace(dir);
     } finally { release?.(); this.preparing--; }
   }
 
@@ -841,14 +838,12 @@ export class CodexActor implements AgentRuntime {
     const instructions = [
       "Use the latest Family Agents guidance and clock for this request. Earlier tool, timing and reply instructions applied to earlier requests.",
       "This turn has a ten-minute limit.",
+      "You have no local file access. Use inline media and the tools available in this turn. Keep local paths private.",
     ];
     if (agent.taskSource) {
       instructions.push(taskResultInstructions);
     } else {
-      instructions.push(this.processToken
-        ? "You can create and edit scratch text with native patches in this conversation's private workspace. Keep local paths private."
-        : "You can create new scratch text files with native patches. Local file reads and updates are disabled. Use only conversation images and keep local paths private.");
-      instructions.push("Reply directly to the owner. Only newly generated or edited images are delivered as attachments. Original uploads and workspace files cannot be sent back.");
+      instructions.push("Reply directly to the owner. Only newly generated or edited images are delivered as attachments.");
     }
     if (agent.tools?.definitions.length) instructions.push("Only the active main turn can use family_app. When using functions.exec, find the exact application tool schema in ALL_TOOLS and call tools.mcp__family_app__<tool_name>(args). Finding a tool is not the same as calling it.");
     if (agent.tools?.instructions) instructions.push(agent.tools.instructions);
@@ -904,14 +899,13 @@ export class CodexActor implements AgentRuntime {
         state = this.createActive(agent, session.threadId);
         state.toolController = toolController;
         state.toolLease = toolLease;
-        state.onRetrieval = agent.tools?.onRetrieval;
         const levels = model.supportedReasoningEfforts.map((option) => option.reasoningEffort);
         const message = text || (attachments.some((item) => item.type === "audio")
           ? "Listen to this audio and respond."
           : attachments.length ? "Please describe this image." : "");
         const initialContext = agent.conversationId && !session.submitted ? agent.initialContext : undefined;
         const params: TurnStartParams = {
-          threadId: session.threadId, model: defaults.model, cwd: session.cwd, runtimeWorkspaceRoots: [session.cwd],
+          threadId: session.threadId, model: defaults.model, environments: [], runtimeWorkspaceRoots: [],
           approvalPolicy: "on-request", permissions: "family_agent",
           effort: levels.includes(defaults.thinking_level) ? defaults.thinking_level : levels.includes(model.defaultReasoningEffort) ? model.defaultReasoningEffort : levels[0] ?? null,
           // A resumed native thread can retain its original developer instructions.
@@ -960,7 +954,7 @@ export class CodexActor implements AgentRuntime {
     if (method === "account/updated") this.revision++;
     const state = this.active.get(params?.threadId);
     if (!state) {
-      // Children share a workspace, never a Matrix route, reply buffer or tool lease.
+      // Children have no Matrix route, reply buffer or application tool lease.
       if (method && params?.threadId) this.childNotification(method, params);
       return;
     }
@@ -1026,20 +1020,7 @@ export class CodexActor implements AgentRuntime {
 
   private item(state: Active, item: ThreadItem, completed: boolean) {
     if (item?.type === "subAgentActivity") return this.trackChild(state, item);
-    if (item?.type === "webSearch") {
-      state.onRetrieval?.();
-      if (completed && Array.isArray(item.results)) {
-        for (const result of item.results) {
-          if (!result || typeof result !== "object" || Array.isArray(result) || result.error || !Object.keys(result).length) continue;
-          state.usedWebSearch = true;
-          const url = result.url;
-          if (typeof url === "string" && url.length <= 2048 && url.startsWith("https://") && URL.canParse(url)) {
-            state.webSources ??= new Set();
-            if (state.webSources.size < 100) state.webSources.add(url);
-          }
-        }
-      }
-    }
+    if (item?.type === "webSearch") return state.onRetrieval?.();
     if (state.ownerRequest && item?.type === "imageGeneration" && completed && item.status === "completed" && !state.cancelled
       && this.authState.selected !== "siwc" && !state.generatedItems.has(item.id)) {
       state.generatedItems.add(item.id);
@@ -1076,8 +1057,6 @@ export class CodexActor implements AgentRuntime {
     this.finish(state, undefined, {
       text: [text.replace(this.privatePaths, "[private path]"), limitation, imageLimitation].filter(Boolean).join("\n\n"),
       ...(state.attachments.length && { attachments: state.attachments }),
-      ...(state.usedWebSearch ? { usedWebSearch: true } : {}),
-      ...(state.webSources ? { webSources: [...state.webSources] } : {}),
     });
   }
 
@@ -1093,7 +1072,7 @@ export class CodexActor implements AgentRuntime {
       void effect(() => this.retireChildren(state), (outcome) => {
         if (this.active.get(state.threadId) !== state) return;
         if (outcome.type === "failed" && state.children.size) {
-          // An unconfirmed child may still have access to this workspace.
+          // Keep the Agent slot occupied until every child has stopped.
           state.retiring = "unconfirmed";
           state.reject(new AppError(503, "Codex could not confirm that the previous work stopped. Stop this Agent again before retrying."));
           return;
@@ -1182,7 +1161,12 @@ export class CodexActor implements AgentRuntime {
       agentId: agent.id, ownerRequest: !agent.taskSource, threadId, connection: this.connection, children: new Map(),
       early: [], messages: new Map(), attachments: [],
       toolController: new AbortController(), generatedItems: new Set(), generatedBytes: 0, imageDeliveryFailed: false,
-      usedWebSearch: false, cancelled: false, approvalDenied: false,
+      cancelled: false, approvalDenied: false,
+      onRetrieval: agent.taskSource === "owner" ? () => {
+        // Private wakes disable web tools. Reject any unexpected search before publishing a reply.
+        state.toolController.abort();
+        state.reject(new AppError(403, "Web search is unavailable for private tasks."));
+      } : agent.tools?.onRetrieval,
       done: done.promise, resolve: done.resolve, reject: done.reject,
       acknowledged: acknowledged.promise, acknowledge: acknowledged.resolve,
       terminal: terminal.promise, terminate: terminal.resolve,

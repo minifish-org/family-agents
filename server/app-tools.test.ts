@@ -67,6 +67,30 @@ test("Codex can delegate work now without asking the owner for a schedule", asyn
   } finally { f.close(); }
 });
 
+test("Codex can set a wake beyond one year at creation, on edit and after a turn", async () => {
+  const f = fixture();
+  try {
+    for (const tool of familyToolDefinitions.filter((t) => t.name === "task_create" || t.name === "task_update")) {
+      const fields = tool.inputSchema.properties as Record<string, Record<string, unknown>>;
+      assert.equal(fields.delay_seconds.maximum, undefined);
+    }
+    const tools = f.make();
+    const delay = 366 * 86400;
+    const task = decode(await tools.execute("task_create", { text: "Review the next renewal", delay_seconds: delay }, f.context()));
+    assert.equal(Date.parse(task.scheduled_for), f.now.value + delay * 1000);
+    const at = "2030-11-07T19:00:00Z";
+    const updated = decode(await tools.execute("task_update", { id: task.id, version: task.version, at }, f.context("edit")));
+    assert.equal(Date.parse(updated.scheduled_for), Date.parse(at));
+    f.now.value = Date.parse(at);
+    for (const next_check of [delay, "2036-11-07T19:00:00Z"]) {
+      const claim = f.schedules.claim(task.id, scope)!;
+      f.schedules.complete(claim, () => assert.fail(), { status: "continue", progress: null, message: null, next_check });
+      f.now.value = typeof next_check === "number" ? f.now.value + delay * 1000 : Date.parse(next_check);
+      assert.equal(f.schedules.get(scope, task.id)?.next_run, f.now.value);
+    }
+  } finally { f.close(); }
+});
+
 test("one owner task API creates, lists, edits and cancels offline and web tasks", async () => {
   const f = fixture();
   try {

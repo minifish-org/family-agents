@@ -2,6 +2,22 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Codex task decisions
+
+On 18 December 2026 UTC, 256 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. The tests used scripted model responses and local service fixtures.
+
+- [Agent tests](server/family-schedules.test.ts) kept the same progress for 32 continuations, alternating zero delay with a timestamp 17 seconds ahead. Each continuation left one wake, including after a restart at turn 30. The model ended the task silently on turn 33. Both public and private tasks accepted the model's completion decision.
+- [Task tools](server/app-tools.test.ts) accepted deadlines over a year away at creation, on edit and after a turn. [Storage tests](server/schedules.test.ts) rejected invalid times and stale leases. An [upgraded task](server/migration.test.ts) continued immediately with 29 previous checks and two unchanged results. The old counters stayed untouched.
+- [Native tool tests](server/runtime-tools-native.test.ts) exercised immediate continuation and private completion with explicit criteria. A silent pause retained progress for the owner's next request. [Gmail tests](server/gmail.test.ts) verified that a blocked wake delivered the model's explanation in the original conversation and kept it out of task listings.
+
+## Conversations without local file access
+
+On 18 December 2026 UTC, 252 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. Both versions used temporary data and local scripted providers.
+
+- [Native conversation tests](server/codex-native-work.test.ts) created a draft under the earlier writable configuration and resumed the same thread with empty runtime roots and no execution environment. History survived another restart. The draft remained intact. Codex still listed `apply_patch`, but calls by the owner turn, a task wake and native helpers failed without writing files.
+- [Session tests](server/codex-actor.test.ts) verified recovery without the old directory, rejection of copied mappings and unexpected roots, and independent main and Matrix thread histories.
+- [Native images](server/codex-native-image.test.ts) worked with inline inputs. Local paths failed before upload. [Search](server/codex-search.test.ts), [Task and Gmail tools](server/runtime-tools-native.test.ts), provider changes, cancellation and delegation remained functional.
+
 ## Matrix voice messages
 
 On 18 December 2026 UTC, the release Gateway, [probe](gateway/src/bin/matrix-probe.rs) and compiled application ran against loopback Synapse 1.167.0 with temporary accounts. Real Codex App Servers 0.177.3 and 0.179.0 used a local provider that recorded requests and returned scripted answers. These checks verified transport and permissions. They did not assess speech recognition or the entitlements of a live account.

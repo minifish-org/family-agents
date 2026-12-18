@@ -31,8 +31,6 @@ export type Schedule = ScheduleScope & {
   timing_hint?: string;
   completion_criteria: string | null;
   progress: string | null;
-  checks: number;
-  unchanged: number;
   text: string;
   time_zone: string;
   next_run: number;
@@ -57,6 +55,8 @@ type Options = {
 };
 type StoredSchedule = Omit<Schedule, "next_run_local" | "timing_hint"> & {
   gmail?: string | null;
+  checks?: number;
+  unchanged?: number;
   kind: "reminder" | "briefing";
   time: string | null;
   interval_minutes: number | null;
@@ -65,7 +65,6 @@ type StoredSchedule = Omit<Schedule, "next_run_local" | "timing_hint"> & {
   request_hash: string;
 };
 
-export const maxWakeSeconds = 365 * 86_400;
 const scopeColumns = ["agent_id", "room_id", "homeserver", "agent_matrix_id", "owner_matrix_id"] as const;
 const scopeWhere = scopeColumns.map((column) => `${column}=?`).join(" AND ");
 const formatters = new Map<string, Intl.DateTimeFormat>();
@@ -137,13 +136,13 @@ export function scheduleReceipt(task: Schedule) {
 /** Codex chooses one instant or a delay from the commit, never a recurrence rule. */
 function wakeTime(choice: string | number, now: number): number {
   if (typeof choice === "number") {
-    if (!Number.isInteger(choice) || choice < 0 || choice > maxWakeSeconds)
-      throw new AppError(400, "Choose a whole number of seconds from zero to 365 days.");
-    return now + choice * 1000;
+    const next = now + choice * 1000;
+    if (!Number.isSafeInteger(choice) || choice < 0 || !Number.isFinite(new Date(next).getTime()))
+      throw new AppError(400, "Choose a nonnegative whole number of seconds that gives a valid date.");
+    return next;
   }
   const next = absoluteTime(choice);
-  if (next <= now || next > now + maxWakeSeconds * 1000)
-    throw new AppError(400, "Choose a future time within 365 days.");
+  if (next <= now) throw new AppError(400, "Choose a future time or use zero seconds for the next turn.");
   return next;
 }
 
@@ -216,8 +215,6 @@ export class ScheduleStore {
       source: "TEXT CHECK(source IN ('web','owner'))",
       completion_criteria: "TEXT",
       progress: "TEXT",
-      checks: "INTEGER NOT NULL DEFAULT 0",
-      unchanged: "INTEGER NOT NULL DEFAULT 0",
       tool_binding: "TEXT",
       tool_used: "INTEGER NOT NULL DEFAULT 0",
       interval_minutes: "INTEGER CHECK(interval_minutes BETWEEN 1 AND 1440)",
@@ -258,7 +255,8 @@ export class ScheduleStore {
   private record(row: unknown): Schedule | null {
     if (!row) return null;
     const value = row as StoredSchedule;
-    const { source_event_id: _, call_id: __, request_hash: ___, kind, time, interval_minutes, gmail: _legacy, ...task } = value;
+    const { source_event_id: _, call_id: __, request_hash: ___, kind, time, interval_minutes,
+      gmail: _legacy, checks: _checks, unchanged: _unchanged, ...task } = value;
     // A saved cadence is context for the Agent. It never schedules the next occurrence here.
     const hint = time ? `Daily at ${time} in ${task.time_zone}` : interval_minutes ? `Every ${interval_minutes} minutes` : undefined;
     return {
@@ -313,7 +311,7 @@ export class ScheduleStore {
       const now = this.now();
       if (input.complete !== undefined) {
         if (input.complete !== true || Object.keys(input).length !== 1)
-          throw new AppError(400, "Only use complete by itself when the owner confirms the task is finished.");
+          throw new AppError(400, "Use complete by itself to finish the task.");
         this.host.stop("task", task.id);
         this.db.prepare("UPDATE schedules SET state='done',version=version+1,last_error=NULL,updated=? WHERE id=?").run(now, task.id);
         return this.get(scope, id)!;
@@ -337,7 +335,7 @@ export class ScheduleStore {
       const next = Math.max(fields.next, Number(latest.at ?? -1) + 1);
       this.db.prepare(`UPDATE schedules SET text=?,time_zone=?,next_run=?,source=?,completion_criteria=?,tool_binding=?,tool_used=?,
         time=CASE WHEN ? THEN time END,interval_minutes=CASE WHEN ? THEN interval_minutes END,
-        progress=?,checks=0,unchanged=0,version=version+1,state='pending',last_error=NULL,updated=? WHERE id=?`)
+        progress=?,version=version+1,state='pending',last_error=NULL,updated=? WHERE id=?`)
         .run(fields.text, fields.zone, next, fields.source, fields.criteria, binding, binding ? task.tool_used : 0, +keepHint, +keepHint, progress, now, task.id);
       this.arm(task.id, task.version + 1, next);
       return this.get(scope, id)!;
@@ -465,23 +463,10 @@ export class ScheduleStore {
       const binding = current.tool_used ? current.tool_binding : undefined;
       if (current.tool_used && (!binding || binding !== this.toolBinding?.(current)))
         throw new AppError(409, "Access changed during this task. Check the connection before resuming.");
-      let state: ScheduleState = result.status === "ask" ? "needs_attention" : "done";
-      let next = current.next_run, message = result.message;
-      const checks = current.checks + 1;
-      const progress = result.progress ?? current.progress;
-      const unchanged = progress === current.progress ? current.unchanged + 1 : 0;
-      if (result.status === "continue") {
-        // Even an immediate continuation gets a distinct durable occurrence on the next poll.
-        next = Math.max(wakeTime(result.next_check, now), claim.occurrence_at + 1);
-        if (current.completion_criteria && next < current.updated + 3_600_000)
-          throw new AppError(400, "Allow at least an hour between automatic checks for completion evidence.");
-        if (unchanged >= 3 || checks >= 30) {
-          state = "needs_attention";
-          message = [message, `Task ${current.id} paused. Should I keep working on it?`].filter(Boolean).join("\n\n");
-        } else {
-          state = "pending";
-        }
-      }
+      const { status, message } = result;
+      const state = status === "continue" ? "pending" : status === "done" ? "done" : "needs_attention";
+      // A zero delay must still get a distinct occurrence and Matrix transaction ID.
+      const next = status === "continue" ? Math.max(wakeTime(result.next_check, now), claim.occurrence_at + 1) : current.next_run;
       if (message) {
         const queued = enqueue(claim.txn_id, message, binding ?? undefined);
         if (queued && typeof (queued as { then?: unknown }).then === "function") throw new Error("Scheduled outbox persistence must be synchronous.");
@@ -489,9 +474,9 @@ export class ScheduleStore {
       // Private tool results stay in the original conversation, outside task_list.
       const attention = current.tool_used ? "Review this task in the original conversation." : message?.slice(0, 1024);
       this.db.prepare("UPDATE schedule_runs SET state='done',updated=? WHERE id=? AND state='running'").run(now, claim.run_id);
-      this.db.prepare(`UPDATE schedules SET state=?,next_run=?,active_run=NULL,last_error=?,progress=?,checks=?,unchanged=?,updated=?
+      this.db.prepare(`UPDATE schedules SET state=?,next_run=?,active_run=NULL,last_error=?,progress=?,updated=?
         WHERE id=?`).run(state, next, state === "needs_attention" ? attention ?? null : null,
-          progress, checks, unchanged, now, current.id);
+          result.progress ?? current.progress, now, current.id);
       if (state === "pending") this.arm(current.id, current.version, next);
       return true;
     });

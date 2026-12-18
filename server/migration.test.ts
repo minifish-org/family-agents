@@ -38,7 +38,7 @@ function previous(dir: string) {
       txn_id TEXT UNIQUE,state TEXT,error TEXT,created INTEGER,updated INTEGER,UNIQUE(schedule_id,occurrence_at));
     INSERT INTO schedules VALUES('goal','a','!dm','https://matrix.example.org','@bot:example.org','@owner:example.org',
       'briefing','Check my refund','Asia/Singapore',NULL,5000,'pending',NULL,NULL,'$request','call','hash',1,2,
-      4,'owner','I confirm receipt','Merchant approved',2,1);
+      4,'owner','I confirm receipt','Merchant approved',29,2);
     INSERT INTO schedule_runs VALUES('run','goal',2000,'previous-txn','done',NULL,1,2);
     INSERT INTO schedules VALUES('reminder','a','!dm','https://matrix.example.org','@bot:example.org','@owner:example.org',
       'reminder','School bag','Asia/Singapore',NULL,3000,'running','interrupted',NULL,'$request','call2','hash2',1,2,
@@ -82,7 +82,9 @@ test("migration preserves prior credentials, private files, routes, ordering, pr
       const scope = store.scope("a", "!dm");
       assert.deepEqual(store.outbox("a")[0].mail.message, scope);
       const goal = store.schedules.get(scope, "goal")!;
-      assert.deepEqual([goal.next_run, goal.version, goal.progress, goal.checks, goal.unchanged], [5000, 4, "Merchant approved", 2, 1]);
+      assert.deepEqual([goal.next_run, goal.version, goal.progress, goal.completion_criteria], [5000, 4, "Merchant approved", "I confirm receipt"]);
+      assert.ok(!("checks" in goal) && !("unchanged" in goal));
+      assert.deepEqual({ ...store.db.prepare("SELECT checks,unchanged FROM schedules WHERE id='goal'").get() }, { checks: 29, unchanged: 2 });
       assert.equal(store.db.prepare("SELECT txn_id FROM schedule_runs WHERE id='run'").get()!.txn_id, "previous-txn");
       assert.equal(store.schedules.due().length, 0);
       assert.equal(store.db.prepare("SELECT count(*) n FROM actor_messages").get()!.n, 5);
@@ -92,7 +94,15 @@ test("migration preserves prior credentials, private files, routes, ordering, pr
         now++;
         assert.equal(store.schedules.claim("reminder", scope), null);
         now = 5000;
-        assert.equal(store.schedules.claim("goal", scope)!.source_event_id, "$request");
+        const claim = store.schedules.claim("goal", scope)!;
+        assert.equal(claim.source_event_id, "$request");
+        // This continuation would previously have hit both automatic pause limits.
+        assert.ok(store.schedules.complete(claim, () => assert.fail(), { status: "continue", next_check: 0, progress: null, message: null }));
+        const next = store.schedules.get(scope, "goal")!;
+        assert.deepEqual([next.state, next.next_run, next.progress], ["pending", now + 1, goal.progress]);
+        assert.deepEqual({ ...store.db.prepare("SELECT checks,unchanged FROM schedules WHERE id='goal'").get() }, { checks: 29, unchanged: 2 });
+        now++;
+        assert.deepEqual(store.schedules.due().map((task) => task.id), ["goal"]);
       }
     } finally { store.close(); }
   }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
@@ -33,7 +33,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
   } else if (message.method === "secretError") {
     send({id:message.id,error:{code:-123,message:"secret-api-key-token"}});
   } else if (message.method === "environment") {
-    send({id:message.id,result:{home:process.env.HOME,codexHome:process.env.CODEX_HOME,hasKey:!!process.env.OPENAI_API_KEY,hasSiwc:!!process.env.FAMILY_CODEX_SIWC_TOKEN,pid:process.pid}});
+    send({id:message.id,result:{home:process.env.HOME,cwd:process.cwd(),codexHome:process.env.CODEX_HOME,hasKey:!!process.env.OPENAI_API_KEY,hasSiwc:!!process.env.FAMILY_CODEX_SIWC_TOKEN,pid:process.pid}});
   } else if (message.method === "stubborn") {
     process.on("SIGTERM",()=>{});
     setInterval(()=>{},1000);
@@ -149,6 +149,8 @@ test("Codex process receives an isolated home and no inherited provider key", as
   try {
     const environment: any = await f.client.request("environment");
     assert.equal(environment.codexHome, f.client.homeDir);
+    assert.equal(environment.cwd, environment.home);
+    assert.equal(existsSync(join(f.client.homeDir, "..", "workspace")), false);
     assert.notEqual(environment.home, process.env.HOME);
     assert.equal(environment.hasKey, false);
   } finally {

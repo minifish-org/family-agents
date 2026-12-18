@@ -43,7 +43,7 @@ test("native Codex preserves history when an explicit connection switch requires
     client.on("notification", notification);
     try {
       await client.request("turn/start", {
-        threadId, input: [{ type: "text", text, text_elements: [] }],
+        threadId, environments: [], runtimeWorkspaceRoots: [], input: [{ type: "text", text, text_elements: [] }],
         permissions: "family_agent",
       });
       await done;
@@ -68,11 +68,11 @@ test("native Codex preserves history when an explicit connection switch requires
     ];
     await client.setAccessToken("dummy-provider-fixture-token");
     const common = () => ({
-      model: "gpt-6.1-terra", modelProvider: provider, cwd: client.cwd, runtimeWorkspaceRoots: [client.cwd],
+      model: "gpt-6.1-terra", modelProvider: provider, cwd: directory, runtimeWorkspaceRoots: [],
       approvalPolicy: "on-request", permissions: "family_agent", developerInstructions: "Keep the saved fixture history.",
     });
     const original: any = await client.request("thread/start", {
-      ...common(), ephemeral: false,
+      ...common(), environments: [], ephemeral: false,
     });
     await turn(original.thread.id, "Original conversation proof.");
     await client.setAccessToken(undefined);
@@ -83,8 +83,8 @@ test("native Codex preserves history when an explicit connection switch requires
       (error: any) => error.reason === "modelProviderMismatch" && error.code === -32600);
     const nativeFork: any = await client.request("thread/fork", { ...common(), threadId: original.thread.id, ephemeral: false });
     assert.equal(nativeFork.modelProvider, "openai");
-    assert.equal(nativeFork.cwd, client.cwd);
-    assert.deepEqual(nativeFork.runtimeWorkspaceRoots, [client.cwd]);
+    assert.equal(nativeFork.cwd, directory);
+    assert.deepEqual(nativeFork.runtimeWorkspaceRoots, []);
     assert.equal(nativeFork.activePermissionProfile?.id, "family_agent");
     assert.equal(nativeFork.approvalPolicy, "on-request");
     assert.match(JSON.stringify(nativeFork.thread.turns), /Original conversation proof/);
@@ -184,12 +184,12 @@ test("native Codex executes live search through the Responses Lite tool host wit
     ];
     await client.setAccessToken("dummy-native-search-test-credential");
     const thread: any = await client.request("thread/start", {
-      model: "gpt-6.1-terra", modelProvider: "openai_chatgpt_plan", cwd: client.cwd, runtimeWorkspaceRoots: [client.cwd],
+      model: "gpt-6.1-terra", modelProvider: "openai_chatgpt_plan", cwd: directory, runtimeWorkspaceRoots: [], environments: [],
       approvalPolicy: "on-request", permissions: "family_agent", ephemeral: true,
       config: { web_search: "live" },
     });
     await client.request("turn/start", {
-      threadId: thread.thread.id, model: "gpt-6.1-terra",
+      threadId: thread.thread.id, model: "gpt-6.1-terra", environments: [], runtimeWorkspaceRoots: [],
       permissions: "family_agent",
       input: [{ type: "text", text: "Search the web using the local fixture.", text_elements: [] }],
     });

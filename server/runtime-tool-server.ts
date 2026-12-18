@@ -65,7 +65,7 @@ export class RuntimeToolServer {
             const thread = metadata?.thread_id, turn = metadata?.turn_id;
             if (!thread || !turn || typeof thread !== "string" || typeof turn !== "string" ||
                 !await registration.ready(thread, turn) || registration.signal.aborted) {
-              result = { content: [{ type: "text", text: "Only the active owner turn can use this tool." }], isError: true };
+              result = { content: [{ type: "text", text: "Only the active main turn can use this tool." }], isError: true };
               break;
             }
             const key = JSON.stringify(message.id), fingerprint = JSON.stringify(message.params);

@@ -1,5 +1,7 @@
 export type ThreadReply = { thread_root_id: string; reply_to_event_id: string };
 
+export const unsupportedFile = "File attachments are not supported. Paste the text or send a screenshot as an image.";
+
 export function threadReply(root: string | undefined, eventId: string): ThreadReply | undefined {
   return root ? { thread_root_id: root, reply_to_event_id: eventId } : undefined;
 }

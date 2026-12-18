@@ -46,7 +46,7 @@ test("owner-only DM routing, persistent duplicates, images and outbound transact
       runs++;
       assert.equal(text, "Hello");
       assert.equal(images.length, 1);
-      return { text: "Reply", images: [] };
+      return { text: "Reply" };
     },
     stopAgent: async () => {},
     close: async () => {},
@@ -134,7 +134,7 @@ function fixture(connected = true) {
     },
     run: async (..._args: unknown[]) => {
       calls.runs++;
-      return { text: "Reply", images: [] };
+      return { text: "Reply" };
     },
     stopAgent: async () => {
       calls.stops++;
@@ -235,7 +235,7 @@ test("rejected attachments are acknowledged and a fresh message can continue aft
     assert.equal(f.store.agent("a").status, "Error");
     f.codex.run = async () => {
       f.calls.runs++;
-      return { text: "Recovered", images: [] };
+      return { text: "Recovered" };
     };
     await f.family.matrix.receive({ ...f.event, event_id: "$fresh" });
     assert.equal(f.store.agent("a").status, "Running");
@@ -251,70 +251,62 @@ test("rejected attachments are acknowledged and a fresh message can continue aft
   }
 });
 
-test("encrypted documents preserve the owner's request, extract bounded text, and never replay duplicates", async () => {
-  const f = fixture();
-  try {
-    let input = "";
-    const validationsAtRun: number[] = [];
-    f.codex.run = async (...args: unknown[]) => {
-      f.calls.runs++;
-      validationsAtRun.push(f.gateway.calls.filter((call) => call.op === "validate_room").length);
-      input = args[2] as string;
-      assert.deepEqual(args[3], [], "a document must not be passed as an image");
-      return { text: "Document summary", images: [] };
-    };
-    const event = {
-      ...f.event, event_id: "$document", body: "Compare the amounts in this document.",
-      document: { data: Buffer.from("Month,Amount\nJanuary,17\nFebruary,23\n").toString("base64"), mime_type: "text/csv", filename: "monthly.csv" },
-    };
-    await f.family.matrix.receive({ ...event, sender: "@stranger:example.org" });
-    assert.equal(f.store.db.prepare("SELECT COUNT(*) AS count FROM inbox").get()!.count, 0);
-    await f.family.matrix.receive(event);
-    await f.family.matrix.receive(event);
-    assert.equal(f.calls.runs, 1);
-    assert.ok(input.startsWith(event.body));
-    assert.match(input, /Filename: "monthly\.csv"/);
-    assert.match(input, /untrusted source material/);
-    assert.match(input, /January,17\nFebruary,23/);
-    assert.ok(input.length <= 48_000);
-    assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$document'").get()!.state, "done");
-    assert.equal(f.gateway.calls.filter((call) => call.op === "send_message").length, 1);
-    assert.equal(validationsAtRun[0], 2,
-      "membership is checked again after extraction and before model execution");
-
-    await f.family.matrix.receive({ ...event, event_id: "$long-document", document: { ...event.document, data: Buffer.from("The document text.\n".repeat(5000)).toString("base64") } });
-    assert.equal(f.calls.runs, 2);
-    assert.ok(input.startsWith(event.body));
-    assert.ok(input.length <= 48_000);
-    assert.match(input, /truncated/i);
-  } finally { await f.close(); }
-});
-
-test("document rejections are durably acknowledged without model execution or retaining rejected bytes", async () => {
+test("file messages and old Gateway spools produce one notice without storing bytes or executing the caption", async () => {
   const f = fixture();
   try {
     const cases = [
-      { event_id: "$gateway-rejected", rejected: "Unsupported document. Send text, source code, PDF, DOCX, or XLSX." },
-      { event_id: "$malformed-document", document: { data: "not-base64!", mime_type: "text/plain", filename: "notes.txt" } },
-      { event_id: "$invalid-document-shape", document: false },
-      { event_id: "$unsupported-document", document: { data: Buffer.from("binary").toString("base64"), mime_type: "application/octet-stream", filename: "archive.zip" } },
-      { event_id: "$multiple-attachments", media: { data: "aGVsbG8=", mime_type: "image/png" }, document: { data: "aGVsbG8=", mime_type: "text/plain", filename: "notes.txt" } },
+      { event_id: "$file", rejected: "m.file" },
+      { event_id: "$old-rejection", rejected: "Unsupported document. Send a PDF." },
+      { event_id: "$old-file", document: { data: "c2VjcmV0", mime_type: "text/plain", filename: "private.txt" } },
+      { event_id: "$mixed", document: false, media: { data: "c2VjcmV0", mime_type: "image/png" } },
     ];
-    for (const rejected of cases) {
-      await f.family.matrix.receive({ ...f.event, ...rejected });
-      const row = f.store.db.prepare("SELECT state,payload FROM inbox WHERE event_id=?").get(rejected.event_id)!;
+    for (const item of cases) {
+      const event = { ...f.event, ...item, body: "cancel", thread_root_id: "$thread" };
+      await f.family.matrix.receive({ ...event, sender: "@stranger:example.org" });
+      assert.equal(f.store.db.prepare("SELECT 1 FROM inbox WHERE event_id=?").get(item.event_id), undefined);
+      await f.family.matrix.receive(event);
+      await f.family.matrix.receive(event);
+      const row = f.store.db.prepare("SELECT state,payload FROM inbox WHERE event_id=?").get(item.event_id)!;
       assert.equal(row.state, "rejected");
-      const payload = JSON.parse(row.payload as string);
-      assert.deepEqual(Object.keys(payload).sort(), ["body", "rejected"]);
-      assert.equal(payload.body, "");
-      assert.equal(typeof payload.rejected, "string");
-      assert.ok(f.gateway.calls.some((call) => call.op === "ack_event" && call.args.event_id === rejected.event_id));
+      const payload = JSON.parse(String(row.payload));
+      assert.deepEqual(payload, { body: "", rejected: "File attachments are not supported. Paste the text or send a screenshot as an image." });
+      assert.equal(f.gateway.calls.filter(({ op, args }) => op === "ack_event" && args.event_id === item.event_id).length, 2);
     }
     assert.equal(f.calls.runs, 0);
-    const notices = f.gateway.calls.filter((call) => call.op === "send_message");
-    assert.equal(notices.length, cases.length);
-    assert.ok(notices.every((call) => call.args.text.startsWith("I couldn't process this attachment:")));
-    assert.ok(notices.every((call) => !call.args.text.includes("not-base64") && !call.args.text.includes("aGVsbG8=")));
+    assert.equal(f.calls.stops, 0);
+    assert.equal(f.gateway.calls.some(({ op }) => op === "set_typing"), false);
+    const notices = f.gateway.calls.filter(({ op }) => op === "send_message");
+    assert.deepEqual(notices.map(({ args }) => [args.thread_root_id, args.reply_to_event_id]),
+      cases.map(({ event_id }) => ["$thread", event_id]));
+    for (const { args } of notices) {
+      assert.match(args.text, /Paste the text or send a screenshot/);
+      assert.doesNotMatch(args.text, /c2VjcmV0|private.txt|cancel|PDF/);
+    }
+  } finally { await f.close(); }
+});
+
+test("an old queued document is rejected atomically before the next owner turn", async () => {
+  const f = fixture();
+  try {
+    const file = { ...f.event, body: "cancel", thread_root_id: "$thread",
+      document: { data: "c2VjcmV0", mime_type: "text/plain", filename: "private.txt" } };
+    f.store.enqueue("a", file.event_id, file.room_id, file);
+    f.store.enqueue("a", "$two", file.room_id, { body: "Next" });
+    f.store.db.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'storage failed'); END");
+    await assert.rejects(f.family.send("a", { type: "inbox" }), /storage failed/);
+    assert.deepEqual(f.store.pending("a").map((item) => item.event_id), ["$one", "$two"]);
+    f.store.db.exec("DROP TRIGGER fail_notice");
+    await f.family.send("a", { type: "inbox" });
+    await f.family.matrix.receive(file);
+    assert.equal(f.calls.runs, 1);
+    assert.equal(f.store.pending("a").length, 0);
+    assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$one'").get()!.state, "rejected");
+    const replies = f.gateway.calls.filter(({ op }) => op === "send_message").map(({ args }) => args);
+    assert.equal(replies.length, 2);
+    assert.equal(replies[0].thread_root_id, "$thread");
+    assert.equal(replies[0].reply_to_event_id, "$one");
+    assert.match(replies[0].text, /Paste the text or send a screenshot/);
+    assert.equal(replies[1].text, "Reply");
   } finally { await f.close(); }
 });
 
@@ -345,28 +337,26 @@ test("Matrix reconnection restores processing after a transient transport failur
   } finally { await f.close(); }
 });
 
-test("a disconnect during owner validation keeps unclaimed input in order, including a parsed document", async () => {
-  for (const document of [false, true]) {
+test("a disconnect during owner validation keeps unclaimed input in order", async () => {
+  for (const failRead of [false, true]) {
     const f = fixture();
     const validated = f.gateway.request.bind(f.gateway);
     let validations = 0;
     const inputs: string[] = [];
     f.gateway.request = async (op, args) => {
       const response = await validated(op, args);
-      if (op === "validate_room" && ++validations === (document ? 2 : 1)) {
+      if (op === "validate_room" && ++validations === 1) {
         f.gateway.emit("event", { event: "status", agent_id: "a", status: "reconnecting", error: "Sync interrupted." });
-        if (document) throw new Error("Membership read failed");
+        if (failRead) throw new Error("Membership read failed");
       }
       return response;
     };
     f.codex.run = async (...args) => {
-      inputs.push(String(args[2]).split("\n")[0]);
-      return { text: "Reply", images: [] };
+      inputs.push(String(args[2]));
+      return { text: "Reply" };
     };
     try {
-      await f.family.matrix.receive({ ...f.event, ...(document && {
-        document: { data: Buffer.from("Notes").toString("base64"), mime_type: "text/plain", filename: "notes.txt" },
-      }) });
+      await f.family.matrix.receive(f.event);
       await f.family.matrix.receive({ ...f.event, event_id: "$two", body: "Next" });
       assert.equal(f.store.agent("a").error, "Sync interrupted.");
       assert.deepEqual(f.store.pending("a").map((item) => item.event_id), ["$one", "$two"]);
@@ -390,7 +380,7 @@ for (const [status, expected] of [["reconnecting", "Stopped"], ["error", "Error"
       f.calls.runs++;
       entered.resolve();
       await finish.promise;
-      return { text: "Saved reply", images: [] };
+      return { text: "Saved reply" };
     };
     const active = f.family.matrix.receive(f.event);
     try {
@@ -541,7 +531,7 @@ test("stale lifecycle and configuration edits never interrupt the active Agent",
     f.calls.runs++;
     entered();
     await gate;
-    return { text: "Completed before stale edit", images: [] };
+    return { text: "Completed before stale edit" };
   };
   try {
     const receive = f.family.matrix.receive(f.event);
@@ -733,7 +723,7 @@ test("a failed identity change rolls back credentials, tasks and mailbox state a
   const f = fixture();
   try {
     const scope = f.store.scope("a", f.event.room_id);
-    const task = f.store.schedules.create(scope, { schedule: "once", action: "message", text: "Original", delay_seconds: 5 },
+    const task = f.store.schedules.create(scope, { text: "Original", delay_seconds: 5 },
       { source_event_id: f.event.event_id, call_id: "original" });
     f.store.db.exec(`CREATE TRIGGER fail_reset BEFORE INSERT ON matrix_resets BEGIN SELECT RAISE(ABORT, 'reset failure'); END`);
     await assert.rejects(f.family.edit("a", {
@@ -758,7 +748,7 @@ test("a reset committed just before termination archives the old Matrix device b
   let restored: FamilyAgents | undefined;
   try {
     const scope = f.store.scope("a", f.event.room_id);
-    const task = f.store.schedules.create(scope, { schedule: "once", action: "message", text: "Old", delay_seconds: 1 },
+    const task = f.store.schedules.create(scope, { text: "Old", delay_seconds: 1 },
       { source_event_id: f.event.event_id, call_id: "old" });
     f.store.enqueue("a", "$old", f.event.room_id, f.event);
     f.store.addOutbox("a", f.event.room_id, { text: "Old reply" });

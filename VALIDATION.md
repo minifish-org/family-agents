@@ -1,6 +1,72 @@
 # Validation records
 
-See [private workspaces and native Codex tools](#private-workspaces-and-native-codex-tools) for the current local results. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous releases, starting 5 November 2026.
+See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
+
+## Matrix voice messages
+
+On 18 December 2026 UTC, the release Gateway, [probe](gateway/src/bin/matrix-probe.rs) and compiled application ran against loopback Synapse 1.167.0 with temporary accounts. Real Codex App Servers 0.177.3 and 0.179.0 used a local provider that recorded requests and returned scripted answers. These checks verified transport and permissions. They did not assess speech recognition or the entitlements of a live account.
+
+- Encrypted Ogg/Opus input arrived byte for byte as `input_audio` with both Codex versions. A caption stayed with the recording, a filename never became a prompt and the threaded reply targeted the original voice event. The pinned version also passed M4A, WebM/Opus, MP3 and WAV checks. An 8 MiB WAV reached the provider intact. Adding a single byte produced an encrypted notice without starting a turn.
+- A model without audio support received no request. The Agent sent one encrypted notice and continued handling text. [Admission tests](server/family-feedback.test.ts) covered duplicate messages and rejected audio.
+- In the same encrypted thread, both versions received identical Ogg bytes without a caption. With `org.matrix.msc3245.voice`, the scripted model created, updated and cancelled a task through the native tool bridge. Without the marker, the same actions were denied and Gmail tools were absent. [Inbox recovery tests](server/family-schedules.test.ts) confirmed a duplicate event could not upgrade an older upload.
+- In a confirmed conversation, marked voice messages could search and read a fixture mailbox. The bridge blocked task changes after retrieval. Disconnecting removed both Gmail tools on the next voice turn. [Gmail tests](server/gmail.test.ts) also covered other rooms, other Agents and confirmation codes in captions.
+- In a separate adapter test, three 8 MiB WAV messages previously exceeded the 32 MiB response limit on the next resume. With metadata-only recovery, each resume response was under 3 KB. Two subsequent text turns after restarting Codex retained all three audio inputs on both versions. A live in-progress turn returned its correct ID without returning its items.
+
+All 250 Node tests and 30 Rust tests passed without skips. The 13 native checks also passed with Codex 0.179.0. TypeScript checks included test sources. Release builds, Rust formatting, Clippy and Settings checks at 390 and 1,200 pixels passed.
+
+## Matrix attachments
+
+On 18 December 2026 UTC, direct `turn/start` calls to Codex App Server 0.177.3 and 0.179.0 rejected both `file` and `input_file` as unknown variants. Both versions matched the checked-in [input types](server/generated/codex/v2/UserInput.ts). A separate experiment stored a unique marker with `thread/attachment/add` on an existing thread. The marker appeared in `thread/attachment/list` and was absent from the next provider request on both versions.
+
+The compiled application, release Gateway and [disposable probe](gateway/src/bin/matrix-probe.rs) used temporary accounts on loopback Synapse 1.167.0. A local test server supplied model responses. With both Codex versions, six encrypted messages produced two turns, one for a photo and one for pasted text. CSV, TXT, PDF and XLSX uploads received notices. Only the photo triggered a download by the Agent. The CSV notice retained its Matrix thread and reply target. The file caption and bytes stayed out of the model requests.
+
+All 245 Node tests and 29 Rust tests passed without skips. The [recovery tests](server/family.test.ts) cover both old Gateway spools and queued documents, including a failed notice commit. The 13 native checks also passed on 0.179.0. TypeScript checks, release builds, Rust formatting, Clippy, an isolated startup health check and Settings checks at 390 and 1,200 pixels passed. No production service or personal account was used.
+
+## Earlier document reader and image delivery checks
+
+On 18 December 2026 UTC, the compiled application, release Gateway, [disposable probe](gateway/src/bin/matrix-probe.rs) and Codex App Server 0.177.3 ran against a loopback Synapse 1.167.0 server with temporary accounts. Local test doubles supplied account data, model responses and image bytes.
+
+- An encrypted photo reached Codex as inline image input and received a text reply. A CSV sent in a Matrix thread reached the model as text. The reply contained a random code found only in the CSV and retained the thread root and owner event.
+- A document without a caption requested a summary. A ZIP file produced a rejection in the encrypted conversation without a model request. The workspace contained no original uploads.
+- Native generation and editing each delivered one encrypted image with the expected output bytes in the source thread. The input image had different bytes. [Reply tests](server/family-feedback.test.ts) also covered mixed file and image order, invalid attachments and delivery retries.
+- A separate upgrade test created and used the original image tool with the previous adapter. On both 0.177.3 and 0.179.0 the new adapter resumed the saved thread, rejected a stale call and completed a task lookup and text reply in the same turn. The history remained intact.
+
+All 251 Node and 30 Rust tests passed with no skips. The 13 native tool, search, image and work checks also passed on Codex 0.179.0. TypeScript checks, release builds, Rust formatting, Clippy and an isolated startup health check passed. No live model, personal account or production service was used.
+
+## Ordinary turns and task wakes
+
+Verified locally on 18 December 2026 UTC using the release Gateway, Codex 0.177.3 and the matching Code Mode host. The model, search and Gmail peers were scripted.
+
+- All 251 Node tests and 30 Rust tests passed without skips. TypeScript also checked test files. Rust formatting and Clippy passed.
+- [Native work](server/codex-native-work.test.ts) verified clock reads, a rejected Sleep call on a resumed wake and the absence of Goal tools. Codex offered collaboration by default for the `gpt-6.1-terra` fixture. Helpers respected workspace and tool restrictions. A helper could not read mail with the active wake’s credentials. The main turn could use the tools.
+- Separate upgrade checks resumed conversations that had used Sleep or had an active native Goal. New messages and wakes kept their history. The old work did not replay and Sleep calls were rejected.
+- [Native tool integration](server/runtime-tools-native.test.ts) verified that a task could request an immediate wake, then a delay, then ask a question. The three turns used the same thread and distinct transaction IDs. Only the question produced a delivery.
+- [Gmail tests](server/gmail.test.ts) verified that a private task could skip mail, choose a query, handle an empty search, read a message and finish. A cancelled lease prevented a lookup, owner cancellation aborted an active request and disconnect invalidated pending replies. A replacement mailbox did not inherit the previous grant’s tasks.
+- Isolated stores created with `1ef3ac9` and the version 3 code upgraded to version 4. The original deadlines, wake order, filters, prior check times, transaction IDs and queued deliveries survived two opens. Interrupted work stayed paused. A new delay replaced the earlier timing preference.
+- Two synthetic accounts exchanged encrypted messages on isolated Synapse 1.167.0. The owner confirmed a test grant in the DM. The first wake skipped the tools and chose immediate continuation. The next searched an empty inbox and chose eight seconds. After restart the Agent used a different query, read a matching message and chose an absolute time to finish. Results arrived in the original thread. An invalid response and an interrupted request each paused one occurrence. A second restart accepted fresh input without replay.
+- Chromium verified the consent, connected, expired and disconnect states at 390 and 1280 pixels with simulated panel responses.
+
+### Dynamic tools on saved threads
+
+On 18 December 2026 UTC, isolated tests ran Codex App Server 0.177.3 and 0.179.0 with their matching Code Mode hosts, scripted Responses and synthetic mail. The tests checked `ALL_TOOLS` and actual `item/tool/call` requests.
+
+- A new thread registered all four Task and both read-only Gmail functions through `thread/start.dynamicTools`. They created, listed, updated and cancelled a SQLite task and searched and read a fixture message.
+- A thread created with only `send_image` kept that catalog after restart, resume and fork. Supplying new definitions to `thread/resume`, `thread/settings/update`, `turn/start` or `thread/fork` did not add the tools. Both legacy and paginated history retained the original definitions on resume.
+- A thread created with all six functions kept advertising them when a wake supplied only the Gmail pair or an empty list. The host could reject the calls, but the model could still request them.
+
+The [native integration test](server/runtime-tools-native.test.ts) checks the required behavior on one saved thread. A private wake sees only the authorized Gmail pair. The next owner turn regains task management. Disconnecting Gmail removes both mail tools while preserving task access and the thread ID.
+
+## Agent task wakes
+
+Verified locally on 17 December 2026 UTC using the release Gateway, Codex CLI 0.177.3 and the matching Code Mode host.
+
+- All 247 Node tests and 30 Rust tests passed without skips. TypeScript also checked test files. The Rust formatting and Clippy checks passed.
+- [Task](server/schedules.test.ts) and [Agent](server/family-schedules.test.ts) tests covered immediate work, relative delays, explicit offsets, independent notifications, owner questions, research evidence, conflicting edits, cancellation, lease recovery and delivery retries. [Gmail tests](server/gmail.test.ts) covered empty results with and without a delay, checkpoint recovery and grant isolation.
+- A synthetic installation built from `1ef3ac9` created eight tasks. Upgrading it preserved committed deliveries, transaction IDs, deadlines, progress and mailbox order. Fixed reminders lost their wakes and could only be listed or cancelled. A completed Agent check with an old daily preference did not repeat.
+- A temporary Synapse 1.167.0 instance and two synthetic accounts exchanged encrypted Matrix messages through the Rust probe and Gateway. An owner delegated a goal in a thread without specifying a time. The actual App Server called `task_create`. The initial wake chose an eight-second delay without sending a message. After a service restart, the Agent delivered a draft and chose an absolute time. It delivered the final result to the same thread, leaving three distinct completed runs and no pending mail.
+- The staged service started twice on the same private directory. Health, file permissions, graceful shutdown, the process lock, SQLite integrity and the source archive were checked. Chromium verified Settings at 390 and 1440 pixels wide.
+
+The tests used local scripted model, search and Gmail responses. They did not use production accounts or test remote model behavior.
 
 ## Private workspaces and native Codex tools
 

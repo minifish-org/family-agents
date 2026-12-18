@@ -2,14 +2,13 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import timers from "node:timers/promises";
-import { cancelRequest, threadReply, type Route } from "./conversation.js";
-import { validateDocument } from "./documents.js";
+import { cancelRequest, threadReply, unsupportedFile, type Route } from "./conversation.js";
 import { gmailProof } from "./gmail.js";
 import type { FamilyAgents } from "./family.js";
 import { RoutingDenied, type Gateway } from "./gateway.js";
 import type { Agent, Transport } from "./store.js";
 import type { ScheduledDelivery } from "./task-actor.js";
-import { AppError, image, required } from "./validation.js";
+import { AppError, image, required, unsupportedAudio, validateMessageMedia } from "./validation.js";
 
 type Status = { event: "status"; agent_id: string; status: string; error?: string };
 type Message = {
@@ -177,12 +176,14 @@ export class MatrixActor {
 
     let rejection: string | undefined;
     try {
-      if (e.rejected !== undefined) throw new AppError(400, required(e.rejected, "Incoming attachment error", 1024));
-      if (e.document != null && e.media) throw new AppError(400, "Send one document or one image in a message.");
-      if (e.media) image(e.media);
-      if (e.document != null) e = { ...e, document: validateDocument(e.document) };
+      if (e.rejected === "m.audio") throw new AppError(400, unsupportedAudio);
+      // A pre-upgrade Gateway spool can still contain a document or obsolete format advice.
+      if (e.rejected !== undefined || e.document !== undefined) throw new AppError(400, unsupportedFile);
+      if (e.media != null) validateMessageMedia(e.media);
       if (typeof e.body !== "string" || e.body.length > 65536)
         throw new AppError(400, "The incoming message exceeds the text limit.");
+      if (e.media && gmailProof(e.body))
+        throw new AppError(400, "Send the Gmail confirmation code as a separate text message.");
     } catch (error) { rejection = family.error(error); }
 
     let fresh: boolean;
@@ -190,13 +191,13 @@ export class MatrixActor {
       fresh = await family.send(a.id, { type: "rejected", room: e.room_id, event: e.event_id,
         thread: threadReply(e.thread_root_id, e.event_id), reason: rejection }) === true;
     } else {
-      const proof = !e.document && !e.media && gmailProof(e.body);
+      const proof = !e.media && gmailProof(e.body);
       const root = typeof e.thread_root_body === "string" && !gmailProof(e.thread_root_body) ? e.thread_root_body : undefined;
       const payload = proof ? { body: "", gmail_proof: proof, thread_root_id: e.thread_root_id }
         : { ...e, gmail_proof: undefined, thread_root_body: root };
       fresh = store.enqueue(a.id, e.event_id, e.room_id, payload);
     }
-    const cancel = fresh && !rejection && !e.media && !e.document && cancelRequest.test(e.body.trim());
+    const cancel = fresh && !rejection && !e.media && cancelRequest.test(e.body.trim());
     const token = cancel ? family.activeTurn(a.id) : undefined;
     // A lost acknowledgement can cause a spool replay. The inbox receipt already owns this event.
     const ack = this.gateway.request("ack_event", { agent_id: a.id, event_id: e.event_id }).catch(() => {});

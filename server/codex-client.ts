@@ -17,14 +17,13 @@ type Options = {
   requestTimeoutMs?: number;
   shutdownTimeoutMs?: number;
 };
-type RequestHandler = (method: string, params: any) => unknown | Promise<unknown>;
 
 // A thread override replaces the features table. Reuse the safety settings
-// for scheduled checks. Owner turns inherit native Goals and Sleep defaults.
+// for scheduled checks. Only the application task clock can start a follow-up.
 export const codexFeatures = {
   shell_tool: false, shell_snapshot: false, view_image: false, browser_use: false, browser_use_external: false,
-  computer_use: false, apps: false, plugins: false, remote_plugin: false, multi_agent_v2: true,
-  hooks: false, code_mode: false, memories: false, skill_mcp_dependency_install: false,
+  computer_use: false, apps: false, plugins: false, remote_plugin: false,
+  hooks: false, code_mode: false, memories: false, goals: false, sleep_tool: false, skill_mcp_dependency_install: false,
   workspace_dependencies: false, skip_host_skill_discovery: true,
   // Responses Lite invokes native tools through the isolated Code Mode host.
   code_mode_host: true,
@@ -42,7 +41,6 @@ export class CodexClient extends EventEmitter {
   private initialized = false;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
-  private handler?: RequestHandler;
   private accessToken?: string;
 
   constructor(dataDir: string, private readonly options: Options = {}) {
@@ -51,10 +49,6 @@ export class CodexClient extends EventEmitter {
     this.homeDir = privateDirectory(root, "home");
     this.cwd = privateDirectory(root, "workspace");
     this.isolatedHome = privateDirectory(root, "host-home");
-  }
-
-  setRequestHandler(handler: RequestHandler) {
-    this.handler = handler;
   }
 
   /** The runtime drains turn leases before changing the provider's process credentials. */
@@ -127,7 +121,7 @@ export class CodexClient extends EventEmitter {
     child.stdout.on("data", (chunk: string) => {
       if (this.child !== child) return;
       buffer += chunk;
-      // Image-bearing messages can be large, but protocol buffering must stay bounded.
+      // Bound protocol buffering even for messages with inline media.
       if (Buffer.byteLength(buffer) > 32 * 1024 * 1024) {
         this.fail(child, new Error("Codex App Server exceeded the protocol message limit."));
         return;
@@ -158,6 +152,7 @@ export class CodexClient extends EventEmitter {
     child.once("exit", () => this.fail(child, new Error("Codex App Server disconnected. Send a new message to reconnect; the interrupted turn will not be replayed.")));
     const params: InitializeParams = {
       clientInfo: { name: "family_agents", title: "Family Agents", version: "2.0.0" },
+      // The pinned protocol gates workspace roots, named permissions and turn context on this flag.
       capabilities: { experimentalApi: true, requestAttestation: false },
     };
     try {
@@ -204,7 +199,7 @@ export class CodexClient extends EventEmitter {
 
   private receive(child: ChildProcessWithoutNullStreams, message: Record<string, any>) {
     if (typeof message.method === "string") {
-      if (message.id !== undefined) void this.serverRequest(child, message);
+      if (message.id !== undefined) this.serverRequest(child, message);
       else this.emit("notification", message.method, message.params);
       return;
     }
@@ -231,7 +226,7 @@ export class CodexClient extends EventEmitter {
     } else pending.resolve(message.result);
   }
 
-  private async serverRequest(child: ChildProcessWithoutNullStreams, message: Record<string, any>) {
+  private serverRequest(child: ChildProcessWithoutNullStreams, message: Record<string, any>) {
     const { id, method, params } = message;
     let result: unknown;
     if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval")
@@ -242,17 +237,8 @@ export class CodexClient extends EventEmitter {
       result = { decision: "denied" };
     else if (method === "item/tool/requestUserInput")
       result = { answers: {} };
-    else if (method === "item/tool/call" && this.handler) {
-      try {
-        result = await this.handler(method, params);
-      } catch {
-        result = { success: false, contentItems: [{ type: "inputText", text: "This tool request is not supported." }] };
-      }
-      if (this.child === child) this.write(child, { id, result });
-      return;
-    } else {
+    else {
       if (this.child === child) this.write(child, { id, error: { code: -32601, message: "This client does not support this server request." } });
-      this.emit("approval-denied", params);
       return;
     }
     if (this.child === child) this.write(child, { id, result });

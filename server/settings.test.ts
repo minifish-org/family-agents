@@ -20,7 +20,7 @@ function runtime(name: string) {
     initialize: async () => {}, validate: async () => {}, models: async () => [],
     selection: async () => ({ thinking_level: "medium", thinking_levels: ["medium"] }),
     initializeAgent: async (a) => { calls.starts.push(a.id); },
-    run: async (_a, _s, text) => { calls.runs.push(text); return { text: `${name}: ${text}`, images: [] }; },
+    run: async (_a, _s, text) => { calls.runs.push(text); return { text: `${name}: ${text}` }; },
     stopAgent: async () => {}, deactivate: async () => { calls.deactivations++; },
     close: async () => {}, sanitizeError: (e) => e instanceof Error ? e.message : String(e),
   };
@@ -55,7 +55,7 @@ test("model changes apply between turns without restarting Matrix or interruptin
     models.push(settings.model);
     entered.resolve();
     await finish.promise;
-    return { text: "Done", images: [] };
+    return { text: "Done" };
   };
   try {
     const first = f.family.matrix.receive(f.event("$one"));
@@ -96,7 +96,7 @@ test("the API exposes only Codex settings and rejects removed endpoints", async 
 });
 
 test("a bounded homeserver change cancels an uncertain execution without replaying it", async () => {
-  const f = fixture(), entered = deferred(), active = deferred<{text: string; images: []}>();
+  const f = fixture(), entered = deferred(), active = deferred<{text: string}>();
   f.codex.adapter.run = async (_a, _s, text) => { f.codex.calls.runs.push(text); entered.resolve(); return active.promise; };
   f.codex.adapter.deactivate = async () => { f.codex.calls.deactivations++; active.reject(new Error("Turn cancelled.")); };
   try {
@@ -104,7 +104,7 @@ test("a bounded homeserver change cancels an uncertain execution without replayi
     await f.family.configure({ ...f.next(), homeserver: "https://new.example.org" }, 5); await first;
     assert.equal(f.codex.calls.deactivations, 1);
     assert.equal(f.store.pending("a").length, 0);
-    f.codex.adapter.run = async (_a, _s, text) => { f.codex.calls.runs.push(text); return {text, images: []}; };
+    f.codex.adapter.run = async (_a, _s, text) => { f.codex.calls.runs.push(text); return {text}; };
     await f.family.matrix.receive(f.event("$new"));
     assert.deepEqual(f.codex.calls.runs, ["$uncertain", "$new"]);
   } finally { active.reject(new Error("closed")); await f.close(); }
@@ -161,7 +161,7 @@ test("authentication recovery starts missing Matrix clients and preserves existi
 });
 
 test("a stuck effect cannot hold the settings lock indefinitely or cross the homeserver change", async (t) => {
-  const f = fixture(), active = deferred<{ text: string; images: [] }>(), entered = deferred();
+  const f = fixture(), active = deferred<{ text: string }>(), entered = deferred();
   const previous = f.store.settings();
   f.codex.adapter.run = async () => { entered.resolve(); return active.promise; };
   const turn = f.family.matrix.receive(f.event("$busy"));
@@ -183,7 +183,7 @@ test("a stuck effect cannot hold the settings lock indefinitely or cross the hom
     assert.equal(f.store.settings().model, "dynamic-model");
   } finally {
     t.mock.timers.reset();
-    active.resolve({ text: "Finished", images: [] });
+    active.resolve({ text: "Finished" });
     await turn;
     await f.close();
   }

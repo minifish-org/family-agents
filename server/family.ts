@@ -6,7 +6,7 @@ import { Gmail } from "./gmail.js";
 import { MatrixActor } from "./matrix-actor.js";
 import { TaskActor } from "./task-actor.js";
 import type { Agent, Settings, Store } from "./store.js";
-import { AppError, type Image } from "./validation.js";
+import { AppError, type MessageMedia } from "./validation.js";
 
 /** Composition root and the private panel's application interface. */
 export class FamilyAgents {
@@ -32,7 +32,7 @@ export class FamilyAgents {
 
   async init() {
     await this.matrix.start();
-    // Panel readiness and fixed reminders only require the transport.
+    // The panel can start before Codex is available.
     void this.store.host.track(this.codex.initialize()).catch(() => {});
     this.timer = setInterval(() => { void this.pollScheduled().catch(() => {}); }, 1000);
     this.timer.unref();
@@ -78,7 +78,7 @@ export class FamilyAgents {
   }
 
   public(a: Agent) {
-    const avatar: Image | null = a.avatar ? JSON.parse(a.avatar) : null;
+    const avatar: MessageMedia | null = a.avatar ? JSON.parse(a.avatar) : null;
     return { ...a, avatar: avatar ? `data:${avatar.mime_type};base64,${avatar.data}` : null };
   }
 

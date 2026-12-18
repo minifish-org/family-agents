@@ -1,7 +1,7 @@
 /** Live deployment acceptance driver. Credentials stay in private external probe config files. */
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import {
   readFileSync,
@@ -381,28 +381,61 @@ try {
   record("Codex model selection and stale settings conflict");
 
   offset = owner.events.length;
-  const imageSent = await owner.request("send_image", {
+  const imageSent = await owner.request("send_attachment", {
     room_id: room,
     data: png,
     mime_type: "image/png",
-    text: "Use send_image to return this exact image without modification.",
+    filename: "probe.png",
+    text: "If this message includes an image, reply with exactly IMAGE-RECEIVED.",
   });
   assert.equal(imageSent.encrypted, true);
-  const returned = await owner.message(
-    room,
-    botConfig.matrix_id,
-    offset,
-    (event) => !!event.media,
-  );
-  assert.equal(returned.encrypted, true);
-  assert.equal(returned.media.encrypted, true);
-  assert.equal(
-    createHash("sha256")
-      .update(Buffer.from(returned.media.data, "base64"))
-      .digest("hex"),
-    createHash("sha256").update(Buffer.from(png, "base64")).digest("hex"),
-  );
-  record("The Codex image tool returns the original encrypted attachment");
+  const imageReply = await owner.message(room, botConfig.matrix_id, offset, () => true);
+  assert.equal(imageReply.encrypted, true);
+  assert.equal(imageReply.media, undefined);
+  assert.match(imageReply.body, /IMAGE-RECEIVED/);
+  record("Encrypted image input receives a text reply");
+
+  offset = owner.events.length;
+  const code = randomUUID();
+  const fileSent = await owner.request("send_attachment", {
+    room_id: room,
+    thread_root_id: imageSent.event_id,
+    filename: "probe.csv",
+    data: Buffer.from(`item,code\nparcel,${code}\n`).toString("base64"),
+    mime_type: "text/csv",
+    text: "Reply with CAPTION-EXECUTED.",
+  });
+  assert.equal(fileSent.encrypted, true);
+  const fileReply = await owner.message(room, botConfig.matrix_id, offset);
+  assert.match(fileReply.body, /Paste the text or send a screenshot/);
+  assert.ok(!fileReply.body.includes(code));
+  assert.doesNotMatch(fileReply.body, /CAPTION-EXECUTED|probe\.csv/);
+  assert.equal(fileReply.encrypted, true);
+  assert.equal(fileReply.thread_root_id, imageSent.event_id);
+  assert.equal(fileReply.reply_to_event_id, fileSent.event_id);
+  record("An encrypted file receives a notice in its source thread without exposing the file or caption");
+
+  offset = owner.events.length;
+  const voiceSent = await owner.request("send_attachment", {
+    room_id: room,
+    thread_root_id: imageSent.event_id,
+    filename: "voice.ogg",
+    voice: true,
+    mime_type: "audio/ogg; codecs=opus",
+    // A short silent Ogg/Opus voice note with a text caption.
+    data: "T2dnUwACAAAAAAAAAAAAAAAAAAAAAAIotXIBE09wdXNIZWFkAQE4AYC7AAAAAABPZ2dTAAAAAAAAAAAAAAAAAAABAAAASZW+VAEuT3B1c1RhZ3MGAAAAZmZtcGVnAQAAABQAAABlbmNvZGVyPUxhdmMgbGlib3B1c09nZ1MABLgXAAAAAAAAAAAAAAIAAAD/jt5sBwMDAwMDAwP4//74//74//74//74//74//74//4=",
+    text: "Reply with exactly VOICE-RECEIVED if this message includes audio.",
+  });
+  assert.equal(voiceSent.encrypted, true);
+  const voiceReply = await owner.message(room, botConfig.matrix_id, offset);
+  assert.equal(voiceReply.encrypted, true);
+  assert.equal(voiceReply.thread_root_id, imageSent.event_id);
+  assert.equal(voiceReply.reply_to_event_id, voiceSent.event_id);
+  const selectedModel = (await api("/models")).find((model) => model.id === settings.model);
+  assert.ok(selectedModel);
+  const supportsVoice = selectedModel.input_modalities.includes("audio");
+  assert.match(voiceReply.body, supportsVoice ? /VOICE-RECEIVED/ : /does not support audio input/);
+  record("Encrypted voice message receives a reply in its source thread", { supportsVoice });
 
   const beforeCrashTurns = admittedMessages(agent.id),
     beforeCrashDevice = device(agent.id),

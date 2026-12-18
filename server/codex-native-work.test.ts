@@ -7,24 +7,24 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { CodexClient } from "./codex-client.js";
 import { CodexActor, type ChatGptAuthentication } from "./codex-actor.js";
-import { familyToolDefinitions } from "./app-tools.js";
+import { familyToolDefinitions, readOnlyToolDefinitions } from "./app-tools.js";
 import type { RuntimeTools } from "./runtime.js";
 
-const options = { skip: !process.env.CODEX_BIN && "Set CODEX_BIN to exercise native owner work.", timeout: 25_000 };
+const options = { skip: !process.env.CODEX_BIN && "Set CODEX_BIN to exercise native work.", timeout: 25_000 };
 const defaults = { model: "gpt-6.1-terra", thinking_level: "low" };
 const exec = (input: string) => ({ type: "custom_tool_call", name: "exec", namespace: "functions", input });
 const call = (namespace: string, name: string, args: object) => ({ type: "function_call", namespace, name, arguments: JSON.stringify(args) });
 const spawn = call("collaboration", "spawn_agent", { task_name: "review", message: "Check this fixture.", fork_turns: "none" });
 const wait = call("collaboration", "wait_agent", { timeout_ms: 10_000 });
-const sleep = (duration_ms: number) => call("clock", "sleep", { duration_ms });
-const goal = exec('text(await tools.goals__create_goal({objective:"Finish the fixture"}));');
+const readClock = exec('text(await tools.clock__curr_time({}));');
+const inventory = exec('text(ALL_TOOLS.map(t => t.name));');
 const list = 'text(await tools.mcp__family_app__task_list({}));';
 const patch = (path: string) => 'text(await tools.apply_patch(' + JSON.stringify(
   "*** Begin Patch\n*** Add File: " + path + "\n+private text\n*** End Patch\n") + "));";
-type Action = string | ReturnType<typeof call> | ReturnType<typeof exec>;
+type Action = string | ReturnType<typeof call> | ReturnType<typeof exec> | ((threadId: string) => void);
 
-// Only the model responses are scripted. Real Codex runs the tools, starts
-// child threads and decides when to continue a goal or stop an interrupt.
+// Only the model responses are scripted. Real Codex runs the tools,
+// starts child threads and handles interrupts.
 async function fixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), "family-native-work-"));
   const client = new CodexClient(directory, { binary: process.env.CODEX_BIN });
@@ -40,6 +40,8 @@ async function fixture(t: TestContext) {
       const delegated = meta.session_id !== meta.thread_id;
       (delegated ? childRequests : requests).push(body);
       const action = (delegated ? child : root).shift();
+      // Leave the model request pending so the test can interrupt it.
+      if (typeof action === "function") return action(meta.thread_id);
       const key = String(++id);
       const item = typeof action === "string" || !action
         ? { type: "message", id: "answer-" + key, role: "assistant", content: [{ type: "output_text", text: action ?? "UNEXPECTED REQUEST" }] }
@@ -80,30 +82,73 @@ async function fixture(t: TestContext) {
   const thread = () => JSON.parse(readFileSync(join(dir, "thread.json"), "utf8")).threadId;
   const loaded = async () => (await client.request<{ data: string[] }>("thread/loaded/list", {})).data;
   const run = (text: string) => runtime.run({ id: "a", tools }, defaults, text);
-  const sleeping = Promise.withResolvers<string>();
-  client.on("notification", (method, params) => {
-    if (method === "item/started" && params.item.type === "sleep") sleeping.resolve(params.threadId);
-  });
-  return { client, runtime, dir, root, child, requests, childRequests, loaded, run, thread, executions, sleeping: sleeping.promise };
+  return { client, runtime, dir, root, child, requests, childRequests, loaded, run, thread, executions };
 }
 
-test("a native goal continues across turns and Sleep, returning one final owner response", options, async (t) => {
+test("an ordinary owner turn can read the clock and use its tools without Sleep or Goals", options, async (t) => {
   const f = await fixture(t);
-  f.root.push(goal, "Private intermediate answer", sleep(20), exec(list), spawn, wait,
-    exec('text(await tools.goals__update_goal({status:"complete"}));'), "Final answer");
-  f.child.push("Helper result");
-  assert.equal((await f.run("Complete this goal.")).text, "Final answer");
-  assert.equal(f.requests.length, 8);
-  assert.equal(f.childRequests.length, 1);
-  assert.deepEqual(await f.loaded(), [f.thread()]);
+  f.root.push(inventory, readClock, exec(list), "Final answer");
+  assert.equal((await f.run("Check the time and list my tasks.")).text, "Final answer");
   const metadata = f.requests.map((body) => JSON.parse(body.client_metadata["x-codex-turn-metadata"]));
-  assert.equal(new Set(metadata.map((m) => m.turn_id)).size, 2);
-  assert.ok(metadata.every((m) => m.thread_id === f.thread()));
-  assert.match(JSON.stringify(f.requests[3].input), /Sleep completed/);
-  assert.match(JSON.stringify(f.requests[4].input), /Only the active owner turn/);
-  assert.deepEqual(f.executions, []);
-  const current: any = await f.client.request("thread/goal/get", { threadId: f.thread() });
-  assert.equal(current.goal.status, "complete");
+  assert.equal(metadata.length, 4);
+  assert.equal(new Set(metadata.map((m) => m.turn_id)).size, 1);
+  const output = f.requests[1].input.findLast((item: any) => item.type === "custom_tool_call_output");
+  assert.match(JSON.stringify(output), /mcp__family_app__task_list/);
+  assert.doesNotMatch(JSON.stringify(output), /goals__|clock__sleep/);
+  const tools = f.requests[0].input.filter((item: any) => item.type === "additional_tools").flatMap((item: any) => item.tools);
+  assert.ok(!tools.some((tool: any) => tool.name === "clock" && tool.tools.some((fn: any) => fn.name === "sleep")));
+  const time = f.requests[2].input.findLast((item: any) => item.type === "custom_tool_call_output");
+  assert.match(JSON.stringify(time.output), /current_time/);
+  assert.deepEqual(f.executions, ["task_list"]);
+});
+
+test("a resumed wake rejects Sleep and can use a restricted helper in one turn", options, async (t) => {
+  const f = await fixture(t);
+  f.root.push("Saved");
+  await f.run("Review this later.");
+  const threadId = f.thread();
+  const result = JSON.stringify({ status: "done", message: "Checked", progress: null, next_check: null });
+  f.root.push(call("clock", "sleep", { duration_ms: 1 }), spawn, wait, result);
+  f.child.push(exec('text(ALL_TOOLS.map(t => t.name));' + patch("wake.txt")), "Reviewed");
+  const reply = await f.runtime.run({ id: "a", taskSource: "owner" }, defaults, "Review this now.");
+  assert.deepEqual(reply, { text: result });
+  const denied = f.requests[2].input.findLast((item: any) => item.type === "function_call_output");
+  assert.match(denied.output, /unsupported call.*sleep/i);
+  const turns = f.requests.slice(1).map((body) => JSON.parse(body.client_metadata["x-codex-turn-metadata"]).turn_id);
+  assert.equal(new Set(turns).size, 1);
+  assert.equal(f.childRequests.length, 2);
+  const output = f.childRequests[1].input.findLast((item: any) => item.type === "custom_tool_call_output");
+  assert.doesNotMatch(JSON.stringify(output), /goals__|family_app|web__run|image_gen|exec_command|write_stdin/);
+  assert.match(JSON.stringify(output), /patch rejected/i);
+  assert.equal(existsSync(join(f.dir, "workspace", "wake.txt")), false);
+  assert.deepEqual(await f.loaded(), [threadId]);
+  f.root.push(exec(list), "Owner reply");
+  assert.equal((await f.run("List tasks.")).text, "Owner reply");
+  assert.equal(f.thread(), threadId);
+  assert.deepEqual(f.executions, ["task_list"]);
+});
+
+test("a wake can use its read-only tools without granting them to a native helper", options, async (t) => {
+  const f = await fixture(t);
+  const calls: string[] = [];
+  const tools: RuntimeTools = {
+    definitions: readOnlyToolDefinitions,
+    async execute(name) {
+      calls.push(name);
+      return { text: "PRIVATE MAIL RESULT" };
+    },
+  };
+  const lookup = exec('text(await tools.mcp__family_app__gmail_search({query:"subject:receipt"}));');
+  const reply = JSON.stringify({ status: "done", message: null, progress: null, next_check: null });
+  f.root.push(spawn, wait, lookup, reply);
+  f.child.push(lookup, "No access");
+  assert.equal((await f.runtime.run({ id: "a", taskSource: "owner", tools }, defaults, "Review mail.")).text, reply);
+  assert.deepEqual(calls, ["gmail_search"]);
+  const helper = JSON.stringify(f.childRequests[1].input);
+  assert.match(helper, /Only the active main turn/);
+  assert.doesNotMatch(helper, /PRIVATE MAIL RESULT/);
+  assert.match(JSON.stringify(f.requests.at(-1).input), /PRIVATE MAIL RESULT/);
+  assert.deepEqual(await f.loaded(), [f.thread()]);
 });
 
 test("a native child shares the owner workspace without acquiring account tools or another conversation", options, async (t) => {
@@ -118,7 +163,7 @@ test("a native child shares the owner workspace without acquiring account tools 
   assert.match(reply.text, /^Root answer/);
   assert.doesNotMatch(reply.text, /Private child result/);
   assert.equal(f.childRequests.length, 2);
-  assert.match(JSON.stringify(f.childRequests[1].input), /Only the active owner turn/);
+  assert.match(JSON.stringify(f.childRequests[1].input), /Only the active main turn/);
   assert.doesNotMatch(JSON.stringify(f.childRequests[1].input), /PRIVATE TASKS/);
   assert.deepEqual(f.executions, ["task_list"]);
   assert.match(JSON.stringify(f.requests.at(-1).input), /PRIVATE TASKS/);
@@ -146,10 +191,12 @@ test("a parent reply retires nested delegation, including a helper starting afte
 
 test("same-named helpers in two concurrent conversations have independent workspaces and cancellation", options, async (t) => {
   const f = await fixture(t);
-  f.root.push(spawn, wait);
-  f.child.push(sleep(60_000));
+  const parent = Promise.withResolvers<string>(), helper = Promise.withResolvers<string>();
+  f.root.push(spawn, parent.resolve);
+  f.child.push(helper.resolve);
   const cancelled = assert.rejects(f.run("Delegate a slow check."), /cancelled/);
-  const firstHelper = await f.sleeping;
+  const [parentId, firstHelper] = await Promise.all([parent.promise, helper.promise]);
+  assert.equal(parentId, f.thread());
   assert.notEqual(firstHelper, f.thread());
   f.root.push(spawn, wait, "Second answer");
   f.child.push(exec(patch("review.txt")), "Second helper result");
@@ -167,11 +214,12 @@ test("same-named helpers in two concurrent conversations have independent worksp
   assert.equal(f.childRequests.length, 3);
 });
 
-test("an interrupted native goal cannot restart itself on a fresh owner message", options, async (t) => {
+test("an interrupted model request does not replay on a fresh owner message", options, async (t) => {
   const f = await fixture(t);
-  f.root.push(goal, "Progress", sleep(60_000));
-  const cancelled = assert.rejects(f.run("Start an explicit goal."), /deactivated/);
-  assert.equal(await f.sleeping, f.thread());
+  const started = Promise.withResolvers<string>();
+  f.root.push(started.resolve);
+  const cancelled = assert.rejects(f.run("Check the order."), /deactivated/);
+  assert.equal(await started.promise, f.thread());
   const threadId = f.thread();
   await f.runtime.deactivate();
   await cancelled;
@@ -179,18 +227,21 @@ test("an interrupted native goal cannot restart itself on a fresh owner message"
   const fresh = await f.run("Fresh message");
   assert.equal(f.thread(), threadId);
   assert.equal(fresh.text, "Fresh answer");
-  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests.length, 2);
   assert.match(JSON.stringify(f.requests.at(-1).input), /Fresh message/);
-  assert.deepEqual(await f.client.request("thread/goal/get", { threadId }), { goal: null });
 });
 
-test("stopping Sleep in a goal continuation clears the active goal before releasing the session", options, async (t) => {
-  const f = await fixture(t);
-  f.root.push(goal, "Progress", sleep(60_000));
-  const cancelled = assert.rejects(f.run("Start a goal and wait."), /cancelled/);
-  assert.equal(await f.sleeping, f.thread());
-  await f.runtime.stopAgent("a");
-  await cancelled;
-  assert.deepEqual(await f.loaded(), []);
-  assert.deepEqual(await f.client.request("thread/goal/get", { threadId: f.thread() }), { goal: null });
-});
+for (const taskSource of [undefined, "owner"] as const) {
+  test(`cancelling a pending ${taskSource ? "wake" : "owner request"} releases the session without another turn`, options, async (t) => {
+    const f = await fixture(t);
+    const started = Promise.withResolvers<string>();
+    f.root.push(started.resolve);
+    const request = taskSource ? f.runtime.run({ id: "a", taskSource }, defaults, "Continue the review.") : f.run("Check the order.");
+    const cancelled = assert.rejects(request, /cancelled/);
+    assert.equal(await started.promise, f.thread());
+    await f.runtime.stopAgent("a");
+    await cancelled;
+    assert.deepEqual(await f.loaded(), []);
+    assert.equal(f.requests.length, 1);
+  });
+}

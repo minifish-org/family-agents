@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import type { Route } from "./conversation.js";
 import type { Store } from "./store.js";
-import type { GmailLifecycle } from "./task-actor.js";
+import type { ToolAccessChange } from "./task-actor.js";
 import { AppError, required } from "./validation.js";
 
 export const gmailCallback = "/api/gmail/oauth/callback";
@@ -67,7 +67,7 @@ export class Gmail {
   private readonly pending = new Map<string, Pending>();
   private readonly connections = new Map<string, Connection>();
 
-  constructor(private store: Store, private tasks: { receive(message: GmailLifecycle): void }, private http: typeof fetch = fetch) {}
+  constructor(private store: Store, private tasks: { receive(message: ToolAccessChange): void }, private http: typeof fetch = fetch) {}
 
   private existing(person: string) {
     return this.store.db.prepare("SELECT agent_id,binding AS version,secret IS NULL AS revoked FROM gmail_connections WHERE person_id=?")
@@ -166,7 +166,7 @@ export class Gmail {
         AND homeserver=? AND agent_matrix_id=? AND owner_matrix_id=? AND room_id=? AND binding=? AND secret IS NULL`)
         .run(binding, secret, ...identity, p.previous);
       if (!replacement.changes) return;
-      this.tasks.receive({ type: "gmailReconnected", agentId: route.agent_id, previous: p.previous, binding });
+      this.tasks.receive({ type: "grantReconnected", agentId: route.agent_id, previous: p.previous, binding });
     } else {
       const mailbox = this.store.encrypt("mailbox:" + person, p.ready.email.toLowerCase());
       this.store.db.prepare(`INSERT INTO gmail_connections(person_id,agent_id,homeserver,agent_matrix_id,owner_matrix_id,
@@ -223,7 +223,7 @@ export class Gmail {
     try { token = this.credentials(row.version).refresh_token; } catch { /* Local disconnect must always work. */ }
     this.store.transaction(() => {
       this.store.db.prepare("DELETE FROM gmail_connections WHERE binding=?").run(row.version);
-      this.tasks.receive({ type: "gmailDisconnected", agentId: row.agent_id, binding: row.version });
+      this.tasks.receive({ type: "grantDisconnected", agentId: row.agent_id, binding: row.version });
     });
     this.retire(row.agent_id);
     if (!token) return { revoked: !!row.revoked };

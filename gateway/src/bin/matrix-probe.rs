@@ -14,6 +14,7 @@ use matrix_sdk::{
         events::{
             relation::Thread,
             room::message::{
+                AudioInfo, AudioMessageEventContent, FileInfo, FileMessageEventContent,
                 ImageMessageEventContent, MessageType, OriginalSyncRoomMessageEvent, Relation,
                 RoomMessageEventContent,
             },
@@ -99,7 +100,7 @@ async fn command(
                 .insert(string(request, "room_id")?.to_string());
             Ok(json!({}))
         }
-        "send_message" | "send_image" | "invite" | "join" | "leave" | "members" => {
+        "send_message" | "send_attachment" | "invite" | "join" | "leave" | "members" => {
             let id: OwnedRoomId = string(request, "room_id")?.parse()?;
             let room = client.get_room(&id).context("Unknown room")?;
             match request["op"].as_str().unwrap() {
@@ -120,24 +121,40 @@ async fn command(
                 "members" => Ok(
                     json!({"state":format!("{:?}",room.state()),"members":room.members(matrix_sdk::RoomMemberships::ACTIVE).await?.iter().map(|member|member.user_id().to_string()).collect::<Vec<_>>()}),
                 ),
-                "send_image" => {
+                "send_attachment" => {
                     let data = BASE64.decode(string(request, "data")?)?;
+                    let mime = string(request, "mime_type")?;
+                    let filename = string(request, "filename")?;
+                    let caption = request["text"].as_str();
+                    let body = caption.unwrap_or(filename).to_string();
                     let mut reader = std::io::Cursor::new(data);
                     let file = client.upload_encrypted_file(&mut reader).await?;
-                    let mut image = ImageMessageEventContent::encrypted(
-                        request["text"].as_str().unwrap_or("probe.png").to_string(),
-                        file,
-                    );
-                    if request["text"].as_str().is_some() {
-                        image.filename = Some("probe.png".to_string());
-                    }
-                    let mut info = matrix_sdk::ruma::events::room::ImageInfo::new();
-                    info.mimetype = Some(string(request, "mime_type")?.to_string());
-                    image.info = Some(Box::new(info));
+                    let content = if mime.starts_with("image/") {
+                        let mut image = ImageMessageEventContent::encrypted(body, file);
+                        image.filename = caption.map(|_| filename.to_string());
+                        let mut info = matrix_sdk::ruma::events::room::ImageInfo::new();
+                        info.mimetype = Some(mime.to_string());
+                        MessageType::Image(image.info(Some(Box::new(info))))
+                    } else if mime.starts_with("audio/") {
+                        let mut audio = AudioMessageEventContent::encrypted(body, file);
+                        audio.filename = caption.map(|_| filename.to_string());
+                        if request["voice"] == true {
+                            audio.voice = Some(Default::default());
+                        }
+                        let mut info = AudioInfo::new();
+                        info.mimetype = Some(mime.to_string());
+                        MessageType::Audio(audio.info(Some(Box::new(info))))
+                    } else {
+                        let mut document = FileMessageEventContent::encrypted(body, file);
+                        document.filename = caption.map(|_| filename.to_string());
+                        let mut info = FileInfo::new();
+                        info.mimetype = Some(mime.to_string());
+                        MessageType::File(document.info(Some(Box::new(info))))
+                    };
                     let response = room
                         .send(message_content(
                             request,
-                            RoomMessageEventContent::new(MessageType::Image(image)),
+                            RoomMessageEventContent::new(content),
                         )?)
                         .await?;
                     Ok(

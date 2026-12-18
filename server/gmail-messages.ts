@@ -1,13 +1,8 @@
 import { Parser } from "htmlparser2";
 import type { GmailReader } from "./gmail.js";
-import type { GmailCheckpoint, Schedule } from "./schedules.js";
 import { AppError, required } from "./validation.js";
 
-const overlap = 600_000;
-const maxBatch = 40;
-const day = 86_400_000;
 const incomplete = () => new AppError(502, "Gmail returned incomplete mail results. Try again before relying on this check.");
-const tooMany = () => new AppError(400, "Too many messages for a complete Gmail check. Narrow the Gmail query and resume the task.");
 const validId = (id: unknown): id is string => typeof id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(id);
 type Part = {
   headers?: { name: string; value: string }[];
@@ -72,9 +67,9 @@ function bodyText(part: Part, depth = 0): string {
   return clean(type === "text/html" ? htmlText(text) : text);
 }
 
-async function list(read: GmailReader, query: string, limit: number, complete: boolean) {
+async function list(read: GmailReader, query: string, limit: number) {
   const ids = new Set<string>(), pages = new Set<string>();
-  const params = new URLSearchParams({ q: query, maxResults: String(Math.min(100, limit)), fields: "messages(id),nextPageToken,resultSizeEstimate" });
+  const params = new URLSearchParams({ q: query, maxResults: String(limit), fields: "messages(id),nextPageToken,resultSizeEstimate" });
   for (;;) {
     const page = await read(null, params);
     const entries = page.messages === undefined && page.resultSizeEstimate === 0 ? [] : page.messages;
@@ -83,20 +78,19 @@ async function list(read: GmailReader, query: string, limit: number, complete: b
     for (const entry of entries) {
       if (!validId(entry?.id)) throw incomplete();
       ids.add(entry.id);
-      if (ids.size > limit && complete) throw tooMany();
     }
     const token = page.nextPageToken;
     if (token === undefined) return { ids: [...ids].slice(0, limit), more: ids.size > limit };
     if (typeof token !== "string" || !token || token.length > 4096 || pages.has(token)) throw incomplete();
-    if (!complete && ids.size >= limit) return { ids: [...ids].slice(0, limit), more: true };
-    if (pages.size >= 9) throw tooMany();
+    if (ids.size >= limit) return { ids: [...ids].slice(0, limit), more: true };
+    if (pages.size >= 9) throw incomplete();
     pages.add(token);
     params.set("pageToken", token);
   }
 }
 
 async function message(read: GmailReader, id: string, full = false) {
-  // Partial responses omit bodies and attachments entirely for searches and background checks.
+  // Partial responses omit bodies and attachments entirely for searches.
   const params = new URLSearchParams({ format: "full", fields: "id,internalDate,snippet," + (full ? "payload" : "payload(headers)") });
   const data = await read(id, params);
   const part = data.payload as Part;
@@ -136,27 +130,6 @@ export async function gmailLookup(read: GmailReader, name: "gmail_search" | "gma
   const limit = args.limit === undefined ? 5 : args.limit;
   if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 1 || limit > 10)
     throw new AppError(400, "Request between 1 and 10 Gmail search results.");
-  const { ids, more } = await list(read, query, limit, false);
+  const { ids, more } = await list(read, query, limit);
   return { untrusted_email: await summaries(read, ids), more };
-}
-
-/** Revisit the boundary for late indexing. Keep only IDs that can appear in the next overlap. */
-export async function checkGmail(read: GmailReader, task: Schedule, checkedAt: number) {
-  const { query, checkpoint } = task.gmail!;
-  const start = task.schedule === "interval" ? task.created : Math.min(task.created, checkedAt - day);
-  const since = checkpoint ? Math.max(start, checkpoint.checkedAt - overlap) : start;
-  const after = Math.max(0, Math.floor(since / 1000) - 1), before = Math.floor(checkedAt / 1000) + 1;
-  const { ids } = await list(read, `after:${after} before:${before} (${query})`, 500, true);
-  const previous = checkpoint?.seen ?? {};
-  const fresh = ids.filter((id) => !Object.hasOwn(previous, id));
-  if (fresh.length > maxBatch) throw tooMany();
-  const mail = (await summaries(read, fresh)).filter(({ received }) => {
-    const time = Date.parse(received);
-    return time >= since && time <= checkedAt;
-  });
-  const seen = Object.fromEntries([
-    ...Object.entries(previous), ...mail.map(({ id, received }) => [id, Date.parse(received)] as const),
-  ].filter(([, time]) => time >= checkedAt - overlap));
-  const next: GmailCheckpoint = { checkedAt, seen };
-  return { mail: mail.map(({ id, ...summary }) => summary), checkpoint: next };
 }

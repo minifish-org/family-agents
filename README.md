@@ -2,15 +2,14 @@
 
 A private, self-hosted control panel for family AI assistants in encrypted Matrix chats.
 
-Give each family member their own assistants, each with a dedicated Matrix account, name, avatar, and instructions. Manage them from the private web panel, then chat through your existing Matrix client. One Codex App Server handles model turns. Family Agents verifies owner-only routing, runs saved tasks locally and delivers replies and files.
+Give each family member their own assistants, each with a dedicated Matrix account, name, avatar, and instructions. Manage them from the private web panel, then chat through your existing Matrix client. One Codex App Server handles model turns. Family Agents verifies owner-only routing, wakes Agents for saved tasks and delivers replies and generated images.
 
 - **Owner-only chat.** Each Agent responds to its owner's verified, encrypted Matrix direct messages.
 - **Persistent conversations.** Codex manages history and automatic context compaction separately for each Agent and Matrix thread.
 - **Three independent connections.** Choose Sign in with ChatGPT, Codex Native Login or an API key. Capabilities depend on the selected model and account.
-- **Tasks in plain language.** Set reminders, request daily briefings and follow ongoing events. A task keeps its goal, progress and next check across restarts and conversation compaction.
+- **Tasks in plain language.** Describe a goal. Your Agent chooses when to work on it, when to check again and whether to send an update. The goal, progress and next wake survive restarts.
 - **Optional read-only Gmail.** Each Person connects their own Google OAuth client to one Agent in a verified DM. Search and read mail on demand or ask for a recurring check.
-- **Document analysis** lets you ask questions about encrypted attachments and get a summary or comparison in Matrix.
-- **Text and images:** send images to a model that accepts them; use native Codex image generation where the connection, model, and account support it.
+- **Text, images and voice messages.** Models marked **Voice** accept spoken questions and requests in Matrix. Native image generation depends on the connection, model and account.
 - **Installable control panel:** open the panel in a standalone Chrome app window while conversations stay in Matrix.
 
 > The control panel has **no login or access controls**. Anyone who can reach it can manage all local configuration. Keep it on loopback or a trusted private network; do not expose it to the public Internet.
@@ -38,7 +37,7 @@ Only encrypted, invite-only, one-to-one direct messages between an Agent and its
 
 Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools manage saved tasks and provide authorized read-only access to Gmail. Each conversation has a private scratch directory. Codex denies file access outside that directory and disables shell execution and extension discovery. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
 
-The [actor host](ARCHITECTURE.md) keeps pending owner messages, task wakeups and outbound deliveries in SQLite. A slow model turn occupies one assistant. Other assistants and fixed reminders can continue independently. The panel stays available when Codex is unavailable.
+The [actor host](ARCHITECTURE.md) keeps pending owner messages, task wakeups and outbound deliveries in SQLite. A slow model turn occupies one assistant. Other assistants can continue independently. The panel stays available when Codex is unavailable.
 
 ## Requirements
 
@@ -47,7 +46,7 @@ Before installing, prepare:
 - An existing Matrix homeserver reachable from the machine running Family Agents. Family Agents does not install or administer a homeserver.
 - A Matrix account for each family member, and a separate existing Matrix account and password for each Agent. Create Agent accounts through your homeserver's normal process.
 - A Matrix client that supports encrypted direct messages.
-- The official `codex-cli 0.177.3` distribution with its matching `codex-code-mode-host` and access to a supported Codex connection. The control panel and existing fixed reminders can run while Codex is unavailable.
+- The official `codex-cli 0.177.3` distribution with its matching `codex-code-mode-host` and access to a supported Codex connection. The panel remains usable without model access.
 
 To build from source, install:
 
@@ -56,14 +55,13 @@ To build from source, install:
 | Node.js | 24 or later, with npm |
 | Rust and Cargo | Rust 1.96 or later |
 | Native build tools | C/C++ compiler, `pkg-config`, and OpenSSL development files |
-| Document readers | Python 3 with its standard library and Poppler's `pdftotext` with CJK character maps |
 | Other tools | Git and `tar` |
 
 On Debian/Ubuntu, install the native build dependencies with:
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential pkg-config libssl-dev git tar python3 poppler-utils poppler-data
+sudo apt-get install build-essential pkg-config libssl-dev git tar
 ```
 
 Install Node.js and Rust separately at the versions above. The commands below use a Unix shell.
@@ -141,17 +139,17 @@ Open an Agent in the web panel to edit its details or use **Start**, **Stop**, a
 
 **Stop** takes its place in the Agent's queue. An active reply and requests already queued ahead of Stop can finish. Later requests wait for **Start**. Once Stop succeeds, restarting the service preserves the paused state and pending requests. To interrupt a reply immediately, send `cancel` or `取消` in the same conversation.
 
-### Working on a goal in Matrix
+### How the Agent works
 
-For a multi-step request, try “Set a goal to compare these two proposals. Ask another agent to check the numbers, then give me one recommendation.” When supported by the selected model, Codex can continue the goal across turns, use Sleep for short waits and delegate parts of the work to native helpers. Only the main Agent sends the final reply. Helpers share that conversation's workspace and have no direct access to task or Gmail operations.
+Each message starts one ordinary Codex turn. The Agent can use tools, check results and correct mistakes several times before it replies. Any helpers available under Codex’s default settings share the turn’s ten-minute limit. The same Agent processes its other messages after the turn ends. Send `cancel` in the same conversation to interrupt it.
 
-One request has a ten-minute limit including waits and delegated work. Send `cancel` in the same conversation to interrupt the whole request. Interrupted goals do not restart on their own. For a reminder or a check that should run later, ask the Agent to save a task. Scheduled checks run without native Goals, Sleep, helpers or workspace access.
+The Agent can read the clock. Native Sleep is disabled, so for work that needs another turn, ask the Agent to [save a task](#tasks-in-your-matrix-conversation). Each wake starts one ordinary turn. The Agent can finish, ask for input, report a blocker or save progress and choose the next wake. It can continue on the next clock check or wait for a more useful time. The Agent is free to process messages between wakes.
 
 ### Connect your Gmail account
 
 This is optional. Each Person supplies their own Google Cloud client and authorizes their own mailbox. There is no shared Google client to configure in the deployment. One grant covers **one Agent in the encrypted owner DM where you confirm it**, including threads in that room.
 
-**Before connecting**, review the shared Codex connection in Settings. Matching sender names, subjects, timestamps, snippets and requested message text go to OpenAI for processing. Interactive reads can remain in the Agent’s Codex history. Scheduled checks use a separate temporary model session. Replies can remain in Matrix and the private delivery records. The panel has no login. Anyone with panel access can disconnect a grant. The panel offers no mailbox viewer.
+**Before connecting**, review the shared Codex connection in Settings. Matching sender names, subjects, timestamps, snippets and requested message text go to OpenAI for processing. Mail read during a conversation or a task can remain in the same Codex thread as your request. Replies can remain in Matrix and the private delivery records. The panel has no login. Anyone with panel access can disconnect a grant. The panel offers no mailbox viewer.
 
 1. Open the private panel over HTTPS, for example through Tailscale Serve, or use `http://127.0.0.1:18090` on the same machine or through a tunnel. For a TLS reverse proxy, set `PUBLIC_ORIGIN` to the exact browser origin, including the scheme and any nonstandard port, without a trailing slash. Keep callback query strings out of proxy logs.
 2. Select **Person → Gmail**. Choose a started Agent and copy the displayed redirect URI. It ends in `/api/gmail/oauth/callback`. Google requires an [exact registered redirect URI](https://developers.google.com/identity/protocols/oauth2/web-server). The browser returns to this private address.
@@ -161,51 +159,54 @@ This is optional. Each Person supplies their own Google Cloud client and authori
 
 Ask “Find the last three messages about my booking” and then “Read the latest one.” Searches return up to ten summaries. Individual reads return up to 16,000 characters of inline text. The Agent skips attachments, never opens email resources and cannot send, modify, mark as read or delete mail. Calendar is outside this integration.
 
-**Checking for new mail** starts with an explicit request in Matrix. The default is every **10 minutes** in the inbox. Choose a different interval of 1–1,440 whole minutes, a daily local time, or a single future check. Interval checks start at task creation. The first daily or single check covers the previous 24 hours or the time since creation, whichever is longer. Later checks include a ten-minute overlap to catch late indexing. The task deduplicates Gmail IDs across restarts. A mailbox import or indexing delay beyond that window can require a direct search.
+**To follow up on mail**, try “Watch for an email from the school about the trip. Tell me only if I need to act.” The Agent saves an ordinary task in that conversation. Each wake starts a Codex turn, even when the inbox is empty. Codex decides whether to search, which query to use, which messages to read and when to check again. You can give it timing constraints or a date range.
 
-The service checks Gmail first. An empty check requires no model turn. For up to 40 new matches per check the Agent evaluates summaries against your notification request. Nothing qualifying means no message. A failed lookup, incomplete result or larger batch pauses the task without moving its checkpoint. Narrow the search or restore access, then ask the Agent to resume the task. A scheduled summary does not need web search.
+The Agent can use its conversation history and saved progress to avoid repeating updates. The service does not scan Gmail between wakes or track which messages the Agent has seen. A search can miss a message or return it again. Ask for a direct search if you need to confirm a particular email.
 
-If Google revokes access, choose **Gmail → Reconnect**. Authorize the original Google account and confirm in the same Agent DM. Tasks retain their checkpoints and remain paused until you ask the Agent to resume them. Give one-time checks a new time.
+If Google revokes access, choose **Gmail → Reconnect**. Authorize the original Google account and confirm in the same Agent DM. Tasks that used that connection retain their progress and stay paused until you ask the Agent to resume them.
 
-Choose **Gmail → Disconnect** to remove the local credentials, cancel that grant’s mail tasks and request revocation at Google. If necessary, remove the grant under [Google Account connections](https://myaccount.google.com/connections). Disconnecting preserves existing conversations. Changing the Agent’s Matrix identity or homeserver also invalidates the local connection. After a disconnect, set up the grant and request new checks for the new identity.
+Choose **Gmail → Disconnect** to remove the local credentials, cancel active tasks that used that connection and request revocation at Google. If necessary, remove the grant under [Google Account connections](https://myaccount.google.com/connections). Disconnecting preserves existing conversations. Changing the Agent’s Matrix identity or homeserver also invalidates the local connection. After a disconnect, set up the grant and request new checks for the new identity.
 
 ### Tasks in your Matrix conversation
 
-Describe the task in the encrypted direct message. You can manage it by description without an ID, slash command or separate task screen.
+Describe the goal in your encrypted direct message. You can include a deadline, a time preference or a condition for notifying you. Your Agent can decide when to work without asking you for a schedule.
 
 | Ask the Agent | What happens |
 | --- | --- |
-| “Remind me in 20 minutes to take the bread out of the oven.” | A one-time message uses the saved text. |
-| “Remind me every morning at 08:00 to water the plants.” | A daily message follows local time. |
-| “Tomorrow at 10:00, write a poem for our family.” | Codex runs once when the task is due. |
-| “At 07:00 every day, send a briefing about local transport. Only tell me if there is a disruption.” | A daily web check can stay silent. |
-| “Check Gmail for mail from school. Only notify me when I need to act.” | A recurring Gmail task checks every ten minutes by default. |
-| “Change the school mail check to every 30 minutes.” | The existing task keeps its checkpoint. |
-| “Summarize new order confirmations in Gmail every day at 08:00.” | A daily mail task uses the same scheduler. |
-| “Start checking now for the stable release. Notify me when it ships.” | An ongoing check can schedule its next check or finish with current evidence. |
-| “Ask me next Friday at 18:00 whether my refund arrived. Keep following up until I confirm receipt.” | A personal follow-up pauses for your answer. |
-| “It was approved, but hasn't arrived. Ask me again in seven days.” | The same follow-up keeps the new information and next check. |
-| “The refund arrived. We're done.” | Your confirmation completes the follow-up. |
-| “What are you checking for me?” “Move the plant reminder to 09:00.” “Cancel the bread reminder.” | The Agent looks up saved tasks and asks for clarification if necessary. |
+| “Watch for the stable release and let me know when it ships.” | The Agent chooses its first check, reviews live sources and decides when to look again. It can stay silent until it has evidence. |
+| “Prepare a transport briefing before I leave at 07:00. Only tell me about disruptions.” | The Agent uses your departure time to decide when to check and whether to send an update. |
+| “Watch for school mail that needs me to act.” | The Agent chooses when to check the connected Gmail inbox and filters new mail against your request. |
+| “Follow up on my refund until I confirm it arrived.” | The Agent can ask a question and pause for your answer. |
+| “The merchant approved it, but I haven't received the money.” | The same task keeps your update and the Agent chooses its next check. |
+| “The refund arrived. We're done.” | Your confirmation completes the personal follow-up. |
+| “What are you working on for me?” or “Stop following that release.” | The Agent looks up tasks by description and clarifies ambiguous matches. |
 
-The Node service polls SQLite every second. Codex only runs when a task needs model work or the owner sends a request. Fixed messages continue while Codex is busy or unauthenticated if Matrix is connected. Web tasks require **Codex Native Login** and successful native search results for each check. Personal check-ins and mail summaries run with web search disabled.
+**Timing and progress.** Ordinary requests can finish in the current conversation. For delegated work the Agent can start on the next available turn or choose a delay or specific time up to 365 days ahead. The default time zone is `Asia/Singapore`. You can specify another IANA zone such as `Europe/London`. The service checks the clock every second and keeps only the next wake. After each check Codex decides whether to finish, continue, ask for input or report a blocker. A message can accompany a decision to continue or finish. Fixed text reminders are no longer supported.
 
-**Timing and progress.** Tasks use `Asia/Singapore` by default. Ask for another IANA timezone such as `Europe/London` as needed. Initial checks and one-time tasks can be 1 second to 365 days ahead. Daily tasks use a local `HH:mm` and follow daylight-saving changes. The service decides the next daily occurrence. An Agent can have up to 20 active tasks, including paused ones.
+One task keeps its ID, instructions, any completion criteria, progress and next check across restarts and conversation compaction. An Agent can have up to 20 active tasks, including paused ones. Checks use the same execution slot as your messages and have no workspace access. Each web check requires **Codex Native Login** and successful native search results. Private tasks have web search disabled. They can use the two read-only Gmail tools when the original grant is still active in the confirmed DM.
 
-An ongoing task keeps one ID and one record per check. Its goal, completion criteria, progress and next check live in SQLite. Every check receives this information even when the conversation history has been compacted. Codex may suggest a check 1 hour to 365 days later, ask you a question or propose completion. The service verifies the result and decides whether to send a message. Automatic completion of a public event requires a link from that check's native search results. A personal follow-up needs your explicit confirmation. After three consecutive checks without a progress change or 30 automatic checks, the task pauses for your direction.
+A follow-up with completion criteria can start immediately. Automatic checks for evidence are at least one hour apart. A public event needs a supporting link from the current native search results. A personal follow-up needs your explicit confirmation. After three consecutive checks without progress or 30 automatic model checks, further work pauses for your direction. A wake counts even if a Gmail search returns no matches.
 
-**Control and recovery.** The Agent confirms committed changes with the task ID and saved local time when scheduled. Changes require a direct request. After a web or email lookup or a message with an attachment, send a separate text confirmation. Checks have no task-management tools. Send `cancel` or `取消` in the same room and thread to stop the active reply. To cancel a saved task, describe that task.
+**Control and recovery.** The Agent confirms changes after saving them and includes the task ID and next local time when applicable. You can describe an existing task to change, resume or cancel it. Only direct requests can change saved tasks. After a web or email lookup or a message with an attachment, confirm changes in a separate text or voice message. Automated checks have no task-management tools. Type `cancel` or `取消` in the same room and thread to stop the current reply without cancelling saved tasks.
 
-Tasks stay bound to the original homeserver, Agent account, owner and room. The owner can list and manage them across threads in that room. Delivery stays in the original thread. **Stop** pauses work and **Start** resumes it. Late reminders are marked and missed daily runs do not produce a burst of messages. A failed search, invalid result or interrupted model check pauses the task for review. Ask to list paused tasks, then give a new check time or ask to resume a daily task. No uncertain model execution is automatically replayed.
+Each task belongs to the original homeserver, Agent account, owner and room. You can manage it across threads in that room. Results return to the original thread. **Stop** pauses work and **Start** resumes it. Overdue work gets one wake. A blocked task, missing web evidence, invalid result or interrupted model check pauses for review. Ask the Agent to resume after resolving the issue. A failed Matrix delivery retries the saved result without repeating the model work.
+
+**Upgrading existing tasks.** The upgrade pauses fixed reminders that have yet to run. You can list and cancel those records. Already committed replies remain in the delivery queue. Existing Agent tasks keep their next deadline and earlier timing preferences. Existing Gmail checks become private tasks. The previous filter and check time are available to Codex as context. Codex decides how to continue when they wake.
 
 ### Matrix attachments and application tools
 
-Send a budget spreadsheet and ask the Agent to compare monthly totals. The Agent shows a typing indicator while working and clears it before replying in the encrypted conversation.
+Paste text into the chat or send a photo or screenshot as an image. Add a question in the image caption. The Agent sends the image directly to Codex for models that support visual input. The typing indicator clears before the reply arrives.
+
+For voice messages, choose a model marked **Voice** under **Settings → Default Model**. This setting applies to every Agent. Use the microphone in your Matrix chat to ask questions, manage tasks or search and read Gmail in the conversation where you connected it. The Agent passes the recording directly to Codex and replies in the same conversation without local transcription or conversion.
+
+The Agent relies on the voice marker (`org.matrix.msc3245.voice`) sent by your Matrix client. It cannot verify who spoke. Forwarding a recording with that marker from your account gives it the same permissions as your typed messages. Audio uploads without the marker, images and their captions cannot authorize task changes or Gmail reads. Type the confirmation code when first connecting Gmail.
+
+Matrix treats a file upload (`m.file`) separately from an image (`m.image`) or audio message (`m.audio`). A file upload, including a text file, receives a notice in the same conversation. The Gateway skips the download and the Agent ignores the caption. The pinned [Codex turn input](server/generated/codex/v2/UserInput.ts) has no general document type.
 
 | Application tools | Purpose |
 | --- | --- |
-| `task_create`, `task_list`, `task_update`, `task_cancel` | Manage fixed messages, model checks and ongoing follow-ups in the current owner conversation. |
-| `gmail_search`, `gmail_read` | Search or read the authorized mailbox during an owner text turn in the confirmed conversation. |
+| `task_create`, `task_list`, `task_update`, `task_cancel` | Manage delegated work in the current owner conversation. |
+| `gmail_search`, `gmail_read` | Search or read the owner's mailbox in the confirmed conversation, including authorized task wakes. |
 
 ## Configuration
 
@@ -235,7 +236,7 @@ Changing the Matrix Server setting reinitializes Agent connections, archives pre
 
 ### Codex connections and upgrades
 
-**Upgrading from Pi.** Upgrading preserves Pi credentials, model defaults and conversation files on disk. The service leaves that history untouched. The first start keeps the Matrix server, accounts, scheduled work and private data, and clears the active model selection. Choose a Codex connection and model in **Settings** before running model turns. Existing Codex installations retain their saved model, credentials, connection and threads. Previously saved reminders and daily briefings keep their IDs and due times.
+**Upgrading from Pi.** Upgrading preserves Pi credentials, model defaults and conversation files on disk. The service leaves that history untouched. The first start keeps the Matrix server, accounts, scheduled work and private data, and clears the active model selection. Choose a Codex connection and model in **Settings** before running model turns. Existing Codex installations retain their saved model, credentials, connection and threads. See [Tasks in your Matrix conversation](#tasks-in-your-matrix-conversation) for changes to older tasks.
 
 Codex requires the official CLI package, including its matching `codex-code-mode-host` companion (protocol types currently generated with `codex-cli 0.177.3`). Responses Lite models use that isolated host to invoke native tools. Local shell and browser tools remain disabled. Choose **Sign in with ChatGPT (New)**, **Codex Native Login**, or **API Key**. Each connection is saved separately. **Use Connection** explicitly activates a saved connection. Native ChatGPT OAuth and token refresh remain owned by Codex. ChatGPT plan authorization and credentials are kept separately under `DATA_DIR/codex/siwc`. None of these connections reuse desktop credentials. Model discovery lists the runtime's catalog and reasoning efforts. Catalog presence alone does not guarantee account access to a model.
 
@@ -247,13 +248,11 @@ One shared App Server and one selected connection serve all Agents. Each Agent h
 
 Codex can create scratch text files using native patches. **Sign in with ChatGPT (New)** also allows edits to existing text in the same workspace. Native and API-key connections block local reads, including the reads needed to update an existing file. This keeps image edits limited to conversation images. The host filters private Codex paths from replies and errors. Scratch files stay on the host.
 
-Codex uses independent developer instructions per Agent. It accepts text and images and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
+Codex uses independent developer instructions per Agent. It accepts text, images and audio according to the selected model and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
 
 Native web search is a separate capability from model inference. The SIWC provider declares standalone search support, but the observed ChatGPT plan grant on 5 November 2026 was denied by `/v1/alpha/search` with HTTP 401, `hardened_oauth_rule_missing`. ChatGPT sign-in and ordinary conversation work with that grant; live news search remains unavailable until the provider authorizes that operation. Reconnecting or widening the local sandbox does not grant access to the search endpoint. The existing native ChatGPT connection was separately verified against its native search endpoint and returned HTTP 200 with search results. Choose **Codex Native Login**, then **Use Connection**, to use that connection. The app never automatically changes authentication after a search failure. Switching between the new and native providers continues from a native fork of the saved history, preserving the original thread without replaying previous messages. Account-specific search access can change.
 
 The current Codex model can use local JavaScript calculations, data transformations, the native clock, and timezone conversion without web-search permission. Native web tools also cover public webpage reading, PDF screenshots, image search, weather, market quotes, and sports where the selected model/account authorizes that endpoint. The new Sign in with ChatGPT flow supports function/custom tools; the observed search denial is not a general tool ban. Its current public route does not support hosted image generation, file search, or Code Interpreter. See [OpenAI preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
-
-Send an encrypted Matrix attachment to ask your Agent to summarize or analyze text/code, CSV/TSV, PDF, Word (`.docx`), or Excel (`.xlsx`). Each document is limited to 8 MiB. The application extracts text locally before supplying it to the model, without executing document scripts or spreadsheet macros. Long input is explicitly shortened to fit 48,000 characters, including the accompanying request. PDFs need selectable text. Scanned pages can instead be sent as images to a model that accepts them. Python 3 and `pdftotext` (Poppler) must be installed on the service host for Office and PDF extraction.
 
 Codex image generation is enabled for native/API-key connections when the model and account support it, and disabled for the new sign-in route. Ask for a new image or edits to images already in this conversation. Completed images return as encrypted Matrix images after the turn completes, with at most four generated images and 8 MiB total per reply. The `family_agent` profile blocks local image paths before upload. Shell, browser automation, and automatic MCP/extension discovery remain disabled.
 
@@ -265,7 +264,7 @@ By default, private data lives in `data/`, which is excluded from Git. The appli
 
 | Location inside `DATA_DIR` | Contents |
 | --- | --- |
-| `application.sqlite` | People, Agent metadata, shared settings, encrypted Matrix passwords and Google credentials, inbox/outbox payloads and receipts, actor mailboxes, device reset markers, saved tasks, Gmail checkpoints, progress and occurrence records. |
+| `application.sqlite` | People, Agent metadata, shared settings, encrypted Matrix passwords and Google credentials, inbox/outbox payloads and receipts, actor mailboxes, device reset markers, saved tasks, authorization bindings, progress and occurrence records. |
 | `credentials.key` | Key needed to decrypt Matrix passwords and Google OAuth credentials. |
 | `pi/`, `agents/<id>/sessions/` | Preserved legacy data on installations upgraded from Pi. |
 | `codex/home/` | Codex-native credentials and persistent conversation state. |
@@ -283,7 +282,7 @@ Normal restarts preserve Matrix devices and conversation state. Do not delete Ma
 
 After an interrupted model execution, send a fresh message to continue. The application retries completed replies awaiting delivery with the original transaction ID after checking room membership again. A remote server may have accepted a send before a connection failed. Cancelling a task cannot retract a message the server already accepted.
 
-`ScheduleStore` commits each occurrence, progress, next check and any outbound message together. Delivery retries use the same Matrix transaction ID and revalidate routing and the task version. An interrupted fixed message can safely resume. A model check with an uncertain outcome pauses for owner review. Old work cannot be delivered under a replacement identity or homeserver.
+`ScheduleStore` commits each occurrence, progress, next check and any outbound message together. Delivery retries use the same Matrix transaction ID and revalidate routing and the task version. A model check with an uncertain outcome pauses for owner review. Old work cannot be delivered under a replacement identity or homeserver.
 
 ## Troubleshooting
 
@@ -295,10 +294,11 @@ After an interrupted model execution, send a fresh message to continue. The appl
 | Agent shows Error | Open its details and check the reported error, Matrix account credentials, and Codex connection. Correct the problem before restarting it. |
 | Agent temporarily stops during a Matrix outage | It reconnects automatically with a capped delay and resumes queued messages after a successful sync. Authentication or local storage errors still require attention; connection recovery does not clear unrelated model errors. |
 | Agent does not reply | Check that it is Running, the sender matches its owner's full Matrix ID, and the room is encrypted, invite-only, and a direct conversation containing only those two accounts, with no third-party invitations. |
-| Images fail | Select a model with image input support. The Agent's image tool can only return an image from the current incoming message. |
-| A reminder is late or not arriving | Start the Agent, check its Matrix connection and original owner-only room, then ask to list reminders. Model authentication is not needed to deliver a saved reminder. |
+| Images fail | Select a model with image input support. Send images as Matrix photos. Native generation and editing also require a supported connection and model. |
+| Voice messages fail | Check for **Voice** in the model list. Use an encrypted Matrix audio message up to 8 MiB in Ogg, WebM, M4A, MP3 or WAV format. If no model lists voice support, send text. |
+| A task is late or silent | Start the Agent and check its model access, Matrix connection and original owner-only room. Ask what it is working on and when it plans to check again. |
 | A web task is rejected or paused | Select Codex Native Login with working live search. Ask to list tasks, then ask to resume the existing task after restoring access. |
-| A follow-up paused | Ask the Agent what it needs. Supply an update and a check time, confirm completion or ask it to stop. |
+| A follow-up paused | Ask the Agent what it needs. Supply an update, confirm completion or ask it to stop. |
 | Changes are rejected as stale | Another browser changed the record. Load the latest version, review your edits, and save again. |
 
 Check service readiness with:
@@ -377,7 +377,7 @@ docker compose up -d --wait
 curl -fsS http://127.0.0.1:18090/api/health
 ```
 
-Set `CODEX_DIST` before staging to the unpacked official Linux distribution containing `bin/codex` and its matching `bin/codex-code-mode-host`. Keep all login files out of that distribution. The Compose template defaults to `CODEX_BIN=/opt/family-agents/codex/bin/codex`. Check the path in existing private Compose files when upgrading. The image includes Python 3, Poppler and CJK character maps for reading documents. The image build context is limited to `deploy/`.
+Set `CODEX_DIST` before staging to the unpacked official Linux distribution containing `bin/codex` and its matching `bin/codex-code-mode-host`. Keep all login files out of that distribution. The Compose template defaults to `CODEX_BIN=/opt/family-agents/codex/bin/codex`. Check the path in existing private Compose files when upgrading. The image build context is limited to `deploy/`.
 
 Compose also reads `FAMILY_TIME_ZONE`, `FAMILY_PORT`, `PUBLIC_ORIGIN` and `CONTAINER_DATA_DIR` from the private environment. When moving existing data, preserve the absolute in-container data path with `CONTAINER_DATA_DIR` so native histories can locate their files. Stop the old service first and verify a complete backup. The bind mounts require existing directories.
 

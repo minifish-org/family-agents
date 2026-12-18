@@ -67,14 +67,14 @@ export class Store {
       this.db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
       const migrated = this.transaction(() => {
         const version = Number(this.db.prepare("PRAGMA user_version").get()!.user_version);
-        if (version > 2) throw new Error("This database requires a newer version of Family Agents.");
+        if (version > 4) throw new Error("This database requires a newer version of Family Agents.");
         this.schema();
         const host = new ActorHost<FamilyMail>(this.db, now);
         const schedules = new ScheduleStore(this.db, {
-          now, defaultTimeZone: familyTimeZone(), gmailBinding: (scope) => this.gmailBinding(scope),
+          now, defaultTimeZone: familyTimeZone(), toolBinding: (scope) => this.gmailBinding(scope),
         }, host);
         if (version === 0) this.migrateMessages(host);
-        if (version < 2) this.db.exec("PRAGMA user_version=2");
+        if (version < 4) this.db.exec("PRAGMA user_version=4");
         return { host, schedules };
       });
       this.host = migrated.host;
@@ -296,7 +296,7 @@ export class Store {
     return this.host.ready("agent", id).map((mail) => this.incoming(mail)!);
   }
 
-  claim(mail: Incoming["mail"], state: "running" | "done" | "obsolete" = "running") {
+  claim(mail: Incoming["mail"], state: "running" | "done" | "obsolete" | "rejected" = "running") {
     return this.host.receive(mail, () => {
       const row = this.db.prepare("UPDATE inbox SET state=? WHERE agent_id=? AND event_id=? AND state='queued'")
         .run(state, mail.target, mail.key);

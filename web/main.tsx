@@ -28,6 +28,7 @@ type Model = {
   id: string;
   name: string;
   thinking_levels: string[];
+  input_modalities: string[];
   available: boolean;
 };
 type Avatar = { data: string; mime_type: string };
@@ -809,7 +810,7 @@ function CodexAuthentication({ onChanged, disabled }: {
             <div className="connection-actions">
               <button type="button" className="secondary small" data-oai-siwc-button="" disabled={locked} onClick={() => void authenticate("chatgpt")}>Continue with ChatGPT</button>
             </div>
-            <p className="hint">Use your ChatGPT plan for conversations, calculations, time and timezone tools, and attached documents. This connection does not grant access to your ChatGPT conversations. Native web search is currently unavailable with this connection, and image generation is not supported. Use Codex Native Login for those features when your account permits them.</p>
+            <p className="hint">Use your ChatGPT plan for conversations, calculations and time zone conversions. This connection does not grant access to your ChatGPT conversations. Native web search is currently unavailable with this connection, and image generation is not supported. Use Codex Native Login for those features when your account permits them.</p>
           </>}
           {selectedMethod === "codex" && <>
             <div className="connection-actions">
@@ -987,7 +988,7 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
               </option>
               {models.map((model) => (
                 <option key={model.id} value={model.id}>
-                  {model.name || model.id}
+                  {model.name || model.id}{model.input_modalities.includes("audio") ? " · Voice" : ""}
                 </option>
               ))}
             </select>
@@ -1061,15 +1062,15 @@ function SettingsPage({ onBack }: { onBack: () => void }) {
           </div>
           <section className="panel">
             <h2>Tasks in Matrix</h2>
-            <p className="hint">Ask your Agent to remind you once or daily, check the web on a schedule, or follow a topic until a specific event. Describe the task to change or cancel it.</p>
-            <p className="hint">Web checks need Codex Native Login and working live search. Saved text reminders work even when model access is unavailable.</p>
-            <p className="hint">Connect Gmail under Person to request read-only mail checks. Recurring checks default to every 10 minutes.</p>
-            <p className="hint">Send “cancel” to stop the current reply. Saved tasks stay in place.</p>
+            <p className="hint">Tell your Agent the goal. It decides when to start and when to check again. Include a deadline or notification preference if you have one.</p>
+            <p className="hint">Try “Watch for the stable release and tell me when it ships.” Web checks need Codex Native Login and working live search. Connect Gmail under Person for read-only mail checks.</p>
+            <p className="hint">Describe a saved task to change, resume or cancel it.</p>
+            <p className="hint">Type “cancel” to stop the current reply. Saved tasks stay in place.</p>
           </section>
           <section className="panel">
-            <h2>Files in Matrix</h2>
-            <p className="hint">Send an encrypted text, code, CSV, PDF, Word (.docx), or Excel (.xlsx) attachment to your Agent. Add a message asking for a summary, comparison, or analysis. Files can be up to 8 MiB. Long documents are shortened to fit the conversation.</p>
-            <p className="hint">PDFs need selectable text. Scanned pages can be sent as images for a model that supports image understanding.</p>
+            <h2>Messages in Matrix</h2>
+            <p className="hint">Models marked “Voice” accept voice messages up to 8 MiB. Use the microphone in Matrix to manage tasks or read mail in the chat where you connected Gmail. Audio uploads without the voice marker stay attachments.</p>
+            <p className="hint">Paste text into the chat or send a photo or screenshot if your model supports images. Choose the image option in your Matrix client. Your Agent cannot read file attachments.</p>
           </section>
         </form>
       )}

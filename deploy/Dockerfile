@@ -3,7 +3,7 @@ FROM node:24.22.3-trixie-slim@sha256:4d00acb4bcc42c454c4eb801526f7ad7f772ea3bd4f
 # Build with deploy/ as the context. The application and its data are separate
 # mounts so neither the checkout nor any credentials enter an image layer.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates poppler-data poppler-utils python3 \
+ && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && groupmod -n abc node && usermod -l abc -d /home/abc -m node
 

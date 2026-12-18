@@ -24,10 +24,7 @@ readline.createInterface({input:process.stdin}).on("line", line => {
   } else if (message.method === "echo") {
     setTimeout(()=>send({id:message.id,result:message.params}),message.params.delay || 0);
   } else if (message.method === "approvals") {
-    ["item/commandExecution/requestApproval","item/fileChange/requestApproval","item/permissions/requestApproval","execCommandApproval","applyPatchApproval","item/tool/requestUserInput","unsupported/request"].forEach((method,index)=>send({id:"server-"+index,method,params:{threadId:"thread-a",turnId:"turn-a"}}));
-    send({id:message.id,result:true});
-  } else if (message.method === "tool") {
-    send({id:"tool-1",method:"item/tool/call",params:{tool:message.params.tool}});
+    ["item/commandExecution/requestApproval","item/fileChange/requestApproval","item/permissions/requestApproval","execCommandApproval","applyPatchApproval","item/tool/requestUserInput","item/tool/call","unsupported/request"].forEach((method,index)=>send({id:"server-"+index,method,params:{threadId:"thread-a",turnId:"turn-a"}}));
     send({id:message.id,result:true});
   } else if (message.method === "crash") {
     process.exit(42);
@@ -68,12 +65,14 @@ test("Codex client frames JSONL, completes handshake once and correlates out-of-
 
 test("Codex client rejects every approval safely and responds to unsupported requests", async () => {
   const f = fixture();
+  let denied = 0;
+  f.client.on("approval-denied", () => denied++);
   const replies: any[] = [];
   const complete = new Promise<void>((resolve) => {
     f.client.on("notification", (method, params) => {
       if (method === "test/response") {
         replies.push(params);
-        if (replies.length === 7) resolve();
+        if (replies.length === 8) resolve();
       }
     });
   });
@@ -87,27 +86,14 @@ test("Codex client rejects every approval safely and responds to unsupported req
     assert.deepEqual(replies[4].result, { decision: "denied" });
     assert.deepEqual(replies[5].result, { answers: {} });
     assert.equal(replies[6].error.code, -32601);
+    assert.equal(replies[7].error.code, -32601);
+    assert.equal(denied, 6, "unsupported requests must not trigger approval warnings");
   } finally { await f.close(); }
 });
 
-test("Codex client delegates only fixed tool requests and strips native error bodies", async () => {
+test("Codex client strips native error bodies", async () => {
   const f = fixture();
-  const received = new Promise<any>((resolve) => {
-    f.client.on("notification", (method, params) => {
-      if (method === "test/response" && params.id === "tool-1") resolve(params);
-    });
-  });
-  let calls = 0;
-  f.client.setRequestHandler((method, params) => {
-    calls++;
-    assert.equal(method, "item/tool/call");
-    assert.equal(params.tool, "send_image");
-    return { success: true, contentItems: [] };
-  });
   try {
-    await f.client.request("tool", { tool: "send_image" });
-    assert.deepEqual((await received).result, { success: true, contentItems: [] });
-    assert.equal(calls, 1);
     await assert.rejects(f.client.request("secretError"), (error: any) => {
       assert.equal(error.code, -123);
       assert.doesNotMatch(error.message, /secret-api-key-token/);

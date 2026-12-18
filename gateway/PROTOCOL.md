@@ -23,11 +23,13 @@ Managed requests report errors on their correlated responses. A verified room po
 
 `send_message`, `send_media`, and `send_file` accept `thread_root_id` and `reply_to_event_id` together. The caller uses the verified incoming thread root and owner message ID captured in the same room. The gateway requires distinct Matrix event IDs and sends an `m.thread` relation with an explicit reply target in the validated encrypted room. Outbound retries reuse the same relation and transaction ID.
 
-Unsolicited events: `{v:1,event:"status",agent_id,status,error?}` and `{v:1,event:"message",agent_id,room_id,event_id,timestamp,sender,body,is_direct:true,members:[...],thread_root_id?,thread_root_body?,media?:{data,mime_type,filename},document?:{data,mime_type,filename},rejected?:string}`.
+Unsolicited events: `{v:1,event:"status",agent_id,status,error?}` and `{v:1,event:"message",agent_id,room_id,event_id,timestamp,sender,body,is_direct:true,members:[...],thread_root_id?,thread_root_body?,media?:{data,mime_type,filename?,voice?},rejected?:"m.file"|"m.audio"}`.
 
 `thread_root_id` comes from an incoming `m.thread` relation. The gateway can also include up to 4,000 UTF-16 code units of `thread_root_body` from an original owner or Agent text message it can decrypt in the same room. Root lookup is bounded and optional. If the root text is unavailable, the gateway still emits the thread root ID.
 
-Inbound `m.file` documents must have an encrypted media source. After authoritative owner/DM checks, the SDK downloads and decrypts supported text, source-code, PDF, DOCX, and XLSX attachments; declared and downloaded sizes may not exceed 8 MiB. `body` contains the file caption when present, and `document.filename` retains the original filename. Unsupported, unencrypted, or oversized files emit a bounded `rejected` reason without document bytes, so Node durably acknowledges the event and exposes the limitation instead of silently dropping it. Download failures retain the existing sync retry behavior. Node validates documents again and extracts bounded text before invoking Codex; it never passes a local file path to the model. Outbound images and supported PDF/CSV files use encrypted media sources.
+Inbound `m.image` and `m.audio` events require encrypted media sources. The Gateway checks the declared size before download and the 8 MiB limit after SDK decryption. Both use `media` with base64 bytes. For `m.audio`, the Gateway sets `media.voice` to the presence of the SDK’s `org.matrix.msc3245.voice` block. Only a caption becomes `body`. Node treats audio with `voice: true` as an owner message. False or missing flags, including older queued audio, keep attachment permissions. The Gateway normalizes MIME parameters and aliases to `audio/ogg`, `audio/webm`, `audio/mp4`, `audio/mpeg` or `audio/wav`. Unsupported, empty, unencrypted or oversized audio produces `rejected: "m.audio"` without media or caption.
+
+For `m.file`, the Gateway emits `rejected: "m.file"` with an empty `body` and the original routing identifiers. It skips media download and thread background lookup. Node commits a receipt and a notice before acknowledging the event. Outbound images and queued PDF/CSV files use encrypted media sources.
 
 Only owner messages in encrypted, currently joined one-to-one rooms recorded in Matrix `m.direct` are emitted. Invite handling requires the owner to invite the agent to a private room containing only these two identities. The gateway marks validated invitations as direct. Membership and direct state are rechecked before inbound delivery and every outbound request. Application-level event deduplication, durable inbox/outbox and per-agent serialization remain Node responsibilities.
 
@@ -39,7 +41,7 @@ The SDK SQLite state, authentication session, pending event spool and committed 
 
 - `create_dm`: `invite:[matrix_ids]`, optional `direct` (default true); creates an encrypted invite-only room.
 - `send_message`: `room_id`, `text`, optional `thread_root_id` and `reply_to_event_id`. The reply target defaults to the root when opening a thread.
-- `send_image`: `room_id`, base64 `data`, `mime_type`, and the same optional thread fields.
+- `send_attachment` accepts `room_id`, base64 `data`, `mime_type`, `filename`, an optional `text` caption and the same optional thread fields. The probe sends encrypted images, audio or documents according to MIME type. Set `voice: true` for audio to include the Matrix voice marker.
 - `invite`: `room_id`, `matrix_id`.
 - `join`, `leave`, `members`: `room_id`.
 - `watch`: `room_id`; permits messages only from this test room to be emitted. Rooms created or joined through this probe are watched automatically. Historical messages from other rooms are suppressed.

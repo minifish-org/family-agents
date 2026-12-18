@@ -1,17 +1,15 @@
 import { threadContext, threadReply, type ThreadReply } from "./conversation.js";
 import type { FamilyAgents } from "./family.js";
-import type { RuntimeReply } from "./runtime.js";
-import { scheduleReceipt, type DueTask, type GmailCheckpoint, type ScheduleClaim, type ScheduleRequest,
+import { scheduleReceipt, type DueTask, type ScheduleClaim, type ScheduleRequest,
   type ScheduleScope, type TaskInput, type TaskUpdate } from "./schedules.js";
 import type { Store } from "./store.js";
 import { AppError } from "./validation.js";
-import { readTaskResult } from "./task-execution.js";
+import type { TaskResult } from "./task-execution.js";
 
 export type ScheduledDelivery = ScheduleScope & { id: string; version?: number };
 export type TaskRun = Readonly<{
   claim: ScheduleClaim; thread?: ThreadReply; initialContext?: string;
 }>;
-export type GmailResult = { checkpoint: GmailCheckpoint; empty: boolean };
 type OwnerCommand = { scope: ScheduleScope } & (
   | { type: "create"; input: TaskInput; request: ScheduleRequest }
   | { type: "list" }
@@ -20,17 +18,17 @@ type OwnerCommand = { scope: ScheduleScope } & (
 );
 type Receipt = ReturnType<typeof scheduleReceipt> & { saved?: boolean; cancelled?: boolean };
 type Wake = { type: "wake"; job: DueTask };
-export type GmailLifecycle =
-  | { type: "gmailDisconnected"; agentId: string; binding: string }
-  | { type: "gmailReconnected"; agentId: string; previous: string; binding: string };
-type Lifecycle = GmailLifecycle | { type: "retireAgent"; agentId: string };
-type Query =
+export type ToolAccessChange =
+  | { type: "grantDisconnected"; agentId: string; binding: string }
+  | { type: "grantReconnected"; agentId: string; previous: string; binding: string };
+type Lifecycle = ToolAccessChange | { type: "retireAgent"; agentId: string };
+type Operation =
   | { type: "active"; claim: ScheduleClaim }
+  | { type: "useTool"; claim: ScheduleClaim; binding: string }
   | { type: "deliverable"; task: ScheduledDelivery; route: ScheduleScope };
 type Outcome =
   | { type: "ineligible"; job: DueTask }
-  | { type: "retry"; task: TaskRun }
-  | { type: "completed"; task: TaskRun; reply?: RuntimeReply; gmail?: GmailResult }
+  | { type: "completed"; task: TaskRun; result: TaskResult }
   | { type: "failed"; task: TaskRun; message: string; notify: boolean };
 
 /** One logical actor per task ID. Only the schedule and occurrence rows survive between messages. */
@@ -41,44 +39,22 @@ export class TaskActor {
 
   async poll(family: FamilyAgents) {
     const { store } = this;
-    if (family.paused || !family.matrix.ready) return;
+    if (family.paused || !family.matrix.ready || !store.settings().model) return;
     const work: Promise<unknown>[] = [];
     for (const job of this.schedules.due()) {
       if (this.active.has(job.wake.seq) || !family.matrix.connected(job.agent_id) || !store.current(job)) continue;
-      if (job.action === "agent" && !store.settings().model) continue;
       this.active.add(job.wake.seq);
-      const operation = job.action === "message"
-        ? store.host.track(this.fixed(job, family))
-        : family.send(job.agent_id, { type: "check", job });
+      const operation = family.send(job.agent_id, { type: "check", job });
       work.push(operation.finally(() => this.active.delete(job.wake.seq)));
     }
     await Promise.allSettled(work);
   }
 
-  /** A fixed message never occupies an Agent model slot, including during room validation. */
-  private async fixed(job: DueTask, family: FamilyAgents) {
-    try { await family.matrix.validate(job); }
-    catch { return; }
-    if (family.paused || !family.matrix.connected(job.agent_id) || !this.store.current(job)) return;
-    const task = this.receive({ type: "wake", job });
-    if (!task) return;
-    try {
-      await family.matrix.validate(job);
-      if (family.paused || !family.matrix.connected(job.agent_id) || !this.store.current(job))
-        return void this.receive({ type: "retry", task });
-      this.receive({ type: "completed", task });
-    } catch {
-      this.receive({ type: "retry", task });
-      return;
-    }
-    await family.matrix.flush(job.agent_id);
-  }
-
   receive(message: OwnerCommand, requireWeb?: () => void): Receipt | Receipt[];
   receive(message: Wake): TaskRun | undefined;
   receive(message: Lifecycle): void;
-  receive(message: Outcome | Query): boolean;
-  receive(message: OwnerCommand | Wake | Outcome | Lifecycle | Query, requireWeb?: () => void):
+  receive(message: Outcome | Operation): boolean;
+  receive(message: OwnerCommand | Wake | Outcome | Lifecycle | Operation, requireWeb?: () => void):
     Receipt | Receipt[] | TaskRun | boolean | void {
     if ("scope" in message && !this.store.current(message.scope)) {
       if (message.type === "list") return [];
@@ -86,8 +62,9 @@ export class TaskActor {
     }
     switch (message.type) {
       case "retireAgent": return void this.schedules.cancelAgent(message.agentId);
-      case "gmailDisconnected": return void this.schedules.cancelAgent(message.agentId, message.binding);
-      case "gmailReconnected": return this.schedules.reconnectGmail(message.agentId, message.previous, message.binding);
+      case "grantDisconnected": return void this.schedules.cancelAgent(message.agentId, message.binding);
+      case "grantReconnected": return this.schedules.reconnect(message.agentId, message.previous, message.binding);
+      case "useTool": return this.store.current(message.claim.schedule) && this.schedules.useTool(message.claim, message.binding);
       case "active": return this.store.current(message.claim.schedule) && this.schedules.isLeased(message.claim);
       case "deliverable": {
         const { task, route } = message;
@@ -129,18 +106,11 @@ export class TaskActor {
     });
 
     const { claim, thread } = message.task;
-    if (message.type === "retry") return this.schedules.returnReminder(claim);
-    const { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id, action } = claim.schedule;
+    const { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id } = claim.schedule;
     const schedule_scope = { id, version, agent_id, homeserver, room_id, agent_matrix_id, owner_matrix_id };
-    const binding = message.type === "completed" && claim.schedule.gmail?.binding;
-    const enqueue = (txn: string, text: string) => this.store.addOutbox(agent_id, room_id,
-      { text, markdown: action !== "message", ...thread, schedule_scope, ...(binding && { gmail_binding: binding }) }, `${txn}-0`);
-    if (message.type === "completed") {
-      const gmail = message.gmail;
-      const result = gmail?.empty ? { status: "done" as const, message: null, progress: null, next_check: null }
-        : message.reply && readTaskResult(claim.schedule, message.reply);
-      return this.schedules.complete(claim, enqueue, result, gmail?.checkpoint);
-    }
+    const enqueue = (txn: string, text: string, binding?: string) => this.store.addOutbox(agent_id, room_id,
+      { text, markdown: true, ...thread, schedule_scope, ...(binding && { gmail_binding: binding }) }, `${txn}-0`);
+    if (message.type === "completed") return this.schedules.complete(claim, enqueue, message.result);
 
     return this.store.transaction(() => {
       if (!this.schedules.fail(claim, message.message)) return false;

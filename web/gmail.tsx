@@ -107,9 +107,9 @@ export function GmailSettings({ person, agents, loading, expired, onClose }: {
           <h3>{connection.revoked ? "Access expired" : "Connected"} · {agent?.display_name}</h3>
           <p className="hint">{agent?.matrix_id}</p>
           {connection.revoked ? <p className="hint">Reconnect the same mailbox in the original DM to keep your tasks. Then ask the Agent to resume your checks.</p> : (
-            <p className="hint">In the private Matrix conversation you confirmed, ask to search or read email. To start a task, try “Check my Gmail for important mail and tell me only when I need to act.” Checks default to every 10 minutes.</p>
+            <p className="hint">In the private Matrix conversation you confirmed, ask to search or read email. To start a task, try “Check my Gmail for important mail and tell me only when I need to act.” Each wake uses Codex, even if no new mail arrives.</p>
           )}
-          {remove && <p className="alert">Disconnecting cancels this Person’s Gmail tasks. Existing Matrix messages and conversation history stay in place.</p>}
+          {remove && <p className="alert">Disconnecting cancels active tasks that used this Gmail connection. Existing Matrix messages and conversation history stay in place.</p>}
           <div className="actions">
             {connection.revoked && !remove
               ? <button disabled={busy} onClick={() => setRenew(true)}>Reconnect</button>
@@ -146,7 +146,7 @@ export function GmailSettings({ person, agents, loading, expired, onClose }: {
           <p className="hint">Credentials are encrypted on this server. Confirm in Matrix after Google authorization.</p>
           <label className="consent">
             <input name="consent" type="checkbox" required />
-            I allow OpenAI to process matching mail summaries and requested text through the shared Codex connection. Content may remain in Codex and Matrix history.
+            I allow OpenAI to process email summaries and message text through the shared Codex connection for my requests and saved tasks. Content may remain in Codex and Matrix history.
           </label>
           <div className="actions">
             <button type="button" disabled={busy} className="secondary" onClick={() => renew ? setRenew(false) : onClose()}>Cancel</button>

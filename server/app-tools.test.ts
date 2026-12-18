@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.js";
 import { TaskActor } from "./task-actor.js";
-import { applicationTools, familyToolDefinitions } from "./app-tools.js";
+import { applicationTools, familyToolDefinitions, familyToolInstructions } from "./app-tools.js";
 import type { ScheduleScope } from "./schedules.js";
 import type { RuntimeToolResult } from "./runtime.js";
 
@@ -28,7 +28,7 @@ function fixture() {
   }
   const controller = new AbortController();
   const make = (overrides: Partial<Parameters<typeof applicationTools>[1]> = {}) => applicationTools(tasks, {
-    scope, source_event_id: "$owner-message", allowScheduling: true,
+    scope, source_event_id: "$owner-message", origin: "owner",
     async check() {}, ...overrides,
   });
   const context = (callId = "call-1") => ({ callId, signal: controller.signal });
@@ -46,11 +46,32 @@ test("only task tools are available by default and reject extra fields", () => {
   }
 });
 
-test("one owner task API creates, lists, edits and cancels messages and web tasks", async () => {
+test("Codex can delegate work now without asking the owner for a schedule", async () => {
   const f = fixture();
   try {
     const tools = f.make();
-    const input = { schedule: "once", action: "message", text: "Bring the school bag", delay_seconds: 60, time_zone: "Asia/Singapore" };
+    const schema = familyToolDefinitions[0].inputSchema;
+    assert.deepEqual(schema.required, ["text"]);
+    assert.match(familyToolInstructions(), /Choose the next wake yourself/);
+    for (const [key, value] of Object.entries({ action: "message", schedule: "daily", interval_minutes: 10, time: "10:30", gmail_query: "in:inbox", gmail_empty_delay_seconds: 60 })) {
+      assert.ok(!Object.hasOwn(schema.properties as object, key));
+      await assert.rejects(tools.execute("task_create", { text: "Do not save", [key]: value }, f.context()), /unsupported/);
+    }
+    await assert.rejects(tools.execute("task_create", { text: "Do not save", source: "gmail" }, f.context()), /web or owner/);
+    const task = decode(await tools.execute("task_create", { text: "Review the plan" }, f.context()));
+    assert.equal(Date.parse(task.scheduled_for), f.now.value);
+    assert.equal(task.source, "owner");
+    assert.equal(Object.hasOwn(task, "action"), false);
+    assert.equal(Object.hasOwn(task, "schedule"), false);
+    assert.equal(f.schedules.due().length, 1);
+  } finally { f.close(); }
+});
+
+test("one owner task API creates, lists, edits and cancels offline and web tasks", async () => {
+  const f = fixture();
+  try {
+    const tools = f.make();
+    const input = { text: "Review the packing list", delay_seconds: 60, time_zone: "Asia/Singapore" };
     const created = decode(await tools.execute("task_create", input, f.context()));
     assert.equal(created.saved, true);
     assert.equal(created.local_time, "2026-11-06 12:01 Asia/Singapore");
@@ -60,17 +81,17 @@ test("one owner task API creates, lists, edits and cancels messages and web task
     assert.deepEqual(duplicate, created);
     await assert.rejects(tools.execute("task_create", { ...input, text: "Different" }, f.context()), /different details/);
     const briefing = decode(await tools.execute("task_create", {
-      schedule: "daily", action: "agent", text: "Singapore weather and current news", time: "07:00",
+      source: "web", text: "Singapore weather and current news at 7 each morning", at: "2026-11-07T07:00:00+08:00",
     }, f.context("briefing")));
     assert.equal(briefing.source, "web");
     const listed = decode(await tools.execute("task_list", {}, f.context("list")));
     assert.deepEqual(listed.map((item: any) => item.id), [created.id, briefing.id]);
     const ref = { id: created.id, version: created.version };
-    const changed = decode(await tools.execute("task_update", { ...ref, schedule: "daily", time: "09:00" }, f.context("edit")));
+    const changed = decode(await tools.execute("task_update", { ...ref, at: "2026-11-07T09:00:00+08:00" }, f.context("edit")));
     assert.equal(changed.id, created.id);
     assert.equal(changed.local_time, "2026-11-07 09:00 Asia/Singapore");
     assert.equal(changed.version, ref.version + 1);
-    await assert.rejects(tools.execute("task_update", { ...ref, time: "10:00" }, f.context("stale")), /changed/);
+    await assert.rejects(tools.execute("task_update", { ...ref, delay_seconds: 712 }, f.context("stale")), /changed/);
     await assert.rejects(tools.execute("task_cancel", ref, f.context("stale-cancel")), /changed/);
     for (const task of [changed, briefing]) {
       const args = { id: task.id, version: task.version };
@@ -84,15 +105,40 @@ test("one owner task API creates, lists, edits and cancels messages and web task
   } finally { f.close(); }
 });
 
-test("the web search gate applies when creating or editing a web task and leaves fixed messages alone", async () => {
+test("the owner can answer a paused task or confirm completion without providing a new time", async () => {
+  const f = fixture();
+  try {
+    const tools = f.make();
+    const saved = decode(await tools.execute("task_create", { text: "Help me plan the trip" }, f.context()));
+    const pause = () => {
+      const claim = f.schedules.claim(saved.id, scope)!;
+      f.schedules.complete(claim, () => {}, { status: "ask", message: "Which city?", progress: null, next_check: null });
+    };
+    pause();
+    const resumed = decode(await tools.execute("task_update", {
+      id: saved.id, version: saved.version, owner_update: "Singapore",
+    }, f.context("reply")));
+    assert.match(resumed.progress, /Singapore/);
+    assert.equal(resumed.state, "pending");
+    f.now.value++;
+    pause();
+    const completed = decode(await tools.execute("task_update", {
+      id: saved.id, version: resumed.version, complete: true,
+    }, f.context("confirm")));
+    assert.equal(completed.state, "done");
+    assert.deepEqual(f.schedules.due(), []);
+  } finally { f.close(); }
+});
+
+test("the web search gate applies when creating or editing a web task and leaves offline work alone", async () => {
   const f = fixture();
   try {
     const tools = f.make({ requireWeb: () => { throw new Error("Native Login required"); } });
-    const daily = { schedule: "daily", text: "News", time: "08:00" };
-    await assert.rejects(tools.execute("task_create", { ...daily, action: "agent" }, f.context()), /Native Login/);
-    const task = decode(await tools.execute("task_create", { ...daily, action: "message" }, f.context("message")));
-    await assert.rejects(tools.execute("task_update", { id: task.id, version: task.version, action: "agent" }, f.context("edit")), /Native Login/);
-    assert.equal(f.schedules.get(scope, task.id)!.action, "message");
+    const input = { text: "Review the notes" };
+    await assert.rejects(tools.execute("task_create", { ...input, source: "web" }, f.context()), /Native Login/);
+    const task = decode(await tools.execute("task_create", input, f.context("owner")));
+    await assert.rejects(tools.execute("task_update", { id: task.id, version: task.version, source: "web" }, f.context("edit")), /Native Login/);
+    assert.equal(f.schedules.get(scope, task.id)!.source, "owner");
   } finally { f.close(); }
 });
 
@@ -100,7 +146,7 @@ test("task lookup and mutations cannot cross owner, room, homeserver or Agent bo
   const f = fixture();
   try {
     const { id, version } = decode(await f.make().execute("task_create", {
-      action: "message", schedule: "once", text: "Private reminder", delay_seconds: 60,
+      text: "Review private notes", delay_seconds: 60,
     }, f.context()));
     for (const wrongScope of [foreign, { ...scope, room_id: "!elsewhere:example.org" }, { ...scope, homeserver: "https://other.example.org" },
       { ...scope, owner_matrix_id: "@intruder:example.org" }, { ...scope, agent_matrix_id: "@different-bot:example.org" }]) {
@@ -117,13 +163,13 @@ test("task lookup and mutations cannot cross owner, room, homeserver or Agent bo
 test("untrusted scheduled content cannot create, edit, complete or cancel tasks", async () => {
   const f = fixture();
   try {
-    const tools = f.make({ allowScheduling: false, source_event_id: "scheduled:run-1" });
-    const input = { action: "message", schedule: "once", text: "Keep this reminder", delay_seconds: 60 };
+    const tools = f.make({ origin: "wake", source_event_id: "scheduled:run-1" });
+    const input = { text: "Keep this task", delay_seconds: 60 };
     const { id, version } = decode(await f.make().execute("task_create", input, f.context()));
     for (const [name, args] of [
       ["task_create", input], ["task_update", { id, version, text: "Changed" }],
       ["task_update", { id, version, complete: true }], ["task_cancel", { id, version }],
-    ] as const) await assert.rejects(tools.execute(name, args, f.context()), /cannot change tasks/);
+    ] as const) await assert.rejects(tools.execute(name, args, f.context()), /unavailable/);
     const web = f.make();
     web.onRetrieval!();
     await assert.rejects(web.execute("task_cancel", { id, version }, f.context()), /cannot change tasks/);

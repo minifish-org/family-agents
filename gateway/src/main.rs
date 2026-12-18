@@ -26,10 +26,10 @@ use matrix_sdk::{
                 ImageInfo, MediaSource,
                 member::StrippedRoomMemberEvent,
                 message::{
-                    FileInfo, FileMessageEventContent, ImageMessageEventContent, MessageType,
-                    OriginalRoomMessageEvent, OriginalSyncRoomMessageEvent, Relation,
-                    RoomMessageEventContent, TextMessageEventContent,
-                    sanitize::remove_plain_reply_fallback,
+                    AudioMessageEventContent, FileInfo, FileMessageEventContent,
+                    ImageMessageEventContent, MessageType, OriginalRoomMessageEvent,
+                    OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
+                    TextMessageEventContent, sanitize::remove_plain_reply_fallback,
                 },
             },
         },
@@ -343,6 +343,35 @@ async fn validate_room(
     Ok(members)
 }
 
+fn audio_mime(audio: &AudioMessageEventContent) -> Option<&'static str> {
+    if !matches!(audio.source, MediaSource::Encrypted(_)) {
+        return None;
+    }
+    let info = audio.info.as_deref();
+    if info
+        .and_then(|i| i.size)
+        .is_some_and(|n| u64::from(n) > MAX_MEDIA as u64)
+    {
+        return None;
+    }
+    // Some clients include codec parameters, others supply only a filename.
+    let mime = info.and_then(|i| i.mimetype.as_deref()).unwrap_or_default();
+    let kind = mime.split(';').next()?.trim().to_ascii_lowercase();
+    let kind = if kind.is_empty() || kind == "application/octet-stream" {
+        audio.filename().rsplit_once('.')?.1.to_ascii_lowercase()
+    } else {
+        kind
+    };
+    match kind.as_str() {
+        "audio/ogg" | "application/ogg" | "ogg" | "oga" | "opus" => Some("audio/ogg"),
+        "audio/webm" | "webm" => Some("audio/webm"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" | "mp4" | "m4a" => Some("audio/mp4"),
+        "audio/mpeg" | "audio/mp3" | "mp3" => Some("audio/mpeg"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "wav" => Some("audio/wav"),
+        _ => None,
+    }
+}
+
 fn decode_media(media: &Media) -> Result<(Vec<u8>, mime::Mime)> {
     if media.data.len() > (MAX_MEDIA * 4 / 3) + 8 {
         bail!("Image exceeds the 8 MiB limit");
@@ -414,104 +443,6 @@ fn decode_file(media: &Media) -> Result<(Vec<u8>, mime::Mime)> {
         }
     }
     Ok((bytes, content_type))
-}
-
-fn document_rejection(file: &FileMessageEventContent) -> Option<&'static str> {
-    if !matches!(file.source, MediaSource::Encrypted(_)) {
-        return Some("Document attachments must be encrypted.");
-    }
-    if file
-        .info
-        .as_ref()
-        .and_then(|info| info.size)
-        .is_some_and(|size| u64::from(size) > MAX_MEDIA as u64)
-    {
-        return Some("Documents must be no larger than 8 MiB.");
-    }
-    let filename = file.filename();
-    if filename.is_empty() || filename.len() > 1024 {
-        return Some("The document filename is missing or too long.");
-    }
-    let extension = filename
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let supported_extension = matches!(
-        extension.as_str(),
-        "txt"
-            | "text"
-            | "md"
-            | "markdown"
-            | "csv"
-            | "tsv"
-            | "json"
-            | "jsonl"
-            | "yaml"
-            | "yml"
-            | "xml"
-            | "html"
-            | "htm"
-            | "css"
-            | "js"
-            | "mjs"
-            | "cjs"
-            | "jsx"
-            | "ts"
-            | "tsx"
-            | "py"
-            | "rs"
-            | "go"
-            | "java"
-            | "c"
-            | "h"
-            | "cpp"
-            | "hpp"
-            | "cs"
-            | "rb"
-            | "php"
-            | "sh"
-            | "bash"
-            | "sql"
-            | "toml"
-            | "ini"
-            | "log"
-            | "rst"
-            | "tex"
-            | "pdf"
-            | "docx"
-            | "xlsx"
-    );
-    let mime = file
-        .info
-        .as_ref()
-        .and_then(|info| info.mimetype.as_deref())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let supported_mime = mime.starts_with("text/")
-        || matches!(
-            mime.as_str(),
-            "application/json"
-                | "application/ld+json"
-                | "application/x-ndjson"
-                | "application/jsonl"
-                | "application/xml"
-                | "application/yaml"
-                | "application/x-yaml"
-                | "application/javascript"
-                | "application/x-javascript"
-                | "application/pdf"
-                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        );
-    if !supported_extension && !supported_mime {
-        return Some("Unsupported document. Send text, source code, PDF, DOCX, or XLSX.");
-    }
-    None
 }
 
 fn unsupported_profile_delete(error: &str) -> bool {
@@ -982,25 +913,29 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
                         if bytes.len() > MAX_MEDIA { return Ok(()); }
                         message["media"] = json!({"data":BASE64.encode(&bytes),"mime_type":mime,"filename":image.body});
                     },
-                    MessageType::File(file) => {
-                        message["body"] = json!(file.caption().unwrap_or(""));
-                        if let Some(reason) = document_rejection(file) {
-                            message["rejected"] = json!(reason);
+                    MessageType::Audio(audio) => {
+                        message["body"] = json!("");
+                        if let Some(mime) = audio_mime(audio)
+                            && let Some(bytes) = room.client().media().get_file(audio, false).await?
+                            && !bytes.is_empty() && bytes.len() <= MAX_MEDIA
+                        {
+                            message["body"] = json!(audio.caption().unwrap_or(""));
+                            message["media"] = json!({"data":BASE64.encode(&bytes),"mime_type":mime,"voice":audio.voice.is_some()});
                         } else {
-                            let bytes = room.client().media().get_file(file, false).await?.context("Document has no media source")?;
-                            if bytes.len() > MAX_MEDIA {
-                                message["rejected"] = json!("Documents must be no larger than 8 MiB.");
-                            } else {
-                                let mime = file.info.as_ref().and_then(|info| info.mimetype.as_deref()).unwrap_or("application/octet-stream");
-                                message["document"] = json!({"data":BASE64.encode(&bytes),"mime_type":mime,"filename":file.filename()});
-                            }
+                            message["rejected"] = json!("m.audio");
                         }
+                    },
+                    MessageType::File(_) => {
+                        // Keep only the route for the rejection. A caption is not a separate request.
+                        message["body"] = json!("");
+                        message["rejected"] = json!("m.file");
                     },
                     _ => return Ok(()),
                 }
                 if let Some(thread) = event.content.thread() {
                     message["thread_root_id"] = json!(thread.event_id);
-                    if let Some(root) = fetch_thread_root(&room, &thread.event_id).await
+                    if message.get("rejected").is_none()
+                        && let Some(root) = fetch_thread_root(&room, &thread.event_id).await
                         && let Some(body) = thread_root_body(&root, &config.owner_id, &config.matrix_id)
                     {
                         message["thread_root_body"] = json!(body);
@@ -1492,6 +1427,51 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn voice_messages_require_encrypted_bounded_audio_and_ignore_filename_bodies() {
+        let mut content = json!({
+            "body": "voice.ogg",
+            "org.matrix.msc1767.audio": {"duration": 1200},
+            "info": {"mimetype": "audio/ogg; codecs=opus", "size": MAX_MEDIA},
+            "file": {
+                "url": "mxc://example.org/voice",
+                "key": {"kty":"oct","key_ops":["encrypt","decrypt"],"alg":"A256CTR","k":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ext":true},
+                "iv":"AAAAAAAAAAAAAAAAAAAAAA",
+                "hashes":{"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
+                "v":"v2"
+            }
+        });
+        let upload: AudioMessageEventContent = serde_json::from_value(content.clone()).unwrap();
+        assert!(upload.voice.is_none());
+        content["org.matrix.msc3245.voice"] = json!({});
+        let mut audio: AudioMessageEventContent = serde_json::from_value(content).unwrap();
+        assert!(audio.voice.is_some());
+        assert_eq!(audio_mime(&audio), Some("audio/ogg"));
+        assert_eq!(audio.caption(), None);
+        audio.filename = Some("voice.ogg".into());
+        audio.body = "Which language is this?".into();
+        assert_eq!(audio.caption(), Some("Which language is this?"));
+        for (mime, expected) in [
+            ("audio/webm;codecs=opus", "audio/webm"),
+            ("AUDIO/X-M4A", "audio/mp4"),
+            ("audio/mpeg", "audio/mpeg"),
+            ("audio/x-wav", "audio/wav"),
+        ] {
+            audio.info.as_mut().unwrap().mimetype = Some(mime.into());
+            assert_eq!(audio_mime(&audio), Some(expected));
+        }
+        audio.info.as_mut().unwrap().mimetype = Some("video/mp4".into());
+        assert_eq!(audio_mime(&audio), None);
+        audio.info.as_mut().unwrap().mimetype = None;
+        assert_eq!(audio_mime(&audio), Some("audio/ogg"));
+        audio.info.as_mut().unwrap().size = Some((MAX_MEDIA + 1).try_into().unwrap());
+        assert_eq!(audio_mime(&audio), None);
+        audio.info = None;
+        assert_eq!(audio_mime(&audio), Some("audio/ogg"));
+        audio.source = MediaSource::Plain("mxc://example.org/plain".into());
+        assert_eq!(audio_mime(&audio), None);
+    }
 
     async fn typing_fixture(
         member_delay: Duration,
@@ -2017,61 +1997,6 @@ mod tests {
         assert!(decode_file(&invalid).is_err());
         // The existing avatar/image path remains image-only.
         assert!(decode_media(&file(b"%PDF-1.4\n%%EOF", "application/pdf", "report.pdf")).is_err());
-    }
-    #[test]
-    fn documents_require_encrypted_sources_supported_formats_and_bounded_size() {
-        let content = |filename: &str, mime_type: &str, size: usize| {
-            serde_json::from_value::<FileMessageEventContent>(json!({
-                "body": filename,
-                "file": {
-                    "url": "mxc://example.org/document",
-                    "key": {"kty":"oct","key_ops":["encrypt","decrypt"],"alg":"A256CTR","k":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","ext":true},
-                    "iv": "AAAAAAAAAAAAAAAAAAAAAA",
-                    "hashes": {"sha256":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
-                    "v": "v2"
-                },
-                "info": {"mimetype":mime_type,"size":size}
-            })).unwrap()
-        };
-        for (filename, mime_type) in [
-            ("notes.txt", "text/plain"),
-            ("table.csv", "text/csv"),
-            ("source.rs", "application/octet-stream"),
-            ("report.pdf", "application/pdf"),
-            (
-                "report.docx",
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            ),
-            (
-                "table.xlsx",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            ),
-        ] {
-            assert_eq!(
-                document_rejection(&content(filename, mime_type, MAX_MEDIA)),
-                None
-            );
-        }
-        let mut unencrypted = content("notes.txt", "text/plain", 3);
-        unencrypted.source = MediaSource::Plain("mxc://example.org/plain".into());
-        assert_eq!(
-            document_rejection(&unencrypted),
-            Some("Document attachments must be encrypted.")
-        );
-        assert_eq!(
-            document_rejection(&content("notes.txt", "text/plain", MAX_MEDIA + 1)),
-            Some("Documents must be no larger than 8 MiB.")
-        );
-        assert_eq!(
-            document_rejection(&content("archive.zip", "application/zip", 3)),
-            Some("Unsupported document. Send text, source code, PDF, DOCX, or XLSX.")
-        );
-        assert!(document_rejection(&content("", "text/plain", 3)).is_some());
-        let mut captioned = content("report.pdf", "application/pdf", 3);
-        captioned.body = "Summarize this report.".into();
-        captioned.filename = Some("report.pdf".into());
-        assert_eq!(captioned.caption(), Some("Summarize this report."));
-        assert_eq!(captioned.filename(), "report.pdf");
     }
     #[test]
     fn controlled_recovery_only_for_local_corruption() {

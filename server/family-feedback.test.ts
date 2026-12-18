@@ -25,7 +25,7 @@ function fixture() {
     initialize: async () => {}, validate: async () => {}, models: async () => [],
     selection: async () => ({ thinking_level: "off", thinking_levels: ["off"] }),
     initializeAgent: async () => {},
-    run: async () => { calls.runs++; return { text: "Reply", images: [] }; },
+    run: async () => { calls.runs++; return { text: "Reply" }; },
     stopAgent: async () => { calls.stops++; }, deactivate: async () => {}, close: async () => {}, sanitizeError,
   };
   const gateway = Object.assign(new EventEmitter(), {
@@ -56,7 +56,7 @@ async function settle() {
   await nextTurn();
 }
 const csv = { data: Buffer.from('\uFEFF"Item","Amount"\r\n"Food",42\r\n').toString("base64"), mimeType: "text/csv", name: "家庭预算.csv" };
-const png = { data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAnkAAAAASUVORK5CYII=", mimeType: "image/png" };
+const png = { name: "photo.png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAnkAAAAASUVORK5CYII=", mimeType: "image/png" };
 
 // Fixtures never start a Matrix client or use application data outside their private temporary directory.
 test("a reply starts and stops owner-room typing without producing unnecessary progress messages", async () => {
@@ -75,7 +75,7 @@ test("threaded owner turns use stable, distinct conversation keys and return tex
   const agents: RuntimeAgent[] = [];
   f.adapter.run = async (agent) => {
     agents.push(agent);
-    return { text: "**Reply**", images: [png], files: [csv] };
+    return { text: "**Reply**", attachments: [csv, png] };
   };
   try {
     await f.family.matrix.receive(f.event("$main"));
@@ -93,7 +93,9 @@ test("threaded owner turns use stable, distinct conversation keys and return tex
     const sent = f.gateway.calls.filter(({ op }) => ["send_message", "send_media", "send_file"].includes(op));
     const expectedRoutes = [[undefined, undefined], ["$budget", "$budget-one"], ["$travel", "$travel-one"], ["$budget", "$budget-two"]];
     assert.deepEqual(sent.map(({ op, args }) => [op, args.thread_root_id, args.reply_to_event_id]),
-      expectedRoutes.flatMap((route) => ["send_message", "send_media", "send_file"].map((op) => [op, ...route])));
+      expectedRoutes.flatMap((route) => ["send_message", "send_file", "send_media"].map((op) => [op, ...route])));
+    assert.equal(sent[2].args.data, png.data);
+    assert.equal(sent[2].args.filename, png.name);
   } finally { await f.close(); }
 });
 
@@ -112,7 +114,7 @@ test("a slow reply stays silent until the final answer and stops typing before d
     assert.equal(f.gateway.calls.filter((call) => call.op === "send_message").length, 0);
     assert.equal(f.store.outbox("a").length, 0);
     assert.equal(f.gateway.calls.filter((call) => call.op === "set_typing" && !call.args.typing).length, 0);
-    result.resolve({ text: "**Finished the analysis**", images: [] });
+    result.resolve({ text: "**Finished the analysis**" });
     await receiving;
     await f.family.matrix.receive(event);
     assert.equal(f.calls.runs, 1);
@@ -124,7 +126,7 @@ test("a slow reply stays silent until the final answer and stops typing before d
     assert.equal(replies[0].args.reply_to_event_id, "$one");
     assert.equal(f.gateway.calls.filter((call) => call.op === "set_typing").at(-1)!.args.typing, false);
     assert.ok(f.gateway.calls.findIndex((call) => call.op === "set_typing" && !call.args.typing) < f.gateway.calls.indexOf(replies[0]));
-  } finally { t.mock.timers.reset(); result.resolve({ text: "Closed", images: [] }); await receiving; await f.close(); }
+  } finally { t.mock.timers.reset(); result.resolve({ text: "Closed" }); await receiving; await f.close(); }
 });
 
 test("typing cleanup drains a delayed start and finishes before delivery or the next queued turn", async () => {
@@ -140,13 +142,13 @@ test("typing cleanup drains a delayed start and finishes before delivery or the 
     }
     return result;
   };
-  f.adapter.run = async () => ++f.calls.runs === 1 ? first.promise : { text: "Second", images: [] };
+  f.adapter.run = async () => ++f.calls.runs === 1 ? first.promise : { text: "Second" };
   const receiving = [f.family.matrix.receive(f.event("$first"))];
   try {
     await until(() => f.calls.runs === 1);
     receiving.push(f.family.matrix.receive(f.event("$second")));
     await until(() => f.gateway.calls.some(({ op, args }) => op === "ack_event" && args.event_id === "$second"));
-    first.resolve({ text: "First", images: [] });
+    first.resolve({ text: "First" });
     await settle();
     assert.equal(stops, 0, "The final stop waits for the in-flight start.");
     assert.equal(f.calls.runs, 1);
@@ -160,7 +162,7 @@ test("typing cleanup drains a delayed start and finishes before delivery or the 
     assert.deepEqual(completed, [true, false, true, false]);
     assert.deepEqual(f.gateway.calls.filter((call) => call.op === "send_message").map((call) => call.args.text), ["First", "Second"]);
   } finally {
-    first.resolve({ text: "", images: [] }); start.resolve(); stop.resolve();
+    first.resolve({ text: "" }); start.resolve(); stop.resolve();
     await Promise.allSettled(receiving); await f.close();
   }
 });
@@ -188,7 +190,7 @@ test("typing refreshes coalesce while pending and cannot restart typing after co
     t.mock.timers.tick(8000);
     await settle();
     assert.equal(starts, 2);
-    result.resolve({ text: "Finished", images: [] });
+    result.resolve({ text: "Finished" });
     await settle();
     t.mock.timers.tick(40_000);
     await settle();
@@ -202,7 +204,7 @@ test("typing refreshes coalesce while pending and cannot restart typing after co
     await settle();
     assert.equal(f.gateway.calls.filter((call) => call.op === "set_typing").length, typing.length);
   } finally {
-    t.mock.timers.reset(); initial.resolve(); refresh.resolve(); result.resolve({ text: "", images: [] });
+    t.mock.timers.reset(); initial.resolve(); refresh.resolve(); result.resolve({ text: "" });
     await receiving; await f.close();
   }
 });
@@ -228,37 +230,28 @@ test("a model failure waits for typing cleanup before delivering its error", asy
   } finally { stop.resolve(); await receiving; await f.close(); }
 });
 
-test("a committed cancellation cannot leave a document queued for replay during cleanup", { timeout: 5000 }, async () => {
-  const f = fixture(), parsing = deferred<void>(), resume = deferred<void>(), cancelled = deferred<void>();
-  const request = f.gateway.request.bind(f.gateway);
-  let validations = 0;
-  f.gateway.request = async (op, args) => {
-    if (op === "validate_room" && ++validations === 2) { parsing.resolve(); await resume.promise; }
-    return request(op, args);
-  };
+test("a committed cancellation cannot replay its owner turn during cleanup", { timeout: 5000 }, async () => {
+  const f = fixture(), result = deferred<RuntimeReply>(), cancelled = deferred<void>();
+  f.adapter.run = async () => { f.calls.runs++; return result.promise; };
   f.adapter.stopAgent = async () => { cancelled.resolve(); };
-  const receiving = f.family.matrix.receive({ ...f.event(), document: {
-    data: Buffer.from("Notes").toString("base64"), mime_type: "text/plain", filename: "notes.txt",
-  } });
+  const receiving = f.family.matrix.receive(f.event());
   let cancel: Promise<void> | undefined;
   try {
-    await parsing.promise;
-    assert.equal(f.store.pending("a").length, 1);
+    await until(() => f.calls.runs === 1);
     cancel = f.family.matrix.receive(f.event("$stop", "cancel"));
     await cancelled.promise;
-    // Reopen an exact snapshot taken after the cancellation commits, before the parser returns.
     const dir = mkdtempSync(join(f.directory, "reopen-"));
     f.store.db.prepare("VACUUM INTO ?").run(join(dir, "application.sqlite"));
     const restored = new Store(dir);
     try {
       assert.equal(restored.pending("a").length, 0);
+      assert.equal(restored.db.prepare("SELECT state FROM inbox WHERE event_id='$one'").get()!.state, "interrupted");
       assert.equal(restored.db.prepare("SELECT state FROM inbox WHERE event_id='$stop'").get()!.state, "done");
     } finally { restored.close(); }
-    resume.resolve();
+    result.resolve({ text: "Late result" });
     await Promise.all([cancel, receiving]);
-    assert.equal(f.calls.runs, 0);
     assert.match(f.gateway.calls.find((call) => call.op === "send_message")!.args.text, /Reply cancelled/);
-  } finally { resume.resolve(); await Promise.allSettled([cancel, receiving]); await f.close(); }
+  } finally { result.resolve({ text: "Closed" }); await Promise.allSettled([cancel, receiving]); await f.close(); }
 });
 
 test("cancellation stops typing before the model acknowledges interruption", async () => {
@@ -277,7 +270,7 @@ test("cancellation stops typing before the model acknowledges interruption", asy
     await Promise.all([receiving, cancelling]);
     assert.equal(f.gateway.calls.filter(({ op, args }) => op === "set_typing" && !args.typing).length, 1);
     assert.match(f.gateway.calls.find((call) => call.op === "send_message")!.args.text, /Reply cancelled/);
-  } finally { stopped.resolve(); result.resolve({ text: "", images: [] }); await Promise.allSettled([receiving, cancelling]); await f.close(); }
+  } finally { stopped.resolve(); result.resolve({ text: "" }); await Promise.allSettled([receiving, cancelling]); await f.close(); }
 });
 
 test("a completed model reply remains cancellable while typing cleanup is pending", async () => {
@@ -367,7 +360,7 @@ test("shutdown waits for pending typing cleanup before closing the Gateway", asy
     assert.equal(gatewayClosed, true);
     assert.deepEqual(f.gateway.calls.filter((call) => call.op === "set_typing").map((call) => call.args.typing), [true, false]);
   } finally {
-    start.resolve(); stop.resolve(); result.resolve({ text: "", images: [] });
+    start.resolve(); stop.resolve(); result.resolve({ text: "" });
     await Promise.allSettled([receiving, closing]);
     if (closing) rmSync(f.directory, { recursive: true, force: true });
     else await f.close();
@@ -403,6 +396,58 @@ test("model failure queues sanitized owner feedback with a stable delivery trans
   } finally { await f.close(); }
 });
 
+test("unmarked audio stays in its thread and its caption cannot cancel a reply or authorize a task", async () => {
+  const f = fixture(), voice = { mime_type: "audio/ogg", data: "T2dnUw==" };
+  const event = { ...f.event("$voice", "cancel"), thread_root_id: "$conversation", media: voice };
+  const attempts: unknown[] = [];
+  f.adapter.run = async (agent, _, text, media) => {
+    attempts.push([text, media]);
+    assert.ok(agent.conversationId);
+    assert.ok(!agent.tools!.definitions.some(({ name }) => name.startsWith("gmail_")));
+    await assert.rejects(agent.tools!.execute("task_create", { text: "Start a task" },
+      { callId: "voice", signal: new AbortController().signal }), /cannot change tasks/);
+    return { text: "Voice reply" };
+  };
+  try {
+    await f.family.matrix.receive({ ...event, sender: "@stranger:example.org", media: { ...voice, voice: true } });
+    assert.equal(f.gateway.calls.length, 0);
+    await f.family.matrix.receive(event);
+    await f.family.matrix.receive(event);
+    assert.deepEqual(attempts, [["cancel", [{ mimeType: voice.mime_type, data: voice.data }]]]);
+    assert.equal(f.calls.stops, 0);
+    assert.deepEqual(f.gateway.calls.filter(({ op }) => op === "set_typing").map(({ args }) => args.typing), [true, false]);
+    const responses = f.gateway.calls.filter(({ op }) => op.startsWith("send_"));
+    assert.deepEqual(responses.map(({ args }) => [args.text, args.thread_root_id, args.reply_to_event_id]),
+      [["Voice reply", "$conversation", "$voice"]]);
+  } finally { await f.close(); }
+});
+
+test("unsupported and oversized voice messages receive a single notice without retaining bytes", async () => {
+  const f = fixture();
+  try {
+    const cases = [
+      { rejected: "m.audio" },
+      { media: { mime_type: "audio/ogg", data: "", voice: true } },
+      { media: { mime_type: "audio/webm", data: "invalid!" } },
+      { media: { mime_type: "audio/ogg;other", data: "T2dnUw==" } },
+      { media: { mime_type: "audio/mp4", data: Buffer.alloc(8 * 1024 * 1024 + 1).toString("base64") } },
+    ];
+    for (const [index, fields] of cases.entries()) {
+      const event = { ...f.event("$voice-" + index, "Private caption"), ...fields };
+      await f.family.matrix.receive(event);
+      await f.family.matrix.receive(event);
+      const row = f.store.db.prepare("SELECT state,payload FROM inbox WHERE event_id=?").get(event.event_id)!;
+      assert.equal(row.state, "rejected");
+      assert.deepEqual(Object.keys(JSON.parse(String(row.payload))).sort(), ["body", "rejected"]);
+      assert.doesNotMatch(String(row.payload), /Private caption|T2dnUw|invalid!/);
+    }
+    assert.equal(f.calls.runs, 0);
+    const replies = f.gateway.calls.filter(({ op }) => op === "send_message");
+    assert.equal(replies.length, cases.length);
+    assert.ok(replies.every(({ args }) => args.text.includes("voice message up to 8 MiB")));
+  } finally { await f.close(); }
+});
+
 test("an invalid attachment sends one owner-visible rejection while duplicate events retain neither bytes nor extra notices", async () => {
   const f = fixture();
   try {
@@ -422,7 +467,7 @@ test("an invalid attachment sends one owner-visible rejection while duplicate ev
 test("a rejected input commits its notice before acknowledgement and preserves a runtime failure", async () => {
   const f = fixture();
   try {
-    const bad = { ...f.event("$bad"), rejected: "Unsupported document.", thread_root_id: "$thread" };
+    const bad = { ...f.event("$bad"), rejected: "m.file", thread_root_id: "$thread" };
     f.store.runtimeStatus("a", "Error", "Session unavailable.");
     f.store.db.exec("CREATE TRIGGER fail_notice BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'storage failed'); END");
     await assert.rejects(f.family.matrix.receive(bad), /storage failed/);
@@ -450,7 +495,7 @@ test("Matrix cancel interrupts an active reply and rejects files that arrive aft
     assert.equal(f.calls.stops, 0);
     await f.family.matrix.receive({ ...f.event("$cancel", "取消"), thread_root_id: "$budget" });
     await receiving;
-    finish.resolve({ text: "This late file must not be delivered", images: [], files: [csv] });
+    finish.resolve({ text: "This late file must not be delivered", attachments: [csv] });
     await delay(2);
     assert.equal(f.calls.stops, 1);
     assert.equal(f.calls.runs, 1);
@@ -464,7 +509,7 @@ test("Matrix cancel interrupts an active reply and rejects files that arrive aft
     assert.match(notices[1].args.text, /Reply cancelled/);
     assert.equal(notices[1].args.thread_root_id, "$budget");
     assert.equal(f.gateway.calls.filter((call) => call.op === "set_typing").at(-1)!.args.typing, false);
-  } finally { finish.resolve({ text: "Closed", images: [] }); stopped.reject(new Error("Closed")); await receiving; await f.close(); }
+  } finally { finish.resolve({ text: "Closed" }); stopped.reject(new Error("Closed")); await receiving; await f.close(); }
 });
 
 test("a delayed cancellation acknowledgement cannot interrupt a newer turn in the same thread", async () => {
@@ -485,17 +530,17 @@ test("a delayed cancellation acknowledgement cannot interrupt a newer turn in th
     await until(() => f.calls.runs === 1);
     receiving.push(f.family.matrix.receive(event("$second")), f.family.matrix.receive(event("$cancel", "cancel")));
     await ackWaiting.promise;
-    first.resolve({ text: "First", images: [] });
+    first.resolve({ text: "First" });
     await until(() => f.calls.runs === 2);
     ack.resolve();
     await receiving[2];
-    second.resolve({ text: "Second", images: [] });
+    second.resolve({ text: "Second" });
     await Promise.all(receiving);
     assert.equal(f.calls.stops, 0);
     assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$second'").get()!.state, "done");
     assert.equal(f.gateway.calls.filter(({ op, args }) => op === "send_message" && /no active reply/.test(args.text)).length, 1);
   } finally {
-    ack.resolve(); first.resolve({ text: "", images: [] }); second.resolve({ text: "", images: [] });
+    ack.resolve(); first.resolve({ text: "" }); second.resolve({ text: "" });
     await Promise.allSettled(receiving);
     await f.close();
   }
@@ -503,7 +548,7 @@ test("a delayed cancellation acknowledgement cannot interrupt a newer turn in th
 
 test("exported files use the encrypted-file Gateway route with a fresh room check and stable transaction", async () => {
   const f = fixture();
-  f.adapter.run = async () => { f.calls.runs++; return { text: "The report is ready", images: [], files: [csv] }; };
+  f.adapter.run = async () => { f.calls.runs++; return { text: "The report is ready", attachments: [csv] }; };
   try {
     await f.family.matrix.receive(f.event());
     const sent = f.gateway.calls.find((call) => call.op === "send_file")!;
@@ -521,7 +566,7 @@ test("exported files use the encrypted-file Gateway route with a fresh room chec
 
 test("a routing change after model completion holds file delivery and retries only the stored file", async () => {
   const f = fixture();
-  f.adapter.run = async () => { f.calls.runs++; f.gateway.safe = false; return { text: "", images: [], files: [csv] }; };
+  f.adapter.run = async () => { f.calls.runs++; f.gateway.safe = false; return { text: "", attachments: [csv] }; };
   try {
     await f.family.matrix.receive(f.event());
     assert.equal(f.gateway.calls.filter((call) => call.op === "send_file").length, 0);
@@ -544,15 +589,16 @@ test("invalid runtime file metadata and encoding cannot produce an outbound atta
     { ...csv, mimeType: "application/pdf", name: "report.pdf" },
     { ...csv, mimeType: "application/pdf", name: "report.csv", data: Buffer.from("%PDF-1.4\n%%EOF\n").toString("base64") },
     { ...csv, data: Buffer.from([0xff, 0xfe]).toString("base64") },
+    { ...png, name: "../photo.png" }, { ...png, data: csv.data }, { ...png, mimeType: "image/jpeg" },
     { ...csv, name: "C:report.csv" },
     { ...csv, name: "report\u202e.csv" },
   ];
   for (const file of bad) {
     const f = fixture();
-    f.adapter.run = async () => ({ text: "Do not publish this success claim", images: [], files: [file] });
+    f.adapter.run = async () => ({ text: "Do not publish this success claim", attachments: [png, file] });
     try {
       await f.family.matrix.receive(f.event());
-      assert.equal(f.gateway.calls.filter((call) => call.op === "send_file").length, 0);
+      assert.ok(!f.gateway.calls.some((call) => call.op === "send_media" || call.op === "send_file"));
       assert.equal(f.store.db.prepare("SELECT state FROM inbox WHERE event_id='$one'").get()!.state, "failed");
       assert.ok(f.gateway.calls.some((call) => call.op === "send_message" && /file|CSV|PDF|export/i.test(call.args.text)));
       assert.ok(!f.gateway.calls.some((call) => call.op === "send_message" && call.args.text === "Do not publish this success claim"));
@@ -579,7 +625,7 @@ test("per-Agent turns serialize across threads while another Agent makes indepen
     assert.equal(text[0], agent.id);
     order.push(text);
     if (text === "a1") { started.resolve(); await gate.promise; order.push("a2"); }
-    return { text: "Reply to " + text, images: [] };
+    return { text: "Reply to " + text };
   };
   const first = f.family.matrix.receive(f.event("$first", "a1"));
   try {
@@ -605,7 +651,7 @@ test("shutdown preserves the input order before inference and never replays a su
     const request = f.gateway.request.bind(f.gateway);
     let validations = 0;
     f.gateway.request = async (op, args) => {
-      if (op === "validate_room" && ++validations === 2 && preparing) {
+      if (op === "validate_room" && ++validations === 1 && preparing) {
         blocked.resolve();
         await release.promise;
       }
@@ -613,12 +659,11 @@ test("shutdown preserves the input order before inference and never replays a su
     };
     const executed: string[] = [];
     f.adapter.run = async (_, __, text) => {
-      executed.push(text.split("\n")[0]);
+      executed.push(text);
       if (!preparing) { blocked.resolve(); await release.promise; }
-      return { text: "Result", images: [] };
+      return { text: "Result" };
     };
-    const first = f.family.matrix.receive({ ...f.event("$one", "First"),
-      ...(preparing && { document: { data: Buffer.from("notes").toString("base64"), mime_type: "text/plain", filename: "notes.txt" } }) });
+    const first = f.family.matrix.receive(f.event("$one", "First"));
     let restored: FamilyAgents | undefined;
     try {
       await blocked.promise;
@@ -686,7 +731,7 @@ test("a queued stop takes effect before later owner work and start resumes the d
     runs.push(text);
     started.resolve();
     await gate.promise;
-    return { text: "Done", images: [] };
+    return { text: "Done" };
   };
   const first = f.family.matrix.receive(f.event("$one", "First"));
   try {
@@ -710,7 +755,7 @@ test("coalesced inbox wakeups cannot take later mail across a queued stop", { ti
     runs.push(text);
     started.resolve();
     await gate.promise;
-    return { text, images: [] };
+    return { text };
   };
   const first = f.family.matrix.receive(f.event("$a", "A"));
   try {
@@ -756,7 +801,7 @@ test("a slow spool acknowledgement cannot move an admitted request behind Stop",
 
 test("a failed attachment insert rolls back the text, attachment and mailbox before reporting the failure", async () => {
   const f = fixture();
-  f.adapter.run = async () => ({ text: "The export is ready", images: [], files: [csv] });
+  f.adapter.run = async () => ({ text: "The export is ready", attachments: [csv] });
   try {
     f.store.db.exec(`CREATE TRIGGER reject_file BEFORE INSERT ON outbox WHEN json_type(NEW.payload,'$.file') IS NOT NULL
       BEGIN SELECT RAISE(ABORT,'file storage unavailable'); END`);

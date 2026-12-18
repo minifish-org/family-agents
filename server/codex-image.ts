@@ -1,8 +1,8 @@
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { AppError } from "./validation.js";
+import { AppError, imageMimeType } from "./validation.js";
 import type { ImageGenerationItem } from "./generated/codex/ImageGenerationItem.js";
-import type { RuntimeImage } from "./runtime.js";
+import type { RuntimeAttachment } from "./runtime.js";
 
 export const MAX_GENERATED_IMAGE_BYTES = 8 * 1024 * 1024;
 const failure = () => new AppError(400, "The generated image could not be delivered safely.");
@@ -43,7 +43,7 @@ function artifact(home: string, threadId: string, item: ImageGenerationItem): Bu
 }
 
 /** Native notifications are trusted transport, but their bytes and path still need bounds. */
-export function generatedImage(home: string, threadId: string, item: ImageGenerationItem): RuntimeImage {
+export function generatedImage(home: string, threadId: string, item: ImageGenerationItem): RuntimeAttachment {
   let bytes: Buffer;
   try {
     if ("result" in item && typeof item.result === "string" && item.result.trim()) {
@@ -55,10 +55,7 @@ export function generatedImage(home: string, threadId: string, item: ImageGenera
     } else bytes = artifact(home, threadId, item);
   } catch { throw failure(); }
   if (!bytes.length || bytes.length > MAX_GENERATED_IMAGE_BYTES) throw failure();
-  const mimeType = bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? "image/png"
-    : bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? "image/jpeg"
-    : ["GIF87a", "GIF89a"].includes(bytes.subarray(0, 6).toString("ascii")) ? "image/gif"
-    : bytes.subarray(0, 4).toString("ascii") === "RIFF" && bytes.subarray(8, 12).toString("ascii") === "WEBP" ? "image/webp" : undefined;
+  const mimeType = imageMimeType(bytes);
   if (!mimeType) throw failure();
   return { data: bytes.toString("base64"), mimeType, name: `generated-image.${mimeType === "image/jpeg" ? "jpg" : mimeType.slice(6)}` };
 }

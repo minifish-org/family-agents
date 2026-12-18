@@ -2,19 +2,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { effect, SerialMailbox, type Outcome } from "./actor-host.js";
-import { applicationTools, familyToolInstructions } from "./app-tools.js";
-import { cancelRequest, threadContext, threadReply, type Route, type ThreadReply } from "./conversation.js";
-import { documentPrompt } from "./documents.js";
+import { applicationTools } from "./app-tools.js";
+import { cancelRequest, threadContext, threadReply, unsupportedFile, type Route, type ThreadReply } from "./conversation.js";
 import type { FamilyAgents } from "./family.js";
 import { RoutingDenied } from "./gateway.js";
-import { checkGmail, gmailLookup } from "./gmail-messages.js";
+import { gmailLookup } from "./gmail-messages.js";
 import { notice, replyPayloads } from "./reply.js";
 import type { RuntimeAgent, RuntimeReply } from "./runtime.js";
 import type { DueTask } from "./schedules.js";
 import type { Agent, Incoming, Settings } from "./store.js";
-import type { GmailResult, TaskRun } from "./task-actor.js";
-import { taskPrompt } from "./task-execution.js";
-import { AppError, image, matrixId, password, required } from "./validation.js";
+import type { TaskRun } from "./task-actor.js";
+import { readTaskResult, taskPrompt } from "./task-execution.js";
+import { AppError, image, matrixId, password, required, type MessageMedia } from "./validation.js";
 
 export type Lifecycle = "start" | "stop" | "restart";
 type AgentCommand =
@@ -34,9 +33,6 @@ type Turn = {
   thread?: ThreadReply;
   initialContext?: string;
   task?: TaskRun;
-  gmailResult?: GmailResult;
-  pending?: Incoming["mail"];
-  attachment?: boolean;
   gmailBinding?: string;
   controller: AbortController;
   stopping?: Promise<void>;
@@ -192,10 +188,12 @@ export class AgentActor {
     return true;
   }
 
-  private reject({ room, event, thread, reason }: Rejected) {
+  private reject({ room, event, thread, reason }: Rejected, queued?: Incoming["mail"]) {
     const { id, store } = this;
     return store.transaction(() => {
-      if (!store.enqueue(id, event, room, { body: "", rejected: reason }, "rejected")) return false;
+      const accepted = queued ? store.claim(queued, "rejected")
+        : store.enqueue(id, event, room, { body: "", rejected: reason }, "rejected");
+      if (!accepted) return false;
       notice(store, id, room, event + ":rejected", `I couldn't process this attachment: ${reason}`, thread);
       store.db.prepare("UPDATE agents SET error=? WHERE id=? AND error IS NULL").run(reason, id);
       return true;
@@ -209,15 +207,12 @@ export class AgentActor {
       turn.thread?.thread_root_id === thread?.thread_root_id && !turn.controller.signal.aborted;
     const accepted = store.transaction(() => {
       if (!store.claim(item.mail, "done")) return false;
-      // Retire an input still being prepared in the same commit as its cancellation.
-      if (matching && turn.pending && !store.claim(turn.pending)) throw new Error("The owner request has expired.");
       if (!matching) notice(store, id, item.room_id, `${item.event_id}:idle-cancel`,
         "There is no active reply in this conversation to cancel.", thread);
       return true;
     });
     if (!accepted) return;
     if (matching) {
-      turn.pending = undefined;
       turn.controller.abort();
       turn.stopping = family.codex.stopAgent(id).catch(() => {});
       await this.commands.current;
@@ -244,11 +239,17 @@ export class AgentActor {
       }
       if (family.paused || !family.matrix.connected(id) || !store.current(route)) return;
       const e = JSON.parse(item.payload);
-      if (!e.media && !e.document && cancelRequest.test(e.body.trim())) {
+      const thread = threadReply(e.thread_root_id, item.event_id);
+      // Never run the caption of a document queued by an older release.
+      if (e.document !== undefined) {
+        this.reject({ type: "rejected", room: item.room_id, event: item.event_id, thread, reason: unsupportedFile }, mail);
+        await family.matrix.flush(id);
+        continue;
+      }
+      if (!e.media && cancelRequest.test(e.body.trim())) {
         await this.cancel({ type: "cancel", item });
         continue;
       }
-      const thread = threadReply(e.thread_root_id, item.event_id);
       if (e.gmail_proof) {
         const grant = store.transaction(() => {
           if (!store.claim(mail, "done")) return;
@@ -264,11 +265,11 @@ export class AgentActor {
         await family.matrix.flush(id);
         continue;
       }
-      const turn: Turn = {
-        token: randomUUID(), controller: new AbortController(), route, event: item.event_id, thread, pending: mail,
-        initialContext: thread ? threadContext(e.thread_root_body) : undefined, attachment: !!(e.media || e.document),
-      };
-      await this.launch(turn, e);
+      if (!store.claim(mail)) continue;
+      await this.launch({
+        token: randomUUID(), controller: new AbortController(), route, event: item.event_id, thread,
+        initialContext: thread ? threadContext(e.thread_root_body) : undefined,
+      }, e);
       fresh = false;
     }
   }
@@ -292,42 +293,22 @@ export class AgentActor {
     });
   }
 
-  private launch(turn: Turn, input?: { body: string; media?: { data: string; mime_type: string }; document?: unknown }) {
+  private launch(turn: Turn, input?: { body: string; media?: MessageMedia }) {
     const { id, family, store } = this;
     const signal = turn.controller.signal;
     this.turn = turn;
     return effect(async () => {
       if (!store.settings().model) throw new AppError(400, "Configure a default model in Settings first.");
-      const task = turn.task, job = task?.claim.schedule;
+      const job = turn.task?.claim.schedule;
       if (job?.source === "web") family.requireWebSearch();
-      let mail;
-      if (task && job?.gmail) {
-        const read = family.gmail.reader(turn.route, job.gmail.binding, signal);
-        const batch = await checkGmail(read, job, store.now());
-        signal.throwIfAborted();
-        await family.matrix.validate(turn.route);
-        signal.throwIfAborted();
-        if (family.paused || store.gmailBinding(turn.route) !== job.gmail.binding ||
-            !family.tasks.receive({ type: "active", claim: task.claim }))
-          throw new Error("The Gmail check is no longer active.");
-        mail = batch.mail;
-        turn.gmailResult = { checkpoint: batch.checkpoint, empty: !mail.length };
-        if (!mail.length) return { text: "", images: [] };
-      }
+      signal.throwIfAborted();
+      if (family.paused || !family.matrix.connected(id) || !store.current(turn.route))
+        throw new Error("The conversation changed before execution.");
       const clear = family.matrix.typing(turn.route, signal);
       try {
-        const text = job ? taskPrompt(job, store.now(), mail) : input?.document
-          ? await documentPrompt(input.document, input.body, turn.initialContext) : input!.body;
-        signal.throwIfAborted();
-        if (input?.document) await family.matrix.validate(turn.route);
-        signal.throwIfAborted();
-        if (family.paused || !family.matrix.connected(id) || !store.current(turn.route))
-          throw new Error("The conversation changed before execution.");
-        // Parsing can be safely repeated. Once claimed, an uncertain model call must never be replayed.
-        if (turn.pending && !store.claim(turn.pending)) throw new Error("The owner request has expired.");
-        turn.pending = undefined;
-        const images = input?.media ? [{ type: "image" as const, data: input.media.data, mimeType: input.media.mime_type }] : [];
-        return await family.codex.run(this.runtimeAgent(store.agent(id), turn), store.settings(), text, images);
+        const text = job ? taskPrompt(job, store.now()) : input!.body;
+        const media = input?.media ? [{ data: input.media.data, mimeType: input.media.mime_type }] : [];
+        return await family.codex.run(this.runtimeAgent(store.agent(id), turn, input?.media), store.settings(), text, media);
       } finally { await clear(); }
     }, (outcome) => this.receive({ type: "settled", token: turn.token, outcome }));
   }
@@ -341,7 +322,7 @@ export class AgentActor {
     if (task) {
       // Owner instructions admitted during a check can revoke its lease before publication.
       try {
-        if (aborted || family.paused) throw new Error("The check was interrupted. Ask to reschedule the task.");
+        if (aborted || family.paused) throw new Error("The check was interrupted. Ask to resume the task.");
         await family.matrix.validate(route);
         // Early owner review must respect an already queued lifecycle or configuration change.
         const barrier = this.commands.waiting((command) => command.type !== "inbox" && command.type !== "check");
@@ -352,12 +333,12 @@ export class AgentActor {
         }
         if (outcome.type === "failed") throw outcome.error;
         if (family.paused || !store.current(route)) throw new Error("The task's routing changed.");
-        family.tasks.receive({ type: "completed", task, reply: outcome.result, gmail: turn.gmailResult });
+        const result = readTaskResult(task.claim.schedule, outcome.result);
+        family.tasks.receive({ type: "completed", task, result });
       } catch (error) {
         family.tasks.receive({ type: "failed", task, message: family.error(error).slice(0, 800), notify: !family.paused && store.current(route) });
       }
     } else {
-      if (turn.pending && (family.paused || !family.matrix.connected(id)) && !turn.stopping) return;
       if (!store.current(route)) return;
       try {
         if (aborted) throw new Error("Reply cancelled. Previously saved tasks are unchanged.");
@@ -374,27 +355,37 @@ export class AgentActor {
       } catch (error) {
         const message = family.error(error);
         store.transaction(() => {
-          if (turn.pending && !store.claim(turn.pending)) return;
           store.finish(id, event, family.closing && !turn.stopping ? "interrupted" : "failed");
           if (!family.closing) notice(store, id, route.room_id, `${event}:failed`, message, thread);
-          if (!aborted) store.runtimeStatus(id, "Error", message);
+          if (!aborted && !(error instanceof AppError && error.status === 415)) store.runtimeStatus(id, "Error", message);
         });
       }
     }
     if (!family.paused) await family.matrix.flush(id);
   }
 
-  private runtimeAgent(agent: Agent, turn: Turn): RuntimeAgent {
+  private runtimeAgent(agent: Agent, turn: Turn, media?: MessageMedia): RuntimeAgent {
     const scope = turn.route;
     const conversationId = turn.thread ? createHash("sha256").update(JSON.stringify([
       scope.agent_id, scope.homeserver, scope.agent_matrix_id, scope.owner_matrix_id, scope.room_id, turn.thread.thread_root_id,
     ])).digest("hex") : undefined;
-    const base = { id: agent.id, conversationId, initialContext: turn.initialContext, instructions: agent.instructions };
-    if (turn.task) return { ...base, taskSource: turn.task.claim.schedule.source! };
-    const binding = !turn.attachment && this.store.gmailBinding(scope);
+    const claim = turn.task?.claim;
+    const base = {
+      id: agent.id, conversationId, initialContext: turn.initialContext, instructions: agent.instructions,
+      taskSource: claim?.schedule.source ?? undefined,
+    };
+    const voice = media?.voice === true && media.mime_type.startsWith("audio/");
+    const origin = claim ? "wake" : media && !voice ? "attachment" : "owner";
+    const binding = origin !== "attachment" && this.store.gmailBinding(scope);
+    if (claim && (!binding || claim.schedule.tool_binding !== binding || base.taskSource !== "owner")) {
+      if (claim.schedule.tool_used) throw new AppError(403, "Access changed. Reconnect the original account before resuming.");
+      return base;
+    }
     const tools = applicationTools(this.family.tasks, {
-      scope, source_event_id: turn.event, allowScheduling: !turn.attachment,
+      scope, source_event_id: turn.event, now: this.store.now(), origin,
       gmail: binding ? async (name, args, signal) => {
+        if (claim && !this.family.tasks.receive({ type: "useTool", claim, binding }))
+          throw new AppError(409, "This task or its access grant is no longer active.");
         const result = await gmailLookup(this.family.gmail.reader(scope, binding, signal), name, args);
         if (this.store.gmailBinding(scope) !== binding) throw new AppError(403, "Gmail access changed during this request.");
         turn.gmailBinding = binding;
@@ -404,8 +395,9 @@ export class AgentActor {
         const checkTurn = () => {
           turn.controller.signal.throwIfAborted();
           if (this.family.paused || this.turn !== turn || !this.store.current(scope) ||
+              (claim && !this.family.tasks.receive({ type: "active", claim })) ||
               (turn.gmailBinding && this.store.gmailBinding(scope) !== turn.gmailBinding))
-            throw new AppError(409, "This owner turn is no longer active.");
+            throw new AppError(409, "This Agent turn is no longer active.");
         };
         checkTurn();
         await this.family.matrix.validate(scope);
@@ -415,7 +407,7 @@ export class AgentActor {
     });
     return {
       ...base,
-      tools: { ...tools, instructions: familyToolInstructions(this.store.now(), !!binding), execute: (name, args, context) => tools.execute(name, args, {
+      tools: { ...tools, execute: (name, args, context) => tools.execute(name, args, {
         ...context, signal: AbortSignal.any([context.signal, turn.controller.signal]),
       }) },
     };

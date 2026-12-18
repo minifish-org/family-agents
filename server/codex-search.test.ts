@@ -13,7 +13,7 @@ const completed = (id: string) => ({
   response: { id, usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } },
 });
 
-test("native Codex preserves history and dynamic tools when an explicit connection switch requires a provider fork", {
+test("native Codex preserves history when an explicit connection switch requires a provider fork", {
   skip: !binary && "Set CODEX_BIN to run the isolated native protocol regression.",
   timeout: 20_000,
 }, async () => {
@@ -73,7 +73,6 @@ test("native Codex preserves history and dynamic tools when an explicit connecti
     });
     const original: any = await client.request("thread/start", {
       ...common(), ephemeral: false,
-      dynamicTools: [{ type: "function", name: "send_image", description: "Return a current attachment.", inputSchema: { type: "object", properties: {} } }],
     });
     await turn(original.thread.id, "Original conversation proof.");
     await client.setAccessToken(undefined);
@@ -103,7 +102,7 @@ test("native Codex preserves history and dynamic tools when an explicit connecti
     await turn(fork.thread.id, "Continue with the other connection.");
     assert.equal(requests.length, 2);
     assert.match(JSON.stringify(requests[1]), /Original conversation proof/);
-    assert.match(JSON.stringify(requests[1]), /send_image/);
+    assert.doesNotMatch(JSON.stringify(requests[1]), /send_image/);
   } finally {
     await client.close();
     server.closeAllConnections();

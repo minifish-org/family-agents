@@ -9,12 +9,12 @@ Family Agents runs one Node.js process per private data directory. It serves the
            ↕                                      ↕
   Rust Gateway ← JSONL → Matrix actor  ↔  Agent per assistant  ↔  Codex actor ← RPC → App Server
                              ↑                   ↕
-                             └── fixed sends ─ Task per ID
+                             └─── outbox ──── Task per ID
                                                  ↑ timed wake
                         SQLite state and pending actor messages
 ```
 
-The arrows show logical communication. Node supplies the selected account credentials at startup. Only the Gateway authenticates with Matrix, manages devices and performs E2EE. The Codex adapter owns the private App Server connection, native history, tool registrations and authentication changes. Fixed reminders have a direct path from Task to Matrix.
+The arrows show logical communication. Node supplies the selected account credentials at startup. Only the Gateway authenticates with Matrix, manages devices and performs E2EE. The Codex adapter owns the private App Server connection, native history, tool registrations and authentication changes. A Task wakes its Agent and commits the Agent’s decision, including any outbound reply.
 
 ## Actor, message and transaction
 
@@ -22,12 +22,12 @@ The arrows show logical communication. Node supplies the selected account creden
 
 | Actor | Identity and state | Inputs and results |
 | --- | --- | --- |
-| [Task](server/task-actor.ts) | Task ID, `schedules` and `schedule_runs` | Owner commands, wakeups, eligibility, and leased results. Can post a new wake to itself, request a check or enqueue a fixed delivery. |
+| [Task](server/task-actor.ts) | Task ID, `schedules` and `schedule_runs` | Owner commands, wakeups, eligibility and leased results. Holds at most one next wake for the Agent. |
 | [Agent](server/agent-actor.ts) | Agent ID, configuration, `inbox`, active turn token and cancellation signal | Owner events, checks, control commands and correlated model results. Commits replies or delegates a result to the originating task. |
 | [Codex](server/codex-actor.ts) | One shared process, private native thread mappings and active thread/turn pairs | RPC submissions, early notifications, tool calls, interrupts, timeouts, authentication changes and disconnects. Returns a result to the initiating Agent. |
 | [Matrix](server/matrix-actor.ts) | One Gateway, connections and `outbox` ordered per Agent account | Admits verified events, validates routes, controls typing, sends encrypted messages and attachments, and acknowledges delivery. |
 
-A durable receive is a short synchronous step. Read the pending envelope, consume it by its sequence and address, update state, and post outgoing messages or retire an address in one SQLite transaction. An exception rolls back the entire transition. Nested storage operations use savepoints. A handler can post more work, including a future message to itself. The next receive runs after the current step. All network, subprocess, parsing and model operations run outside these transactions.
+A durable receive is a short synchronous step. Read the pending envelope, consume it by its sequence and address, update state, and post outgoing messages or retire an address in one SQLite transaction. An exception rolls back the entire transition. Nested storage operations use savepoints. A handler can post more work, including a future message to itself. The next receive runs after the current step. All network, subprocess and model operations run outside these transactions.
 
 The host stores only pending work in `actor_messages(seq, actor, target, key, at, body)`. Immediate messages use `at = 0`. A scheduled message has a UTC deadline in milliseconds. The same table holds all three durable paths.
 
@@ -45,19 +45,29 @@ Only work that must survive a restart enters this mailbox. Typing, RPC frames, v
 
 - SQLite serializes writes on one connection. Ready messages are read in deadline and sequence order. The host keeps one live instance per busy Agent ID until the last overlapping command or signal settles. The main timeline, all its Matrix threads and model checks share one execution slot. Other Agents can progress during inference.
 - Ordinary input acquires its position when the inbox commit succeeds, independently of the Gateway acknowledgement. Each queued command captures the last immediate inbox sequence for its Agent. Only adjacent waiting inbox wakeups of the same kind can merge. A wakeup reads through its captured sequence even if more mail arrives before execution. For example, if A runs while B, Stop and C arrive in order, B can finish before Stop. C stays queued until Start. The same limit applies when a scheduled check reviews incoming owner instructions before publishing.
-- Control inputs can reach an active Agent while a model runs. Completion must match the active token. Cancellation captures the turn at admission and matches its room and thread after validation. If the request is still being prepared, accepting its cancellation consumes both inbox messages atomically. A delayed cancel cannot interrupt a later turn. Typing clears before publication or the next turn.
-- Codex multiplexes independent native threads. Each request belongs to a specific process connection. The adapter discards responses from a retired connection, buffers early notifications until the turn ID is known and revokes per-turn capabilities on completion or cancellation. Only a current owner turn can authorize mutations. Scheduled turns have no application tools.
-- One clock checks due wakes every second. A task has at most one current wake or running lease. Paused Agents retain deadlines. A late fixed reminder is marked delayed after a minute. Daily tasks skip missed bursts. Timing and progress stay in [`ScheduleStore`](server/schedules.ts), independent of conversation history.
+- Control inputs can reach an active Agent while a model runs. Completion must match the active token. Cancellation captures the turn at admission and matches its room and thread after validation. The original input is already claimed when a turn becomes active. The Agent commits the cancellation receipt before interrupting it. A delayed cancel cannot interrupt a later turn. Typing clears before publication or the next turn.
+- Codex multiplexes independent native threads. Each request belongs to a specific process connection. The adapter discards responses from a retired connection, buffers early notifications until the turn ID is known and revokes per-turn capabilities on completion or cancellation. Only a current owner turn can authorize mutations. Task wakes cannot manage tasks. An authorized private wake can use the same two read-only Gmail tools as the owner.
+- One clock checks due wakes every second. A task has at most one current wake or running lease. Paused Agents retain deadlines. A late wake runs once. The goal, bounded progress and next deadline stay in [`ScheduleStore`](server/schedules.ts) across restarts and conversation compaction.
 - A claim checks the captured route, wake sequence, version and occurrence, then consumes the wake while recording a fresh run ID and stable transaction ID. A stale result cannot update a new lease. [Task result validation](server/task-execution.ts) checks progress, notification, completion evidence and continuation bounds. A valid result, its optional outbox row, and the next wake commit together.
-- One delivery loop per account processes outbox order. It retries on activation, fresh work and a shared 15-second sweep. A failed head delivery can delay later messages for that account. Fixed messages bypass model execution but still require a connected Matrix account, room validation and this delivery loop.
+- One delivery loop per account processes outbox order. It retries on activation, fresh work and a shared 15-second sweep. A failed head delivery can delay later messages for that account.
 
-## Native work within one owner request
+## How an Agent chooses its next wake
 
-The [Codex adapter](server/codex-actor.ts) keeps a single Agent execution slot and process lease while Codex runs an explicit goal. An active goal can span multiple native turns. A continuation must match the original thread and `rootTurnId`. Intermediate messages stay private. The ten-minute request timeout and image limits cover the entire chain. Sleep consumes the same time allowance. The Task actor still owns future deadlines.
+An owner delegates a goal in Matrix. Codex can do ordinary work in the same request. For work that needs a separate wake, Codex calls `task_create` with self-contained instructions, including any timing or notification constraints. It can choose a delay in seconds, an absolute time with a UTC offset, or the next available turn by omitting both. The shared clock never calls a model to decide which tasks are due.
 
-Helpers inherit the [conversation workspace](server/codex-workspace.ts). Codex can start a helper after its parent finishes, delegate again or wake an existing helper. Track those thread and turn IDs and interrupt and unload remaining descendants before releasing the slot. A failed interrupt keeps the slot occupied until confirmation or explicit recovery. The loopback bridge checks Codex's native thread and turn metadata before reusing any tool result. Only the initial owner turn can use application tools or return an input image.
+The wake enters the same Agent slot as a conversation turn. Codex receives the saved goal, the original deadline, the current clock, the timezone, progress and any completion criteria. Only `continue` can propose a `next_check`, either a relative delay measured from the commit or a future timestamp. A zero delay is eligible on the next clock poll. A separate optional message lets the Agent continue silently or send a result while working. `done` ends the task, `ask` pauses with a question and `blocked` pauses for review. The Agent cannot change its authorization, rewrite the goal or create work for a different task.
 
-Each conversation has a single workspace root next to its private thread mapping. Verify the stored thread's working directory before recovery and check the effective root and permission profile on start, resume and fork. Codex can restart an active goal on resume. Retire unfinished goals first to prevent uncertain work from running under a fresh owner message. Preserve native history and completed goals. Scheduled checks have no workspace permissions or native continuation tools.
+## One turn per message or wake
+
+Owner messages and task wakes enter the same [Agent execution path](server/agent-actor.ts). Each model request submits one `turn/start`. The [Codex adapter](server/codex-actor.ts) accepts results for that thread and turn. The turn can include many tool calls. It holds one execution slot and a process lease for up to ten minutes, including any native helpers. The shared process and thread feature overrides disable Goals and Sleep. Codex can read the clock. Only a saved task can schedule another wake.
+
+Each wake holds one occurrence lease and produces one validated result. A decision to continue commits progress and one new wake. Even an immediate wake gets a fresh occurrence, transaction ID and turn. Between wakes the Agent can handle other work. Search evidence belongs to the current turn. Invalid results pause the task.
+
+Persistent threads use Codex defaults for Multi Agent. When available, helpers inherit the request’s [workspace permissions](server/codex-workspace.ts). Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
+
+The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
+
+Each conversation has a single workspace root next to its private thread mapping. Verify the stored thread’s working directory before recovery and check the effective root and permission profile on start, resume and fork. Wakes have no workspace access or image delivery.
 
 ## State ownership
 
@@ -65,13 +75,23 @@ The Agent handles creation, configuration and runtime status. It commits a rejec
 
 A model completion can commit a reply during an outage without changing connectivity. Reconnection restores the underlying runtime and delivery diagnostics. Draining the outbox clears only the delivery error. No transition infers the source of an error from its text. If the Gateway exits during startup, the Agent checks whether initialization is still needed when it handles the recovery wake. A late start acknowledgement cannot replace a more recent sync failure.
 
-Task owns schedule changes and answers lease and delivery eligibility queries. Gmail sends scoped disconnect and reconnection commands. An identity change retires tasks, the grant and pending mail in one transaction. These local commands run synchronously inside the caller's transaction, so a failed update also rolls back the related wake and grant changes. Network calls stay outside the transaction.
+Task owns schedule changes and answers lease and delivery eligibility queries. Gmail sends scoped grant changes when access is disconnected or restored. An identity change retires tasks, the grant and pending mail in one transaction. These local commands run synchronously inside the caller's transaction, so a failed update also rolls back the related wake and grant changes. Network calls stay outside the transaction.
 
 ## Identity and delivery
 
 The Rust SDK verifies decryption, owner identity, active membership including invitations, invite-only rules, encryption and direct-message evidence. Node checks the captured Agent ID, homeserver, Agent Matrix ID, owner and room. The original thread root and reply target travel in the payload. Scheduled deliveries use the original owner event, even after an edit from another thread. A new thread can use its root as untrusted background. Codex owns persistence and compaction of separate native conversations.
 
-Before inference and every send, revalidate routing and membership. Repeat validation after parsing documents. Check task version and cancellation before and after asynchronous delivery validation. The Gateway checks membership again and validates encrypted file sends after upload. A per-connection ID on [Gateway IPC](gateway/PROTOCOL.md) prevents retired client events and delayed commands from crossing a stop and restart.
+Before inference and every send, revalidate routing and membership. Check task version and cancellation before and after asynchronous delivery validation. The Gateway checks membership again and validates encrypted file sends after upload. A per-connection ID on [Gateway IPC](gateway/PROTOCOL.md) prevents retired client events and delayed commands from crossing a stop and restart.
+
+The Gateway decrypts verified messages and downloads encrypted images and audio. They share one `media` field in the durable inbox. The [Codex adapter](server/codex-actor.ts) checks the selected model's `inputModalities` before opening a turn and supplies the original bytes inline using native [turn input types](server/generated/codex/v2/UserInput.ts). The same catalog drives the Voice label in Settings. An incompatible model produces a notice without a turn, a model switch or a change to Agent health.
+
+For `m.audio` the Gateway records the SDK’s `org.matrix.msc3245.voice` marker as `media.voice`. The Agent treats marked audio from the verified owner like typed text for task changes and authorized Gmail reads. Unmarked audio, including older queued messages, and images remain attachments even with a caption. The host performs no transcription or transcoding. Gmail confirmation codes and immediate reply cancellation require plain text.
+
+On resume and fork, `excludeTurns` keeps old media out of the RPC response. Resume also requests the latest turn's metadata without its items so the Agent can interrupt an unfinished turn. Codex retains the conversation and its audio across restarts.
+
+For a Matrix `m.file` event, the Gateway sends the route and a rejection marker without the caption, filename or file bytes. The Agent commits one receipt and a notice for the source conversation. No turn starts. Documents left in the Gateway spool or queued in SQLite by earlier releases receive the same notice. Their captions never become standalone instructions.
+
+The runtime returns final text and an optional ordered list of attachments. Native image generation supplies validated output images. Input images never enter that list automatically. The [reply adapter](server/reply.ts) validates attachments and prepares Matrix image or file payloads. The Agent commits them with the original thread and event, preserving the delivery format of already queued messages.
 
 Changing accounts or homeservers invalidates old work, cancels old tasks, and records a `matrix_resets` marker in the same transaction as the identity change. The next client can start only after archiving the previous device directory and clearing that marker. During a server change Node keeps admitting events, pauses new model work and waits up to 30 seconds for active work to drain. It then requests Codex deactivation and allows another bounded wait. A timeout leaves the server setting unchanged.
 
@@ -79,20 +99,21 @@ Changing accounts or homeservers invalidates old work, cancels old tasks, and re
 
 [Gmail authorization](server/gmail.ts) belongs to a Person. The panel starts a ten-minute, browser-bound OAuth exchange with state and PKCE. A successful offline refresh and profile read produce a one-time confirmation for that browser. The Matrix actor admits only a digest of the code. After authoritative DM validation the Agent consumes that event, writes the encrypted grant and queues confirmation in one transaction. Unconfirmed exchanges expire on restart. Tokens stay inside Node. There is no public mail-reading API.
 
-The grant binds the Person, Agent, both Matrix IDs, homeserver and room. A new grant has a fresh binding ID. Owner text turns in that scope get two read-only tools. Lookup results are untrusted and prevent subsequent task mutations on the same turn. Every request uses Google’s fixed `users/me` resource. Lifecycle isolation removes old grants. Disconnect cancels just the related tasks. Both ordinary mail replies and scheduled summaries carry the binding ID in the private outbox for revalidation before delivery.
+The grant binds the Person, Agent, both Matrix IDs, homeserver and room. A new grant has a fresh binding ID. Owner text and Matrix voice messages in that scope can call [`gmail_search` and `gmail_read`](server/gmail-messages.ts). Both use Google’s fixed `users/me` resource. Results are untrusted and prevent subsequent task changes on the same owner turn.
 
-Mail checks use the existing Task wake, lease and Agent slot. The optional `schedules.gmail` column contains the binding ID, filter and checkpoint. This keeps the original `source` constraint intact. `interval_minutes` selects a fixed cadence and skips missed ticks. [Gmail lookup](server/gmail-messages.ts) pages through the bounded window before submitting any summaries. A successful empty check bypasses Codex. Nonempty batches use a fresh ephemeral thread without history, web search, image generation or application tools. The validated result, latest successful check time, IDs for the overlap, next wake and optional outbox item commit together. A partial or failed lookup leaves the previous checkpoint intact.
+A private task captures the grant available when the owner delegates the work. Each wake uses the original conversation and the usual task result. Codex decides whether to use either tool. Empty searches return to the model like any other result. Only Codex chooses the next wake. The host stores no search cursor and applies no time window to a query.
 
-An invalid refresh grant disables access and removes the local credential. Reconnection checks the encrypted mailbox address, original Matrix identity and room before issuing a new binding. It preserves task checkpoints, increments task versions, retires old wakes and leaves the tasks paused for explicit resumption.
+The Agent checks the current lease and room around every call. The first use records the task’s dependency on that grant before the lookup. Task listings omit private progress and questions. Ordinary mail replies and results from tasks that used the grant carry its binding ID in the outbox. Delivery checks that binding again. Disconnect cancels only dependent tasks. Other tasks cannot inherit access to a replacement mailbox.
+
+An invalid refresh grant disables access and removes the local credential. Reconnection verifies the encrypted mailbox address, original Matrix identity and room before issuing a new binding. It pauses dependent tasks for explicit resumption and invalidates their old leases and deliveries.
 
 ## Recovery
 
 | Interruption point | Action after recovery |
 | --- | --- |
 | Before inbox commit | Rust retains the event in its private spool. Node acknowledges only after commit. A lost acknowledgement can cause a harmless duplicate. |
-| Before an owner claim, including document parsing | The original event remains queued. Validate it again on activation or reconnection. |
+| Before an owner claim | The original event remains queued. Validate it again on activation or reconnection. |
 | After an owner claim, before the result commits | Mark the running request interrupted and ask for a fresh message. Never replay an uncertain model submission. |
-| During a fixed reminder claim | Re-arm the same occurrence with the original transaction ID. A retry obtains a new lease. |
 | Before a scheduled model claim | A failed membership read leaves the same wake pending. A confirmed policy denial pauses the task. |
 | During a scheduled model check | Pause as `needs_attention` without repeating the check. |
 | After result commit, before Matrix acknowledgement | Retry only the recorded payload with the same transaction ID after revalidation. Discard an obsolete route or task version. |
@@ -105,6 +126,6 @@ Only SQLite changes are atomic. There is no exactly-once guarantee for external 
 
 ## Upgrade and operation
 
-Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades versions 0 and 1 to version 2 in one transaction. Only version 0 needs a mailbox backfill. Version 2 adds encrypted Gmail connections and nullable mail and interval fields to tasks. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Pending tasks keep their original deadlines and progress. The migration leaves credential files, Matrix device and crypto stores, native history, thread mappings and legacy Pi files in place. A failed migration rolls back. For a downgrade restore the matching pre-upgrade backup.
+Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades versions 0 through 3 to version 4 in one transaction. Only version 0 needs a mailbox backfill. Version 2 adds encrypted Gmail connections and nullable mail and interval fields to tasks. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Version 3 pauses outstanding fixed reminders and removes their wakes. The owner can list and cancel them. Literal text cannot become executable instructions. Committed deliveries remain eligible for retry. Version 4 converts saved Gmail checks to private tasks. It retains the grant for authorization and includes the filter and previous check time in the task’s progress. Old overlap IDs and empty-result delays no longer drive execution. Existing Agent tasks keep their deadlines, progress and prior timing preferences. The Agent decides whether to schedule another wake. The migration leaves credential files, Matrix device and crypto stores, native history, thread mappings and legacy Pi files in place. A failed migration rolls back. For a downgrade restore the matching pre-upgrade backup.
 
 See [installation and backup instructions](README.md#data-and-backups), [contributor constraints](AGENTS.md) and [verification records](VALIDATION.md).

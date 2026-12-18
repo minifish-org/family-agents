@@ -11,18 +11,13 @@ export interface RuntimeAgent {
   initialContext?: string;
   instructions?: string;
   /** Present only for a scheduled model check. */
-  taskSource?: "web" | "owner" | "gmail";
+  taskSource?: "web" | "owner";
   tools?: RuntimeTools;
 }
 export interface RuntimeToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
-}
-export interface RuntimeFile {
-  data: string;
-  mimeType: string;
-  name: string;
 }
 export interface RuntimeToolResult {
   text: string;
@@ -36,24 +31,24 @@ export interface RuntimeTools {
   definitions: RuntimeToolDefinition[];
   execute(name: string, args: unknown, context: { callId: string; signal: AbortSignal }): Promise<RuntimeToolResult>;
 }
-export interface RuntimeImage {
-  type?: "image";
+export interface RuntimeAttachment {
   data: string;
   mimeType: string;
-  name?: string;
+  name: string;
 }
+export type MediaInput = Pick<RuntimeAttachment, "data" | "mimeType">;
 export interface RuntimeReply {
   text: string;
-  images: RuntimeImage[];
-  files?: RuntimeFile[];
+  attachments?: RuntimeAttachment[];
   usedWebSearch?: boolean;
-  /** Direct source URLs reported by the current turn's completed native searches. */
+  /** Direct source URLs from completed native searches in the current turn. */
   webSources?: string[];
 }
 export interface RuntimeModel {
   id: string;
   name: string;
   thinking_levels: readonly string[];
+  input_modalities: readonly string[];
   available: boolean;
 }
 export interface AgentRuntime {
@@ -65,7 +60,7 @@ export interface AgentRuntime {
     thinking_levels: readonly string[];
   }>;
   initializeAgent(agent: RuntimeAgent, defaults: RuntimeDefaults): Promise<void>;
-  run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, images?: RuntimeImage[]): Promise<RuntimeReply>;
+  run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, media?: MediaInput[]): Promise<RuntimeReply>;
   stopAgent(id: string): Promise<void>;
   /** Release active sessions/processes while preserving credentials and conversation data. */
   deactivate(): Promise<void>;

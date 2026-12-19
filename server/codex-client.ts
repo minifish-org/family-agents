@@ -3,8 +3,22 @@ import { EventEmitter } from "node:events";
 import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AppError } from "./validation.js";
+import { agentFilesystem, agentPath, agentSandbox } from "./codex-sandbox.js";
 import type { InitializeParams } from "./generated/codex/InitializeParams.js";
 import type { InitializeResponse } from "./generated/codex/InitializeResponse.js";
+import type { ChatgptAuthTokensRefreshParams } from "./generated/codex/v2/ChatgptAuthTokensRefreshParams.js";
+import type { ChatgptAuthTokensRefreshResponse } from "./generated/codex/v2/ChatgptAuthTokensRefreshResponse.js";
+
+export type RefreshTokens = (params: ChatgptAuthTokensRefreshParams) => Promise<ChatgptAuthTokensRefreshResponse>;
+
+export interface CodexConnection extends EventEmitter {
+  readonly homeDir: string;
+  refreshTokens?: RefreshTokens;
+  start(): Promise<void>;
+  request<T = unknown>(method: string, params?: unknown): Promise<T>;
+  setAccessToken(accessToken?: string): Promise<void>;
+  close(): Promise<void>;
+}
 
 type Pending = {
   resolve(value: unknown): void;
@@ -14,6 +28,8 @@ type Pending = {
 };
 type Options = {
   binary?: string;
+  /** Only the login and discovery process omits the Agent ID. */
+  agentId?: string;
   /** Override arguments for a test process; production uses the fixed safety configuration. */
   args?: string[];
   requestTimeoutMs?: number;
@@ -38,20 +54,44 @@ export function privateDirectory(parent: string, ...parts: string[]) {
   }
 }
 
+export function agentDirectory(dataDir: string, id: string) {
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]+$/.test(id)) throw new AppError(400, "Invalid Agent ID.");
+  return privateDirectory(dataDir, "codex", "agents", id);
+}
+
+/** Recheck on every use, including when the process is already running. */
+export function agentHome(dataDir: string, id: string) {
+  const root = agentDirectory(dataDir, id);
+  const home = privateDirectory(root, "home");
+  const unsafe = () => new AppError(503, "The private Agent home is unsafe. Check its native files and remove links or credentials.");
+  if (lstatSync(join(home, "auth.json"), { throwIfNoEntry: false })) throw unsafe();
+  for (const name of ["sessions", "memories", "memories_v2"]) {
+    if (!lstatSync(join(home, name), { throwIfNoEntry: false })) continue;
+    const dir = privateDirectory(home, name);
+    if (name === "sessions") continue;
+    for (const file of ["memory_summary.md", "MEMORY.md"]) {
+      const info = lstatSync(join(dir, file), { throwIfNoEntry: false });
+      if (info && (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid()))) throw unsafe();
+    }
+  }
+  return home;
+}
+
 // A thread override replaces the features table. Reuse the safety settings
 // for scheduled checks. Only the application task clock can start a follow-up.
 export const codexFeatures = {
-  shell_tool: false, shell_snapshot: false, view_image: false, browser_use: false, browser_use_external: false,
+  shell_tool: true, shell_snapshot: false, view_image: false, browser_use: false, browser_use_external: false,
   computer_use: false, apps: false, plugins: false, remote_plugin: false,
-  hooks: false, code_mode: false, memories: false, goals: false, sleep_tool: false, skill_mcp_dependency_install: false,
+  hooks: false, code_mode: false, memories: true, goals: false, sleep_tool: false, skill_mcp_dependency_install: false,
   workspace_dependencies: false, skip_host_skill_discovery: true,
   // Responses Lite invokes native tools through the isolated Code Mode host.
   code_mode_host: true,
 };
 
-/** One restartable stdio app-server connection, shared by all Codex Agent threads. */
-export class CodexClient extends EventEmitter {
+/** One isolated, restartable stdio connection to Codex. */
+export class CodexClient extends EventEmitter implements CodexConnection {
   readonly homeDir: string;
+  refreshTokens?: RefreshTokens;
   private readonly isolatedHome: string;
   private child?: ChildProcessWithoutNullStreams;
   private starting?: Promise<void>;
@@ -64,7 +104,7 @@ export class CodexClient extends EventEmitter {
 
   constructor(dataDir: string, private readonly options: Options = {}) {
     super();
-    const root = privateDirectory(dataDir, "codex");
+    const root = options.agentId === undefined ? privateDirectory(dataDir, "codex") : agentDirectory(dataDir, options.agentId);
     this.homeDir = privateDirectory(root, "home");
     this.isolatedHome = privateDirectory(root, "host-home");
   }
@@ -91,20 +131,27 @@ export class CodexClient extends EventEmitter {
   }
 
   private arguments() {
+    const agent = this.options.agentId !== undefined;
+    const features = agent ? codexFeatures : { ...codexFeatures, memories: false, shell_tool: false };
     return [
       "app-server", "--listen", "stdio://",
       "-c", 'default_permissions="family_agent"',
-      "-c", 'permissions.family_agent.filesystem={":root"="deny"}',
+      "-c", agent ? agentFilesystem : 'permissions.family_agent.filesystem={":root"="deny"}',
       "-c", "permissions.family_agent.network.enabled=false",
       "-c", 'approval_policy="on-request"',
       "-c", 'web_search="live"',
-      ...Object.entries(codexFeatures).flatMap(([name, enabled]) => ["-c", `features.${name}=${enabled}`]),
+      ...Object.entries(features).flatMap(([name, enabled]) => ["-c", `features.${name}=${enabled}`]),
+      "-c", `memories.generate_memories=${agent}`,
+      "-c", `memories.use_memories=${agent}`,
+      "-c", `memories.dedicated_tools=${agent}`,
       // Native image generation remains subject to the SDK's account/model gates.
       // The new ChatGPT plan flow does not authorize that native endpoint.
       "-c", `features.image_generation=${!this.accessToken}`,
       "-c", "project_doc_max_bytes=0",
-      "-c", 'cli_auth_credentials_store="file"',
+      "-c", agent ? 'cli_auth_credentials_store="ephemeral"' : 'cli_auth_credentials_store="file"',
       "-c", 'shell_environment_policy.inherit="none"',
+      "-c", "allow_login_shell=false",
+      ...(agent ? ["-c", `shell_environment_policy.set={PATH="${agentPath}"}`] : []),
       // Saved threads retain their provider. Keep its public definition available
       // so native resume can report a provider mismatch and fork the saved history.
       // The credential environment variable is supplied only while SIWC is selected.
@@ -127,7 +174,20 @@ export class CodexClient extends EventEmitter {
     env.HOME = this.isolatedHome;
     env.CODEX_HOME = this.homeDir;
     if (this.accessToken) env.FAMILY_CODEX_SIWC_TOKEN = this.accessToken;
-    const child = spawn(this.options.binary ?? process.env.CODEX_BIN ?? "codex", this.options.args ?? this.arguments(), {
+    const binary = this.options.binary ?? process.env.CODEX_BIN ?? "codex";
+    const args = this.options.args ?? this.arguments();
+    const agent = this.options.agentId !== undefined;
+    if (agent) {
+      // A worker may restart after its original directory checks.
+      privateDirectory(this.homeDir);
+      privateDirectory(this.isolatedHome, "threads");
+      env.PATH = agentPath;
+      env.TMPDIR = "/tmp";
+      delete env.TEMP;
+      delete env.TMP;
+    }
+    const launch = agent ? agentSandbox(binary, this.homeDir, this.isolatedHome, args) : { binary, args };
+    const child = spawn(launch.binary, launch.args, {
       cwd: this.isolatedHome,
       env,
       stdio: ["pipe", "pipe", "pipe"],
@@ -167,7 +227,9 @@ export class CodexClient extends EventEmitter {
         ? "Codex is not installed. Install the Codex CLI or set CODEX_BIN."
         : "Codex App Server could not start."));
     });
-    child.once("exit", () => this.fail(child, new Error("Codex App Server disconnected. Send a new message to reconnect; the interrupted turn will not be replayed.")));
+    child.once("exit", () => this.fail(child, new Error(agent && !this.initialized
+      ? "The Codex Agent sandbox could not start. Check the Codex distribution and Linux user namespace permissions."
+      : "Codex App Server disconnected. Send a new message to reconnect. The interrupted turn will not be replayed.")));
     const params: InitializeParams = {
       clientInfo: { name: "family_agents", title: "Family Agents", version: "2.0.0" },
       // The pinned protocol gates environment selection, named permissions and turn context on this flag.
@@ -246,6 +308,17 @@ export class CodexClient extends EventEmitter {
 
   private serverRequest(child: ChildProcessWithoutNullStreams, message: Record<string, any>) {
     const { id, method, params } = message;
+    if (method === "account/chatgptAuthTokens/refresh" && this.refreshTokens) {
+      const refresh = this.refreshTokens;
+      const reply = (value: object) => {
+        if (this.child === child && this.refreshTokens === refresh) this.write(child, { id, ...value });
+      };
+      void refresh(params).then(
+        (result) => reply({ result }),
+        () => reply({ error: { code: -32603, message: "Native Codex authentication could not be renewed." } }),
+      );
+      return;
+    }
     let result: unknown;
     if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval")
       result = { decision: "decline" };

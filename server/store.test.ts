@@ -102,3 +102,27 @@ test("fresh and upgraded settings use Codex and preserve old defaults without ap
     } finally { store.close(); rmSync(dir, {recursive: true, force: true}); }
   }
 });
+
+test("thread mappings share the Agent lifecycle transaction and cannot outlive their owner", () => {
+  const dir = mkdtempSync(join(tmpdir(), "family-mappings-"));
+  const store = new Store(dir);
+  const main = { id: "a" }, topic = { id: "a", conversationId: "1".repeat(64) };
+  try {
+    const owner = store.addPerson("@owner:test", "Owner");
+    store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name) VALUES('a',?,'@bot:test','Bot')").run(owner.id);
+    store.codex.saveThread(main, "main", true);
+    store.codex.saveThread(topic, "topic", true);
+    assert.throws(() => store.transaction(() => {
+      store.db.exec("DELETE FROM agents WHERE id='a'");
+      assert.equal(store.codex.thread(main), undefined);
+      assert.equal(store.codex.thread(topic), undefined);
+      throw new Error("rollback");
+    }), /rollback/);
+    assert.equal(store.codex.thread(main)?.threadId, "main");
+    assert.equal(store.codex.thread(topic)?.threadId, "topic");
+    store.db.exec("DELETE FROM agents WHERE id='a'");
+    assert.equal(store.codex.thread(main), undefined);
+    assert.equal(store.codex.thread(topic), undefined);
+    assert.throws(() => store.codex.saveThread(main, "late", true), /FOREIGN KEY/);
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});

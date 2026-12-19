@@ -9,7 +9,21 @@ services:
     stop_grace_period: 35s
     read_only: true
     cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    security_opt:
+      - no-new-privileges=true
+      - seccomp=./agent-seccomp.json
+      - apparmor=family-agents
+      # The enforced profile protects system paths while allowing private procfs mounts.
+      - systempaths=unconfined
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        grep -Fxq 'family-agents (enforce)' /proc/self/attr/current || {
+          echo 'The family-agents AppArmor profile must be enforced.' >&2
+          exit 1
+        }
+        exec node dist/server/index.js
     tmpfs:
       - /tmp:rw,nosuid,nodev,size=512m,mode=1777
     ports:

@@ -221,15 +221,30 @@ function AgentEditor({
   const [displayName, setDisplayName] = useState(
     initialAgent?.display_name ?? "",
   );
-  const [instructions, setInstructions] = useState(
-    initialAgent?.instructions ?? "",
-  );
+  const [draft, setDraft] = useState<{ base: string; value: string }>();
+  const saved = agent?.instructions ?? "";
+  const instructions = draft?.value ?? saved;
+  const review = draft && draft.base !== saved && draft.value !== saved;
   const [avatar, setAvatar] = useState<Avatar | null>();
   const [preview, setPreview] = useState(initialAgent?.avatar ?? "");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [conflict, setConflict] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  function loadVersion(current: Agent) {
+    setAgent(current);
+    setDraft((edit) => edit?.value === current.instructions ? undefined : edit);
+    setConflict(false);
+  }
+  // A Matrix preference can change while the editor is open. Keep local edits separate.
+  useEffect(() => {
+    if (!busy && agent && initialAgent && initialAgent.version > agent.version &&
+        initialAgent.instructions !== agent.instructions && initialAgent.matrix_id === agent.matrix_id &&
+        initialAgent.display_name === agent.display_name && initialAgent.avatar === agent.avatar) {
+      loadVersion(initialAgent);
+      if (conflict) setError("");
+    }
+  }, [agent, initialAgent, busy, conflict]);
   function failed(error: unknown) {
     setError(errorText(error));
     setConflict(error instanceof ApiError && error.status === 409);
@@ -264,6 +279,7 @@ function AgentEditor({
   }
   async function submit(event: React.FormEvent) {
     event.preventDefault();
+    if (review) return;
     setBusy("save");
     setError("");
     setConflict(false);
@@ -313,16 +329,15 @@ function AgentEditor({
     if (!agent) return;
     setBusy("reload");
     try {
-      const agents = await api<Agent[]>(
-        `/agents?person_id=${encodeURIComponent(personId)}`,
-      );
-      const current = agents.find((item) => item.id === agent.id);
-      if (!current) {
-        setError("This Agent was deleted in another browser.");
+      const current = await api<Agent>(`/agents/${agent.id}`);
+      if (current.matrix_id !== agent.matrix_id) {
+        setError("The Matrix account changed. Close this window and reopen the Agent.");
+        setConflict(false);
         return;
       }
-      setAgent(current);
-      setConflict(false);
+      if (displayName === agent.display_name) setDisplayName(current.display_name);
+      if (avatar === undefined) setPreview(current.avatar ?? "");
+      loadVersion(current);
       setError("Latest version loaded. Review your edits before saving.");
     } catch (error) {
       failed(error);
@@ -456,11 +471,26 @@ function AgentEditor({
           Instructions <span className="optional">optional</span>
           <textarea
             rows={5}
+            maxLength={65536}
             value={instructions}
-            onChange={(event) => setInstructions(event.target.value)}
+            onChange={({ target: { value } }) => setDraft(value === saved ? undefined : { base: draft?.base ?? saved, value })}
             placeholder="You are a helpful assistant…"
           />
         </label>
+        <p className="hint">Applies to all conversations and task checks from the next turn. This Agent also has its own Codex memory across conversations. Keep private details out of this shared panel.</p>
+        {review && (
+          <Alert>
+            Instructions changed while you were editing. Your draft is above.
+            <label>
+              Latest saved instructions
+              <textarea rows={3} readOnly value={saved} placeholder="No instructions" />
+            </label>
+            <div className="actions">
+              <button type="button" className="secondary small" onClick={() => setDraft(undefined)}>Use latest</button>
+              <button type="button" className="secondary small" onClick={() => setDraft({ base: saved, value: instructions })}>Keep my draft</button>
+            </div>
+          </Alert>
+        )}
         {error && (
           <Alert>
             {error}
@@ -485,7 +515,7 @@ function AgentEditor({
           >
             Cancel
           </button>
-          <button disabled={!!busy}>
+          <button disabled={!!busy || !!review}>
             {busy === "save"
               ? "Saving…"
               : agent
@@ -1339,7 +1369,7 @@ function App() {
       )}
       {editor && (
         <AgentEditor
-          agent={editor === "new" ? null : editor}
+          agent={editor === "new" ? null : agents.find((agent) => agent.id === editor.id) ?? editor}
           personId={personId}
           onClose={() => setEditor(null)}
           onChanged={() => void loadAgents()}

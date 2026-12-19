@@ -169,7 +169,7 @@ test("multiple tasks created in one thread return there after restart", async ()
     await f.family.pollScheduled();
     assert.equal(f.runtime.runs.length, 1);
     assert.equal(f.runtime.runs[0].agent.conversationId, conversationId);
-    assert.equal(JSON.parse(f.runtime.runs[0].text.split("\n")[1]).tasks.length, 2);
+    assert.equal(JSON.parse(f.runtime.runs[0].text).tasks.length, 2);
     const sent = f.gateway.sent();
     assert.equal(sent.length, 2);
     assert.notEqual(sent[0].args.txn_id, sent[1].args.txn_id);
@@ -192,7 +192,7 @@ test("stopped Agents leave due work pending and process one wake after downtime"
     assert.equal(f.gateway.sent().length, 1);
     assert.match(f.gateway.sent()[0].args.text, /Verified news/);
     assert.equal(f.runtime.runs.length, 1);
-    const context = JSON.parse(f.runtime.runs[0].text.split("\n")[1]);
+    const context = JSON.parse(f.runtime.runs[0].text);
     assert.equal(Date.parse(context.tasks[0].scheduled_for), schedule.next_run);
     assert.equal(Date.parse(context.now), f.now.value);
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "done");
@@ -250,7 +250,7 @@ test("a web wake uses the captured owner context and has no task tools", async (
     f.now.value += 60_000;
     f.runtime.onRun = async (agent, text) => {
       assert.match(text, /Singapore weather/);
-      assert.match(text, /native web tools as needed/);
+      assert.deepEqual(Object.keys(JSON.parse(text)), ["now", "tasks"]);
       assert.equal(agent.taskSource, "web");
       assert.equal(agent.tools, undefined);
       return taskReply(text, { status: "done", message: "Verified current news https://example.org/today" });
@@ -386,14 +386,232 @@ const release = {
 } as const;
 const releaseUrl = "https://example.org/releases";
 function taskReply(text: string, result: Record<string, unknown>): RuntimeReply {
-  const tasks = JSON.parse(text.split("\n")[1]).tasks.map(({ id }: { id: string }) =>
+  const tasks = JSON.parse(text).tasks.map(({ id }: { id: string }) =>
     ({ id, progress: null, message: null, next_check: null, ...result }));
   return { text: JSON.stringify({ tasks }) };
 }
 
-test("a threaded follow-up continues silently across two restarts and keeps the original task and conversation", async () => {
+test("Agent instructions move between main, threads and wakes without restarting Matrix or changing history", async () => {
+  const f = fixture();
+  try {
+    const edit = (instructions: string, version = f.store.agent("a").version) => f.family.edit("a", {
+      matrix_id: f.scope.agent_matrix_id, display_name: "Assistant", instructions, version,
+    });
+    const original = "Prefer short answers.";
+    await edit(original);
+    const task = f.check();
+    const preference = "Use metric units.";
+    const message = ownerMessage(f, 1, "From now on, " + preference, "$plans");
+    f.runtime.onRun = async (agent) => {
+      const receipt = await taskTool(agent, "instructions_update", { action: "save", instruction: preference });
+      assert.deepEqual(receipt, { staged: true, action: "save" });
+      assert.equal(f.store.agent("a").instructions, original);
+      await assert.rejects(taskTool(agent, "instructions_update", { action: "save", instruction: preference }), /already staged/);
+      return { text: "Saved " + preference };
+    };
+    await f.family.matrix.receive(message);
+    await f.family.matrix.receive(message);
+    assert.equal(f.runtime.runs.length, 1);
+    assert.equal(f.runtime.runs[0].agent.instructions, original);
+    const combined = original + "\n" + preference;
+    assert.equal(f.family.public(f.store.agent("a")).instructions, combined);
+    assert.equal(f.store.agent("a").version, 3);
+    assert.equal(f.gateway.sent()[0].args.thread_root_id, "$plans");
+    await assert.rejects(edit("Outdated draft", 2), { status: 409 });
+    await assert.rejects(taskTool(f.runtime.runs[0].agent, "instructions_update", { action: "save", instruction: preference }), /no longer active/);
+    f.runtime.onRun = undefined;
+    f.now.value = task.next_run;
+    await f.family.pollScheduled();
+    assert.equal(f.runtime.runs.at(-1)!.agent.instructions, combined);
+    assert.equal(f.runtime.runs.at(-1)!.agent.tools, undefined);
+    const change = async (index: number, previous: string, instruction: string) => {
+      f.runtime.onRun = async (agent) => {
+        await taskTool(agent, "instructions_update", { action: "save", previous, instruction });
+        return { text: "Changed that preference." };
+      };
+      await f.family.matrix.receive(ownerMessage(f, index, instruction ? "Replace " + previous + " with " + instruction : "Remove " + previous));
+    };
+    await change(2, preference, "Use SI units.");
+    assert.equal(f.runtime.runs.at(-1)!.agent.instructions, combined);
+    assert.equal(f.store.agent("a").instructions, original + "\nUse SI units.");
+    await change(3, "Use SI units.", "");
+    assert.equal(f.store.agent("a").instructions, original);
+    await edit("");
+    f.runtime.onRun = undefined;
+    await f.family.matrix.receive(ownerMessage(f, 4, "What about now?", "$plans"));
+    const latest = f.runtime.runs.at(-1)!.agent;
+    assert.equal(latest.instructions, "");
+    assert.equal(latest.conversationId, f.runtime.runs[0].agent.conversationId);
+    assert.ok(!f.gateway.calls.some(({ op }) => op === "stop" || op === "start"));
+  } finally { await f.close(); }
+});
+
+test("a queued panel edit applies between turns and leaves the active instructions unchanged", { timeout: 5000 }, async () => {
+  const f = fixture(), started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  try {
+    f.runtime.onRun = async (agent, text) => {
+      if (text === "First") {
+        started.resolve();
+        await finish.promise;
+      }
+      return { text: agent.instructions || "No preferences." };
+    };
+    const first = f.family.matrix.receive(ownerMessage(f, 1, "First"));
+    await started.promise;
+    const edit = f.family.edit("a", {
+      version: 1, matrix_id: f.scope.agent_matrix_id, display_name: "Assistant", instructions: "Current preference.",
+    });
+    const second = f.family.matrix.receive(ownerMessage(f, 2, "Second", "$another"));
+    assert.equal(f.store.agent("a").instructions, "");
+    finish.resolve();
+    await Promise.all([first, edit, second]);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["No preferences.", "Current preference."]);
+    assert.equal(f.store.agent("a").version, 2);
+  } finally { finish.resolve(); await f.close(); }
+});
+
+test("a spoken preference waits for a matching typed approval in the original conversation across restart", async () => {
+  let f = fixture();
+  const instruction = "Put the conclusion first.", confirmation = "Save this preference";
+  try {
+    const proposal = ownerMessage(f, 1, "", "$reports");
+    f.runtime.onRun = async (agent) => {
+      await assert.rejects(taskTool(agent, "instructions_update", { action: "save", instruction }), /confirm in text/);
+      await taskTool(agent, "instructions_update", { action: "propose", instruction, confirmation });
+      return { text: `Apply this to future replies? "${instruction}" Reply "${confirmation}".` };
+    };
+    await f.family.matrix.receive({ ...proposal, media: { mime_type: "audio/ogg", data: "T2dnUw==", voice: true } });
+    assert.equal(f.store.agent("a").instructions, "");
+    assert.equal(f.store.agent("a").version, 1);
+    assert.equal(f.gateway.sent()[0].args.markdown, false);
+    assert.equal(f.gateway.sent()[0].args.instruction_proposal, undefined);
+    await f.close(false);
+    f = fixture(f);
+    f.runtime.onRun = async (agent) => {
+      await assert.rejects(taskTool(agent, "instructions_update", { action: "confirm" }), /No current instruction proposal/);
+      return { text: "Please specify the change." };
+    };
+    await f.family.matrix.receive(ownerMessage(f, 2, confirmation, "$different"));
+    await f.family.matrix.receive({ ...ownerMessage(f, 3, confirmation, "$reports"), room_id: "!second-dm:example.org" });
+    assert.ok(f.gateway.sent().every((call) => call.args.text === "Please specify the change."));
+    f.runtime.onRun = async (agent) => {
+      await assert.rejects(taskTool(agent, "instructions_update", { action: "confirm", instruction: "A different edit" }), /without any changes/);
+      await taskTool(agent, "instructions_update", { action: "confirm" });
+      return { text: "Saved." };
+    };
+    const approved = ownerMessage(f, 4, confirmation, "$reports");
+    await f.family.matrix.receive(approved);
+    await f.family.matrix.receive(approved);
+    assert.equal(f.store.agent("a").instructions, instruction);
+    assert.equal(f.store.agent("a").version, 2);
+    assert.equal(f.gateway.sent().at(-1)!.args.text, "Saved.");
+  } finally { await f.close(); }
+});
+
+test("an unshown, undelivered, superseded or declined suggestion cannot become an Agent instruction", async () => {
+  for (const mode of ["omitted", "queued", "stale", "declined", "intervening"]) {
+    const f = fixture();
+    try {
+      const instruction = "List prices in SGD.", confirmation = "Yes, save it";
+      f.gateway.failSend = mode === "queued";
+      f.runtime.onRun = async (agent) => {
+        await taskTool(agent, "instructions_update", { action: "propose", instruction, confirmation });
+        return { text: mode === "omitted" ? "I have a suggestion." : instruction + " Confirm with " + confirmation };
+      };
+      await f.family.matrix.receive(ownerMessage(f, 1, "The currency was confusing."));
+      if (mode === "stale") await f.family.edit("a", {
+        matrix_id: f.scope.agent_matrix_id, display_name: "Assistant", instructions: "Newer instructions.", version: 1,
+      });
+      if (mode === "intervening") {
+        f.runtime.onRun = undefined;
+        await f.family.matrix.receive(ownerMessage(f, 2, "Another question"));
+      }
+      f.gateway.failSend = false;
+      f.runtime.onRun = async (agent) => {
+        await assert.rejects(taskTool(agent, "instructions_update", { action: "confirm" }),
+          mode === "declined" ? /did not confirm/ : /No current instruction proposal/);
+        return { text: "No change." };
+      };
+      await f.family.matrix.receive(ownerMessage(f, 3, mode === "declined" ? "No" : confirmation));
+      assert.equal(f.store.agent("a").instructions, mode === "stale" ? "Newer instructions." : "", mode);
+      assert.equal(f.gateway.sent().at(-1)!.args.text, "No change.", mode);
+    } finally { await f.close(); }
+  }
+});
+
+test("only current, trusted owner wording can change one visible preference", async () => {
+  const f = fixture();
+  try {
+    const instruction = "Copy from the thread starter.";
+    const save = { action: "save", instruction };
+    f.runtime.onRun = async (agent) => {
+      await assert.rejects(taskTool(agent, "instructions_update", save), /exact words/);
+      await assert.rejects(taskTool(agent, "instructions_update", { ...save, instruction: "A\nB" }), /single line/);
+      await assert.rejects(taskTool(agent, "instructions_update", { ...save, agent_id: "other" }), /unsupported/);
+      agent.tools!.onRetrieval!();
+      await assert.rejects(taskTool(agent, "instructions_update", { ...save, instruction: "Current question" }), /cannot change instructions/);
+      return { text: "No change." };
+    };
+    await f.family.matrix.receive({ ...ownerMessage(f, 1, "Current question", "$parent"), thread_root_body: instruction });
+    f.runtime.onRun = async (agent) => {
+      await assert.rejects(taskTool(agent, "instructions_update", save), /unavailable/);
+      return { text: "No change." };
+    };
+    await f.family.matrix.receive({ ...ownerMessage(f, 2, instruction), media: { mime_type: "image/png", data: "aGVsbG8=" } });
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["No change.", "No change."]);
+    assert.equal(f.store.agent("a").version, 1);
+  } finally { await f.close(); }
+});
+
+test("a staged instruction rolls back on lost access, retrieval, failed inference or failed reply persistence", async () => {
+  for (const fault of ["route", "lookup", "runtime", "outbox"]) {
+    const f = fixture();
+    try {
+      const instruction = "Use the local date.";
+      f.runtime.onRun = async (agent) => {
+        await taskTool(agent, "instructions_update", { action: "save", instruction });
+        if (fault === "route") f.gateway.validRooms.clear();
+        if (fault === "lookup") agent.tools!.onRetrieval!();
+        if (fault === "runtime") throw new Error("Unavailable");
+        if (fault === "outbox") f.store.db.exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON outbox
+          WHEN json_extract(NEW.payload,'$.text')='Saved.' BEGIN SELECT RAISE(ABORT,'test fault'); END`);
+        return { text: "Saved." };
+      };
+      await f.family.matrix.receive(ownerMessage(f, 1, instruction));
+      assert.equal(f.store.agent("a").version, 1, fault);
+      assert.equal(f.store.agent("a").instructions, "", fault);
+      assert.equal(f.store.db.prepare("SELECT state FROM inbox").get()!.state, "failed", fault);
+      assert.ok(!f.gateway.sent().some(({ args }) => args.text === "Saved."), fault);
+    } finally { await f.close(); }
+  }
+});
+
+test("owner cancellation discards an instruction edit even when the model returns a late success", { timeout: 5000 }, async () => {
+  const f = fixture(), staged = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  try {
+    const instruction = "Give times in UTC.";
+    f.runtime.stopAgent = async () => finish.resolve();
+    f.runtime.onRun = async (agent) => {
+      await taskTool(agent, "instructions_update", { action: "save", instruction });
+      staged.resolve();
+      await finish.promise;
+      return { text: "Saved." };
+    };
+    const first = f.family.matrix.receive(ownerMessage(f, 1, instruction, "$times"));
+    await staged.promise;
+    await f.family.matrix.receive(ownerMessage(f, 2, "Cancel", "$times"));
+    await first;
+    assert.equal(f.store.agent("a").version, 1);
+    assert.equal(f.store.agent("a").instructions, "");
+    assert.match(f.gateway.sent().at(-1)!.args.text, /Reply cancelled/);
+  } finally { finish.resolve(); await f.close(); }
+});
+
+test("a threaded task corrects its approach across two restarts without changing the goal or replaying earlier summaries", async () => {
   let f = fixture();
   try {
+    const progress = [null, "The news feed incorrectly labeled a preview as stable. Verify the release page.",
+      "The official release page lists only a preview. Check it again for a stable version."];
     let id = "", conversationId: string | undefined;
     f.runtime.onRun = async (agent) => {
       conversationId = agent.conversationId;
@@ -410,15 +628,16 @@ test("a threaded follow-up continues silently across two restarts and keeps the 
         assert.equal(agent.tools, undefined);
         assert.equal(agent.taskSource, "web");
         assert.equal(agent.conversationId, conversationId);
-        const [context] = JSON.parse(text.split("\n")[1]).tasks;
+        const [context] = JSON.parse(text).tasks;
         assert.equal(context.goal, release.text);
         assert.equal(context.completion_criteria, release.completion_criteria);
-        assert.equal(context.previous_progress, check === 1 ? null : "Preview " + (check - 1));
+        assert.equal(context.previous_progress, progress[check - 1]);
+        if (check === 3) assert.doesNotMatch(text, /news feed/);
         if (check === 3) return taskReply(text, {
           status: "done", progress: "Stable release published " + releaseUrl,
           message: "The [stable release](" + releaseUrl + ") is available.",
         });
-        return taskReply(text, { status: "continue", progress: "Preview " + check, next_check: new Date(next).toISOString() });
+        return taskReply(text, { status: "continue", progress: progress[check], next_check: new Date(next).toISOString() });
       };
       await Promise.all([f.family.pollScheduled(), f.family.pollScheduled()]);
       const updated = f.store.schedules.get(f.scope, id)!;
@@ -437,7 +656,8 @@ test("a threaded follow-up continues silently across two restarts and keeps the 
     const result = f.store.schedules.get(f.scope, id)!;
     assert.equal(result.state, "done");
     assert.equal(result.progress, "Stable release published " + releaseUrl);
-    assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM schedule_runs WHERE schedule_id=? AND state='done'").get(id)!.n, 3);
+    const history = f.store.db.prepare("SELECT decision,observation FROM schedule_runs WHERE schedule_id=? AND state='done' ORDER BY occurrence_at").all(id);
+    assert.deepEqual(history.map((row) => Object.values(row)), [["continue", progress[1]], ["continue", progress[2]], ["done", result.progress]]);
     assert.equal(f.store.schedules.list(f.scope).length, 0);
     f.now.value += 365 * 86400_000;
     await f.family.pollScheduled();
@@ -497,6 +717,8 @@ test("Codex can ask for confirmation when the owner made it part of the task", a
     await f.family.pollScheduled();
     assert.equal(f.gateway.sent().length, 1);
     assert.equal(f.gateway.sent()[0].args.text, "Has the money reached your account?");
+    const history = f.store.db.prepare("SELECT task_version,decision,observation FROM schedule_runs ORDER BY occurrence_at").all();
+    assert.deepEqual(history.map((run) => Object.values(run)), [[1, "ask", null], [2, "ask", null]]);
     f.runtime.onRun = async (agent) => {
       const [pending] = await taskTool(agent, "task_list", {});
       assert.equal(pending.state, "needs_attention");
@@ -524,6 +746,8 @@ test("Codex can pause silently on a blocker and resume from saved progress on re
     const paused = f.store.schedules.get(f.scope, task.id)!;
     assert.equal(paused.state, "needs_attention");
     assert.equal(paused.last_error, null);
+    const run = f.store.db.prepare("SELECT state,decision,observation FROM schedule_runs WHERE schedule_id=?").get(task.id)!;
+    assert.deepEqual(Object.values(run), ["done", "blocked", "The release page moved."]);
     assert.equal(f.gateway.sent().length, 0);
     assert.deepEqual(f.store.host.ready("task"), []);
     f.runtime.onRun = async (agent, text) => {
@@ -533,7 +757,7 @@ test("Codex can pause silently on a blocker and resume from saved progress on re
         await taskTool(agent, "task_update", { id: listed.id, version: listed.version });
         return { text: "Resumed." };
       }
-      assert.equal(JSON.parse(text.split("\n")[1]).tasks[0].previous_progress, "The release page moved.");
+      assert.equal(JSON.parse(text).tasks[0].previous_progress, "The release page moved.");
       return taskReply(text, { status: "done" });
     };
     await f.family.matrix.receive(ownerMessage(f, 2, "Resume the release check."));
@@ -634,7 +858,7 @@ test("Codex decides when a public or private task meets the supplied criteria", 
       f.now.value = job.next_run;
       f.runtime.onRun = async (agent, text) => {
         assert.equal(agent.taskSource, input.source);
-        assert.equal(JSON.parse(text.split("\n")[1]).tasks[0].completion_criteria, input.completion_criteria);
+        assert.equal(JSON.parse(text).tasks[0].completion_criteria, input.completion_criteria);
         assert.doesNotMatch(text, /never return done|one hour|365 days|search_query now|exact HTTPS URL/i);
         return taskReply(text, { status: "done", progress: "Finished", message: "Ready" });
       };
@@ -658,7 +882,7 @@ test("unchanged progress, short delays and more than 30 wakes do not override a 
       f.now.value = f.store.schedules.nextWake("a")!;
       const next = i % 2 ? f.now.value + 17_000 : f.now.value + 1;
       f.runtime.onRun = async (_agent, text) => {
-        assert.equal(JSON.parse(text.split("\n")[1]).tasks[0].previous_progress, i ? "Waiting" : null);
+        assert.equal(JSON.parse(text).tasks[0].previous_progress, i ? "Waiting" : null);
         return taskReply(text, { status: "continue", progress: i % 2 ? null : "Waiting", next_check: i % 2 ? new Date(next).toISOString() : 0 });
       };
       await Promise.all([f.family.pollScheduled(), f.family.pollScheduled()]);
@@ -681,6 +905,7 @@ test("unchanged progress, short delays and more than 30 wakes do not override a 
     assert.equal(current().progress, "Waiting");
     assert.equal(f.gateway.sent().length, 0);
     assert.equal(f.store.db.prepare("SELECT count(DISTINCT txn_id) n FROM schedule_runs WHERE schedule_id=?").get(job.id)!.n, 33);
+    assert.equal(f.store.db.prepare("SELECT count(observation) n FROM schedule_runs WHERE decision='continue'").get()!.n, 1);
     assert.deepEqual(f.store.host.ready("task"), []);
   } finally { await f.close(); }
 });
@@ -720,7 +945,7 @@ test("a later goal stays out of the prompt until its first check and can then ch
     f.runtime.onRun = async (agent, text) => {
       assert.equal(agent.taskSource, "owner");
       assert.equal(agent.tools, undefined);
-      const context = JSON.parse(text.split("\n")[1]);
+      const context = JSON.parse(text);
       assert.equal(Object.hasOwn(context, "schedule"), false);
       assert.equal(context.tasks.length, 1);
       if (context.tasks[0].id === draft.id) {
@@ -772,7 +997,7 @@ test("a shared wake isolates threads and web access, retaining each original eve
     assert.notEqual(other, main);
     const calls: string[][] = [];
     f.runtime.onRun = async (agent, text) => {
-      const { tasks } = JSON.parse(text.split("\n")[1]);
+      const { tasks } = JSON.parse(text);
       const names: string[] = tasks.map((item: any) => item.goal);
       calls.push(names);
       assert.equal(agent.conversationId, names[0] === goals[2] ? other : main);
@@ -852,6 +1077,7 @@ test("missing, repeated, unknown or invalid decisions cannot partially publish a
       assert.equal(f.store.schedules.nextWake("a"), null);
       assert.equal(f.gateway.sent().length, 1);
       assert.match(f.gateway.sent()[0].args.text, /2 tasks paused/);
+      assert.equal(f.store.db.prepare("SELECT count(decision) n FROM schedule_runs").get()!.n, 0);
       assert.doesNotMatch(f.gateway.sent()[0].args.text, /Do not deliver/);
     } finally { await f.close(); }
   }

@@ -1,91 +1,84 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import type { NativeMethod } from "./codex-store.js";
+import type { Store } from "./store.js";
 import { AppError } from "./validation.js";
 
-export type CodexAuthMethod = "siwc" | "codex" | "apiKey";
-export type CodexAccount = { type: string; email?: string | null; planType?: string };
-type SavedState = { version: 1; selected: CodexAuthMethod; accounts: Partial<Record<CodexAuthMethod, CodexAccount>> };
 export type NativeAuthCheckpoint = { native?: Buffer; codex?: Buffer; apiKey?: Buffer };
 
-/** Only copies opaque native credentials. OAuth and token refresh remain native. */
+export function nativeMethod(bytes: Buffer): NativeMethod | undefined {
+  try {
+    const value = JSON.parse(bytes.toString());
+    if (value.auth_mode === "apikey" || value.auth_mode === "apiKey" || value.OPENAI_API_KEY) return "apiKey";
+    if (value.auth_mode === "chatgpt" || value.tokens) return "codex";
+  } catch { throw new AppError(503, "The native Codex credential file could not be read."); }
+}
+
+/** Only Codex's active auth.json is a file. Snapshot its opaque bytes after the child stops. */
 export class CodexAuthState {
-  readonly directory: string;
-  readonly nativePath: string;
-  private state?: SavedState;
-  constructor(dataDir: string, homeDir: string) {
-    this.directory = join(dataDir, "codex", "auth-connections");
+  private readonly nativePath: string;
+  constructor(private readonly store: Store, homeDir: string) {
     this.nativePath = join(homeDir, "auth.json");
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    chmodSync(this.directory, 0o700);
   }
-  private atomic(path: string, bytes: string | Buffer) {
-    const temporary = `${path}.${randomUUID()}.tmp`;
-    try { writeFileSync(temporary, bytes, { mode: 0o600 }); renameSync(temporary, path); chmodSync(path, 0o600); }
-    finally { if (existsSync(temporary)) unlinkSync(temporary); }
+
+  native() {
+    const info = lstatSync(this.nativePath, { throwIfNoEntry: false });
+    if (!info) return;
+    if (!info.isFile() || info.nlink !== 1) throw new AppError(503, "The native Codex credential file is unsafe.");
+    return readFileSync(this.nativePath);
   }
-  private path(method: "codex" | "apiKey") { return join(this.directory, `${method}.json`); }
-  private nativeMethod(): "codex" | "apiKey" | undefined {
-    if (!existsSync(this.nativePath)) return;
+
+  private install(bytes: Buffer) {
+    if (this.native()?.equals(bytes)) return;
+    const temporary = `${this.nativePath}.${randomUUID()}.tmp`;
     try {
-      const value = JSON.parse(readFileSync(this.nativePath, "utf8"));
-      if (value.auth_mode === "apikey" || value.auth_mode === "apiKey" || value.OPENAI_API_KEY) return "apiKey";
-      if (value.auth_mode === "chatgpt" || value.tokens) return "codex";
-    } catch { throw new AppError(503, "The native Codex credential file could not be read."); }
+      writeFileSync(temporary, bytes, { mode: 0o600, flag: "wx" });
+      renameSync(temporary, this.nativePath);
+    } finally { if (existsSync(temporary)) unlinkSync(temporary); }
   }
+
   initialize(siwcConfigured: boolean) {
-    if (this.state) return;
-    const statePath = join(this.directory, "state.json");
-    if (existsSync(statePath)) {
-      try {
-        const value = JSON.parse(readFileSync(statePath, "utf8"));
-        if (value.version !== 1 || !["siwc", "codex", "apiKey"].includes(value.selected)) throw new Error();
-        this.state = { version: 1, selected: value.selected, accounts: value.accounts ?? {} };
-      } catch { throw new AppError(503, "The saved Codex authentication selection could not be read."); }
-      return;
-    }
-    const native = this.nativeMethod();
-    if (native) this.atomic(this.path(native), readFileSync(this.nativePath));
+    const method = this.snapshot();
+    const codex = this.store.codex;
     // Existing SIWC stays selected. Cached native ChatGPT never activates implicitly.
-    this.state = { version: 1, selected: siwcConfigured ? "siwc" : native === "apiKey" ? "apiKey" : "siwc", accounts: {} };
-    this.save();
+    if (!codex.selected) codex.select(!siwcConfigured && method === "apiKey" ? "apiKey" : "siwc");
+    const selected = this.selected;
+    if (selected === "siwc") this.clearNativeFile();
+    else if (codex.configured(selected)) this.restore(selected);
   }
-  get selected() { return this.state!.selected; }
-  configured(method: "codex" | "apiKey") { return existsSync(this.path(method)); }
-  account(method: CodexAuthMethod) { return this.state!.accounts[method]; }
-  setAccount(method: CodexAuthMethod, account: CodexAccount) { this.state!.accounts[method] = account; this.save(); }
-  select(method: CodexAuthMethod) {
-    const next: SavedState = {...this.state!, selected: method};
-    this.atomic(join(this.directory, "state.json"), JSON.stringify(next));
-    this.state = next;
+
+  get selected() {
+    const method = this.store.codex.selected;
+    if (!method) throw new AppError(503, "Codex authentication has not been initialized.");
+    return method;
   }
-  private save() { this.atomic(join(this.directory, "state.json"), JSON.stringify(this.state)); }
-  /** Call only after the native process has stopped and its execution leases drained. */
+
   snapshot() {
-    const method = this.nativeMethod();
-    if (method) this.atomic(this.path(method), readFileSync(this.nativePath));
+    const bytes = this.native();
+    if (!bytes) return;
+    const method = nativeMethod(bytes);
+    if (method && !this.store.codex.credential(method)?.equals(bytes)) this.store.codex.saveCredential(method, bytes);
+    return method;
   }
-  /** Call only while the native process is stopped. */
-  restore(method: "codex" | "apiKey") {
-    if (!this.configured(method)) throw new AppError(400, "Sign in to this Codex connection before using it.");
-    this.atomic(this.nativePath, readFileSync(this.path(method)));
+
+  restore(method: NativeMethod) {
+    const bytes = this.store.codex.credential(method);
+    if (!bytes) throw new AppError(400, "Sign in to this Codex connection before using it.");
+    this.install(bytes);
   }
+
   clearNativeFile() { if (existsSync(this.nativePath)) unlinkSync(this.nativePath); }
-  remove(method: "codex" | "apiKey") {
-    const path = this.path(method);
-    if (existsSync(path)) unlinkSync(path);
-    delete this.state!.accounts[method];
-    this.save();
-  }
+
   checkpoint(): NativeAuthCheckpoint {
-    const read = (path: string) => existsSync(path) ? readFileSync(path) : undefined;
-    return { native: read(this.nativePath), codex: read(this.path("codex")), apiKey: read(this.path("apiKey")) };
+    return { native: this.native(), codex: this.store.codex.credential("codex"), apiKey: this.store.codex.credential("apiKey") };
   }
+
   restoreCheckpoint(checkpoint: NativeAuthCheckpoint) {
-    for (const [path, bytes] of [[this.nativePath, checkpoint.native], [this.path("codex"), checkpoint.codex], [this.path("apiKey"), checkpoint.apiKey]] as const) {
-      if (bytes) this.atomic(path, bytes);
-      else if (existsSync(path)) unlinkSync(path);
-    }
+    if (checkpoint.native) this.install(checkpoint.native);
+    else this.clearNativeFile();
+    this.store.transaction(() => {
+      for (const method of ["codex", "apiKey"] as const) this.store.codex.saveCredential(method, checkpoint[method]);
+    });
   }
-  secretPaths() { return [this.nativePath, this.path("codex"), this.path("apiKey")]; }
 }

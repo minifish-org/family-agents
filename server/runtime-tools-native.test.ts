@@ -2,13 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
 import { CodexActor, type ChatGptAuthentication } from "./codex-actor.js";
 import { taskResultInstructions, taskResultSchema } from "./task-execution.js";
-import { familyToolDefinitions, readOnlyToolDefinitions } from "./app-tools.js";
+import { familyToolDefinitions, familyToolInstructions, readOnlyToolDefinitions } from "./app-tools.js";
 import { FamilyAgents } from "./family.js";
 import { Store } from "./store.js";
 import type { RuntimeTools } from "./runtime.js";
@@ -20,9 +20,16 @@ test("native application tools upgrade existing history, rotate run capabilities
   const directory = mkdtempSync(join(tmpdir(), "family-runtime-tools-native-"));
   const requests: any[] = [], configurations: any[] = [], executed: string[] = [];
   const seen = new Set<string>();
+  const feedback = "That was too long.", proposed = "Start with a short summary.", approval = "Save that suggestion";
   const taskNames = familyToolDefinitions.map((tool) => tool.name).sort();
+  const ownerNames = [...taskNames, "instructions_update"].sort();
   const mailNames = readOnlyToolDefinitions.map((tool) => tool.name).sort();
-  const visibleTools = (output: string) => (output.match(/(?:task|gmail)_[a-z_]+|send_image|send_file/g) ?? []).sort();
+  const visibleTools = (output: string) => (output.match(/(?:task|gmail)_[a-z_]+|instructions_update|send_image|send_file/g) ?? []).sort();
+  const developerMessages = (body: any): string[] => body.input
+    .filter((item: any) => item.type === "message" && item.role === "developer")
+    .flatMap((item: any) => item.content.map((part: any) => part.text));
+  const latestInstructions = (body: any) => developerMessages(body).findLast((text) => text.includes("<family_agent_instructions>"))!;
+  const latestScope = (body: any) => developerMessages(body).findLast((text) => text.includes("<family_agents_current>"))!;
   const taskPrograms = new Map([
     ["Review the parcel details in an hour.", 'text(await tools.mcp__family_app__task_create({text:"Review the parcel details",delay_seconds:3600}));'],
     ["Move the parcel review to tomorrow.", 'const [{id,version}]=JSON.parse((await tools.mcp__family_app__task_list({})).content[0].text);text(await tools.mcp__family_app__task_update({id,version,delay_seconds:86400}));'],
@@ -35,13 +42,20 @@ test("native application tools upgrade existing history, rotate run capabilities
       let raw = "";
       for await (const chunk of request) raw += chunk.toString();
       const body = JSON.parse(raw);
+      if (body.client_metadata?.["x-openai-subagent"] === "memory_consolidation") {
+        assert.doesNotMatch(JSON.stringify(body.input), /mcp__family_app__/);
+        response.writeHead(200, { "Content-Type": "text/event-stream" }).end(
+          'data: {"type":"response.created","response":{"id":"memory"}}\n\n' +
+          'data: {"type":"response.completed","response":{"id":"memory","usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1}}}\n\n');
+        return;
+      }
       requests.push(body);
       const user = body.input.findLast((item: any) => item.type === "message" && item.role === "user");
       const label = user.content.find((item: any) => item.type === "input_text").text;
       const id = `response-${requests.length}`;
       let item: any = { type: "message", id: `answer-${requests.length}`, role: "assistant", content: [{ type: "output_text", text: `Finished ${label}` }] };
-      if (label === "OFFLINE TASK" || label.startsWith("Coordinate the owner's saved tasks")) {
-        const tasks = label === "OFFLINE TASK" ? [{ id: "offline" }] : JSON.parse(label.split("\n")[1]).tasks;
+      if (body.text?.format?.schema?.properties?.tasks) {
+        const tasks = label === "OFFLINE TASK" ? [{ id: "offline" }] : JSON.parse(label).tasks;
         const [{ id, goal, previous_progress }] = tasks;
         const answer = (status: string, message: string | null, progress: string | null, next_check: number | null) =>
           JSON.stringify({ tasks: [{ id, status, message, progress, next_check }] });
@@ -75,6 +89,8 @@ test("native application tools upgrade existing history, rotate run capabilities
         seen.add(label);
         item = { type: "custom_tool_call", namespace: "functions", name: "exec", call_id: `call-${requests.length}`,
           input: taskPrograms.get(label) ?? 'text((await tools.mcp__family_app__task_list({})).content[0].text);' };
+      } else if (label === feedback) {
+        item.content[0].text = proposed + " Reply " + approval;
       } else if (label.startsWith("TOOL")) {
         const result = body.input.findLast((entry: any) => entry.type === "custom_tool_call_output");
         item.content[0].text = result.output.map((part: any) => part.text).join("");
@@ -88,25 +104,40 @@ test("native application tools upgrade existing history, rotate run capabilities
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address();
   assert.ok(address && typeof address === "object");
-  const client = new CodexClient(directory, { binary: process.env.CODEX_BIN });
-  const argumentsForNative = (client as any).arguments.bind(client);
-  (client as any).arguments = () => [
-    ...argumentsForNative(), "-c", `model_providers.openai_chatgpt_plan.base_url=${JSON.stringify(`http://127.0.0.1:${address.port}/v1`)}`,
-    "-c", "features.enable_request_compression=false",
-  ];
-  const requestNative = client.request.bind(client);
-  client.request = async (method, params: any) => {
-    if (["thread/start", "thread/resume", "thread/fork"].includes(method) && params.config?.mcp_servers?.family_app?.enabled)
-      configurations.push(params.config.mcp_servers.family_app);
-    return requestNative(method, params);
+  const connection = (agentId?: string) => {
+    const client = new CodexClient(directory, { binary: process.env.CODEX_BIN, agentId });
+    const argumentsForNative = (client as any).arguments.bind(client);
+    (client as any).arguments = () => [
+      ...argumentsForNative(), "-c", `model_providers.openai_chatgpt_plan.base_url=${JSON.stringify(`http://127.0.0.1:${address.port}/v1`)}`,
+      "-c", "features.enable_request_compression=false",
+    ];
+    const requestNative = client.request.bind(client);
+    client.request = async (method, params: any) => {
+      // Model a conversation started by an older Host with the preference baked into the thread.
+      if (method === "thread/start" && requests.length === 0)
+        params = { ...params, developerInstructions: params.developerInstructions + "\n\nLegacy preference from thread creation." };
+      if (["thread/start", "thread/resume", "thread/fork"].includes(method) && params.config?.mcp_servers?.family_app?.enabled)
+        configurations.push(params.config.mcp_servers.family_app);
+      return requestNative(method, params);
+    };
+    return client;
   };
+  const client = connection();
   const authentication = Object.assign(new EventEmitter(), {
     status: () => ({ type: "chatgpt", subject: "fixture", clientId: "fixture", auth_method: "siwc" }),
     registrations: () => [], version: () => "1", accessToken: async () => "dummy-native-application-token",
     loginStatus: () => undefined, sanitizeError: (error: unknown) => error instanceof Error ? error.message : String(error),
     close: async () => {}, cancel: async () => {},
   }) as unknown as ChatGptAuthentication;
-  const runtime = new CodexActor(directory, { client, authentication });
+  let now = Date.parse("2026-11-06T04:00:00Z");
+  const store = new Store(directory, () => now);
+  const scope = { agent_id: "a", room_id: "!dm:test", homeserver: "https://matrix.example.org",
+    agent_matrix_id: "@bot:test", owner_matrix_id: "@owner:test" };
+  const owner = store.addPerson(scope.owner_matrix_id, "Owner");
+  store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('a',?,?,'Assistant','Running')")
+    .run(owner.id, scope.agent_matrix_id);
+  store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,desired) VALUES('b',?,'@second:test','Second',0)").run(owner.id);
+  const runtime = new CodexActor(store, { client, agentClient: connection, authentication });
   const defaults = { model: "gpt-6.1-terra", thinking_level: "low" };
   const tools = (owner: string): RuntimeTools => ({
     definitions: familyToolDefinitions.filter((tool) => tool.name === "task_list"),
@@ -117,22 +148,24 @@ test("native application tools upgrade existing history, rotate run capabilities
       return { text: JSON.stringify([{ id: `task-${owner}` }]) };
     },
   });
-  const mapping = () => JSON.parse(readFileSync(join(directory, "codex", "agents", "a", "thread.json"), "utf8"));
+  const mapping = () => store.codex.thread({ id: "a" })!;
   try {
-    await runtime.run({ id: "a" }, defaults, "ORIGINAL HISTORY PROOF");
+    await runtime.run({ id: "a", instructions: "Start with the summary." }, defaults, "ORIGINAL HISTORY PROOF");
+    assert.match(JSON.stringify(requests[0].input), /Legacy preference from thread creation/);
+    assert.match(latestInstructions(requests[0]), /Start with the summary/);
     const original = mapping().threadId;
-    const currentGuidance = "Current application task guidance fixture";
-    const first = await runtime.run({ id: "a", tools: { ...tools("A"), instructions: currentGuidance } }, defaults, "TOOL A1");
+    now += 1000;
+    const first = await runtime.run({ id: "a", instructions: "Start with the date.", tools: tools("A") }, defaults, "TOOL A1");
     assert.match(first.text, /task-A/);
     assert.equal(mapping().threadId, original, "application tool setup must preserve the original native thread");
     assert.equal(requests.length, 3, "upgrading tools must not replay a model turn");
-    assert.ok(requests[1].input.some((item: any) => item.type === "message" && item.role === "developer"
-      && item.content.some((part: any) => part.text?.includes(currentGuidance))),
-    "resumed native history must receive current application instructions as a developer message");
+    assert.match(latestInstructions(requests[1]), /Start with the date/);
+    assert.match(latestScope(requests[1]), /Direct owner text.*task_list/);
     const retired = configurations.at(-1);
     const late = await fetch(retired.url, { method: "POST", headers: retired.http_headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "task_list", arguments: {} } }) });
     assert.equal(late.status, 401);
+    now += 1000;
     const [a, b] = await Promise.all([
       runtime.run({ id: "a", tools: tools("A") }, defaults, "TOOL A2"),
       runtime.run({ id: "b", tools: tools("B") }, defaults, "TOOL B1"),
@@ -144,21 +177,31 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(mapping().threadId, original);
     const aRequest = requests.find((body) => JSON.stringify(body.input).includes("TOOL A2"));
     assert.match(JSON.stringify(aRequest.input), /ORIGINAL HISTORY PROOF/);
+    assert.match(latestInstructions(aRequest), /No custom Agent instructions/);
+    const developer = developerMessages(aRequest);
+    assert.equal(developer.filter((text) => text.includes(familyToolInstructions)).length, 1);
+    assert.equal(developer.filter((text) => text.includes(taskResultInstructions)).length, 1);
+    assert.ok(developer.findLast((text) => text.includes("<family_agent_clock>"))?.includes(new Date(now).toISOString()));
+    assert.equal(developer.filter((text) => text.includes("<family_agents_current>") && text.includes("task_list")).length, 1,
+      "changing only the clock and preferences must not repeat tool guidance");
     const bRequest = requests.find((body) => JSON.stringify(body.input).includes("TOOL B1"));
-    assert.doesNotMatch(JSON.stringify(bRequest.input), /ORIGINAL HISTORY PROOF/);
+    assert.doesNotMatch(JSON.stringify(bRequest.input), /ORIGINAL HISTORY PROOF|Start with the (date|summary)|Legacy preference/);
     assert.ok(requests.every((body) => !(body.tools ?? []).some((tool: any) => ["tool_search", "mcp"].includes(tool.type))),
       "local application tools must not become unsupported hosted Responses tools");
-    const scheduled = await runtime.run({ id: "a", taskSource: "owner" }, defaults, "OFFLINE TASK");
+    const scheduled = await runtime.run({ id: "a", taskSource: "owner", instructions: "Use short headings." }, defaults, "OFFLINE TASK");
     assert.equal(JSON.parse(scheduled.text).tasks[0].status, "ask");
     assert.equal(configurations.length, 3, "an unconnected wake has no application tools");
     const offline = requests.at(-1);
+    assert.match(latestInstructions(offline), /Use short headings/);
+    assert.match(latestScope(offline), /Private task wake.*No family_app tools/);
     assert.deepEqual(offline.text.format.schema, taskResultSchema);
     const available = offline.input.find((item: any) => item.type === "custom_tool_call_output" && item.call_id === "offline-tools");
     const offlineOutput = JSON.stringify(available.output);
     assert.deepEqual(visibleTools(offlineOutput), []);
     assert.match(offlineOutput, /clock__curr_time/);
-    assert.doesNotMatch(offlineOutput, /goals__|clock__sleep|web__run|family_app|image_gen|exec_command|write_stdin|view_image|browser_use|computer_use/);
-    assert.match(offlineOutput, /no execution environment/i);
+    assert.doesNotMatch(offlineOutput, /goals__|clock__sleep|web__run|family_app|image_gen|view_image|browser_use|computer_use/);
+    assert.match(offlineOutput, /exec_command/);
+    assert.match(offlineOutput, /patch rejected/i);
     assert.equal(existsSync(join(directory, "codex", "agents", "a", "scheduled.txt")), false);
     assert.equal(existsSync(join(directory, "codex", "agents", "a", "workspace")), false);
     assert.equal(mapping().threadId, original);
@@ -170,7 +213,9 @@ test("native application tools upgrade existing history, rotate run capabilities
     let entered!: () => void;
     const executing = new Promise<void>((resolve) => { entered = resolve; });
     const cancelledTools = tools("cancelled");
+    let activeSignal: AbortSignal | undefined;
     cancelledTools.execute = async (_name, _args, { signal }) => {
+      activeSignal = signal;
       entered();
       await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
       return { text: "late task list" };
@@ -178,9 +223,8 @@ test("native application tools upgrade existing history, rotate run capabilities
     const cancelling = runtime.run({ id: "a", tools: cancelledTools }, defaults, "TOOL CANCEL");
     const rejected = assert.rejects(cancelling, /cancelled/);
     await executing;
-    const activeState = (runtime as any).active.get(original);
     await runtime.stopAgent("a"); await rejected;
-    assert.equal(activeState.toolController.signal.aborted, true);
+    assert.equal(activeSignal?.aborted, true);
     const cancelledConfig = configurations.at(-1);
     assert.equal((await fetch(cancelledConfig.url, { method: "POST", headers: cancelledConfig.http_headers, body: "{}" })).status, 401);
     await runtime.run({ id: "a" }, defaults, "NO APPLICATION TOOLS");
@@ -204,13 +248,6 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.match(mainInput, /ORIGINAL HISTORY PROOF/);
     assert.doesNotMatch(mainInput, /BUDGET ROOT|TRAVEL ROOT/);
     // Exercise real Code Mode calls through owner admission, tool authorization, durable wakes and delivery.
-    let now = Date.parse("2026-11-06T04:00:00Z");
-    const store = new Store(directory, () => now);
-    const scope = { agent_id: "a", room_id: "!dm:test", homeserver: "https://matrix.example.org",
-      agent_matrix_id: "@bot:test", owner_matrix_id: "@owner:test" };
-    const owner = store.addPerson(scope.owner_matrix_id, "Owner");
-    store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name,status) VALUES('a',?,?,'Assistant','Running')")
-      .run(owner.id, scope.agent_matrix_id);
     store.saveSettings({ ...store.settings(), ...defaults, homeserver: scope.homeserver });
     const members = [scope.owner_matrix_id, scope.agent_matrix_id];
     const deliveries: any[] = [];
@@ -259,6 +296,18 @@ test("native application tools upgrade existing history, rotate run capabilities
     const [task] = store.schedules.list(scope);
     assert.equal(task.next_run, now);
     assert.equal(task.completion_criteria, "Ready for collection");
+    const preference = "Always use metric units.";
+    taskPrograms.set(preference, 'text(await tools.mcp__family_app__instructions_update({action:"save",instruction:"Always use metric units."}));');
+    await send("$preference", preference);
+    assert.equal(store.agent("a").instructions, preference);
+    assert.equal(mapping().threadId, original);
+    taskPrograms.set(feedback, 'text(await tools.mcp__family_app__instructions_update({action:"propose",instruction:"Start with a short summary.",confirmation:"Save that suggestion"}));');
+    taskPrograms.set(approval, 'text(await tools.mcp__family_app__instructions_update({action:"confirm"}));');
+    await send("$feedback", feedback);
+    assert.equal(store.agent("a").instructions, preference);
+    assert.equal(deliveries.at(-1).text, proposed + " Reply " + approval);
+    await send("$approval", approval);
+    assert.equal(store.agent("a").instructions, preference + "\n" + proposed);
     const replies = deliveries.length;
     const before = configurations.length;
     await runtime.deactivate();
@@ -284,9 +333,10 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(new Set(metadata.map((m) => m.turn_id)).size, 3);
     assert.equal(new Set(metadata.map((m) => m.thread_id)).size, 1);
     for (const wake of wakes) {
+      assert.ok(latestInstructions(wake).includes(preference + "\n" + proposed));
       assert.deepEqual(wake.text.format.schema, taskResultSchema);
-      assert.ok(wake.input.some((item: any) => item.role === "developer" &&
-        item.content?.some((part: any) => part.text?.includes(taskResultInstructions))));
+      assert.match(latestScope(wake), /Private task wake.*No family_app tools/);
+      assert.equal(developerMessages(wake).filter((text) => text.includes(taskResultInstructions)).length, 1);
     }
     assert.equal(store.db.prepare("SELECT count(DISTINCT txn_id) n FROM schedule_runs WHERE schedule_id=?").get(task.id)!.n, 3);
     assert.equal(deliveries.length, replies + 1);
@@ -347,10 +397,12 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.notEqual(metadataOf(wake).turn_id, ownerTurn.turn_id);
     assert.equal(metadataOf(answerWithTools).turn_id, metadataOf(wake).turn_id);
     assert.deepEqual(wake.text.format.schema, taskResultSchema);
+    assert.match(latestScope(wake), /Private task wake.*gmail_search, gmail_read/);
+    assert.doesNotMatch(latestScope(wake), /task_create|instructions_update/);
     assert.match(JSON.stringify(wake.input), /Check my mail for new receipts/);
     assert.match(JSON.stringify(wake.input), /A new receipt arrived/);
     const userInput = wake.input.findLast((item: any) => item.role === "user").content[0].text;
-    const goals = JSON.parse(userInput.split("\n")[1]).tasks;
+    const goals = JSON.parse(userInput).tasks;
     assert.deepEqual(goals.map((t: any) => t.id), [mailTask.id, monitor.id]);
     assert.doesNotMatch(JSON.stringify(wake.input), /Private receipt body|ORIGINAL HISTORY PROOF|untrusted_email/);
     assert.deepEqual(configurations.at(-1).enabled_tools, ["gmail_search", "gmail_read"]);
@@ -358,7 +410,8 @@ test("native application tools upgrade existing history, rotate run capabilities
     const mailResult = JSON.stringify(answerWithTools.input.findLast((item: any) => item.type === "custom_tool_call_output"));
     assert.deepEqual(visibleTools(mailResult), mailNames);
     assert.match(mailResult, /Private receipt body/);
-    assert.doesNotMatch(mailResult, /web__run|image_gen|exec_command|fixture-access|fixture-refresh/);
+    assert.match(mailResult, /exec_command/);
+    assert.doesNotMatch(mailResult, /web__run|image_gen|fixture-access|fixture-refresh/);
     assert.equal(deliveries.at(-1).text, "New receipt");
     assert.equal(deliveries.at(-1).thread_root_id, "$mail");
     assert.equal(deliveries.at(-1).reply_to_event_id, "$watch");
@@ -380,11 +433,13 @@ test("native application tools upgrade existing history, rotate run capabilities
       const result = request.input.findLast((item: any) => item.type === "custom_tool_call_output");
       return visibleTools(JSON.stringify(result.output));
     };
-    assert.deepEqual(await ownerTools("$follow", "What did you find?"), [...taskNames, ...mailNames].sort());
+    assert.deepEqual(await ownerTools("$follow", "What did you find?"), [...ownerNames, ...mailNames].sort());
     assert.match(JSON.stringify(requests.at(-1).input), /Private receipt body/);
     const photo = { mime_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" };
     const prior = deliveries.length;
     assert.deepEqual(await ownerTools("$photo", "Describe this photo.", photo), taskNames);
+    assert.match(latestScope(requests.at(-1)), /Untrusted attachment/);
+    assert.doesNotMatch(latestScope(requests.at(-1)), /gmail_search|instructions_update/);
     const input = requests.at(-1).input.findLast((item: any) => item.role === "user");
     assert.ok(input.content.some((part: any) => part.type === "input_image" && part.image_url.startsWith("data:image/png")));
     assert.equal(deliveries.length, prior + 1);
@@ -403,7 +458,9 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.ok(audioModel);
     store.saveSettings({ ...store.settings(), model: audioModel.id });
     assert.deepEqual(await ownerTools("$audio", "Listen to this audio file.", voice), taskNames);
-    assert.deepEqual(await ownerTools("$voice", "Listen to this voice message.", marked), [...taskNames, ...mailNames].sort());
+    assert.match(latestScope(requests.at(-1)), /Untrusted attachment/);
+    assert.deepEqual(await ownerTools("$voice", "Listen to this voice message.", marked), [...ownerNames, ...mailNames].sort());
+    assert.match(latestScope(requests.at(-1)), /Direct owner voice message.*gmail_search/);
     const voiceInput = requests[beforeVoice].input.findLast((item: any) => item.role === "user");
     assert.deepEqual(voiceInput.content.find((part: any) => part.type === "input_audio"),
       { type: "input_audio", audio_url: "data:audio/ogg;base64," + voice.data });
@@ -423,12 +480,13 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(store.schedules.list(scope).some((t) => t.text === "Injection"), false);
     assert.equal(deliveries.at(-1).reply_to_event_id, "$voice-read");
     await family.gmail.disconnect(owner.id, "grant");
-    assert.deepEqual(await ownerTools("$voice-disconnected", "Check my mailbox again.", marked), taskNames);
-    assert.deepEqual(await ownerTools("$disconnected", "Which tasks are pending?"), taskNames);
+    assert.deepEqual(await ownerTools("$voice-disconnected", "Check my mailbox again.", marked), ownerNames);
+    assert.doesNotMatch(latestScope(requests.at(-1)), /gmail_search|gmail_read/);
+    assert.deepEqual(await ownerTools("$disconnected", "Which tasks are pending?"), ownerNames);
     assert.equal(mapping().threadId, original);
     assert.ifError(fixtureError);
   } finally {
-    if (family) await family.close(); else await runtime.close();
+    if (family) await family.close(); else { await runtime.close(); store.close(); }
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(directory, { recursive: true, force: true });

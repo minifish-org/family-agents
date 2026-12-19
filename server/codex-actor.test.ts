@@ -5,9 +5,24 @@ import { existsSync, linkSync, mkdtempSync, mkdirSync, readFileSync, rmSync, sta
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { Store } from "./store.js";
 import { CodexActor, type CodexConnection, type ChatGptAuthentication } from "./codex-actor.js";
+import { CodexAgent } from "./codex-agent.js";
 
 class FakeCodex extends EventEmitter implements CodexConnection {
+  readonly workers = new Map<string, FakeAgentClient>();
+  token = "fixture-native-token";
+  workspace = "fixture-workspace";
+  userId = "fixture-user";
+  createWorker(id: string) {
+    const worker = new FakeAgentClient(this, id);
+    this.workers.set(id, worker);
+    return worker;
+  }
+  override emit(event: string | symbol, ...args: any[]): boolean {
+    for (const worker of this.workers.values()) worker.emit(event, ...args);
+    return super.emit(event, ...args);
+  }
   readonly homeDir: string;
   calls: Array<{ method: string; params: any }> = [];
   onTurn?: (params: any, id: string) => unknown | Promise<unknown>;
@@ -46,7 +61,12 @@ class FakeCodex extends EventEmitter implements CodexConnection {
   async request<T = unknown>(method: string, params: any = null): Promise<T> {
     this.calls.push({ method, params });
     let result: any = {};
-    if (method === "account/read") result = { account: this.authenticated ? { type: this.accountType } : null, requiresOpenaiAuth: true };
+    if (method === "getAuthStatus") result = this.accountType === "apiKey"
+      ? { authMethod: "apikey", authToken: "fixture-original-key" } : { authMethod: "chatgpt", authToken: this.token };
+    if (method === "account/read") result = {
+      account: this.authenticated ? { type: this.accountType } : null, requiresOpenaiAuth: true,
+      userId: this.userId, workspaceRouting: { chatgptAccountId: this.workspace },
+    };
     if (method === "model/list") result = { data: [{ id: "catalog-id", model: "codex-model", displayName: "Codex Model", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "ultra" }], defaultReasoningEffort: "low", inputModalities: this.inputModalities, hidden: false }], nextCursor: null };
     if (method === "thread/start") result = { thread: { id: `thread-${++this.threadCounter}`, turns: [] } };
     if (method === "thread/fork") result = { thread: { id: `thread-${++this.threadCounter}`, turns: [] }, modelProvider: params.modelProvider };
@@ -91,6 +111,35 @@ class FakeCodex extends EventEmitter implements CodexConnection {
     this.notify("turn/completed", { threadId, turn: { id: turnId, status, items: text ? [{ type: "agentMessage", id: "answer", text, phase: "final_answer" }] : [], error: status === "failed" ? { message: "Provider unavailable" } : null } });
   }
 }
+/** Keep a common request trace for the existing conversation tests, with distinct process lifetimes. */
+class FakeAgentClient extends EventEmitter implements CodexConnection {
+  readonly homeDir: string;
+  refreshTokens?: CodexConnection["refreshTokens"];
+  login?: { type: string; accessToken?: string; chatgptAccountId?: string };
+  closed = false;
+  constructor(private owner: FakeCodex, private id: string) {
+    super();
+    this.homeDir = join(owner.homeDir, "..", "agents", id, "home");
+    mkdirSync(this.homeDir, { recursive: true, mode: 0o700 });
+  }
+  async start() { assert.ok(!this.closed); }
+  async setAccessToken(token?: string) { assert.equal(token, this.owner.accessToken); }
+  async request<T>(method: string, params?: any): Promise<T> {
+    assert.ok(!this.closed, "retired Agent process received a request");
+    if (method === "account/login/start") {
+      this.login = params;
+      return { type: params.type } as T;
+    }
+    return this.owner.request<T>(method, params);
+  }
+  async close() {
+    this.closed = true;
+    const root = join(this.homeDir, "..");
+    for (const [threadId, cwd] of this.owner.threadDirectories)
+      if (cwd === root || cwd?.startsWith(root + "/")) this.owner.loadedThreads.delete(threadId);
+    if (this.owner.workers.get(this.id) === this) this.owner.workers.delete(this.id);
+  }
+}
 class FakeAuthentication extends EventEmitter implements ChatGptAuthentication {
   token?: string;
   revision = 0;
@@ -124,14 +173,169 @@ const defaults = { model: "codex-model", thinking_level: "ultra" };
 const generatedPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 function fixture(options: { turnTimeoutMs?: number; interruptTimeoutMs?: number; loginTimeoutMs?: number } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "family-codex-actor-"));
-  const client = new FakeCodex(dir), authentication = new FakeAuthentication(), runtime = new CodexActor(dir, { client, authentication, ...options });
+  const store = new Store(dir);
+  const owner = store.addPerson("@owner:test", "Owner");
+  for (const id of ["a", "b", "c"]) store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name) VALUES(?,?,?,?)")
+    .run(id, owner.id, `@${id}:test`, id);
+  const client = new FakeCodex(dir), authentication = new FakeAuthentication(), runtime = new CodexActor(store, {
+    client, authentication, agentClient: (id) => client.createWorker(id), ...options,
+  });
   authentication.beforeCommit = (reason) => (runtime as any).beforeCredentialCommit(reason);
-  return { dir, client, authentication, runtime, async close() { await runtime.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { dir, store, client, authentication, runtime, async close() { await runtime.close(); store.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 async function waitFor(condition: () => boolean) {
   for (let count = 0; count < 100; count++) { if (condition()) return; await delay(1); }
   assert.fail("Expected protocol request did not arrive.");
 }
+
+async function nativeAgents(t: test.TestContext) {
+  const f = fixture();
+  t.after(() => f.close());
+  writeFileSync(join(f.client.homeDir, "auth.json"), JSON.stringify({
+    auth_mode: "chatgpt", tokens: { access_token: f.client.token, refresh_token: "owner-only-refresh" },
+  }));
+  await f.runtime.selectAuthMethod({ method: "codex", version: (await f.runtime.account()).version });
+  await Promise.all(["a", "b"].map((id) => f.runtime.initializeAgent({ id }, defaults)));
+  for (const worker of f.client.workers.values()) {
+    assert.equal(worker.login?.type, "chatgptAuthTokens");
+    assert.equal(worker.login.accessToken, f.client.token);
+    assert.doesNotMatch(JSON.stringify(worker.login), /refresh|owner-only/);
+  }
+  const expired = { reason: "unauthorized" as const, previousAccountId: f.client.workspace };
+  return { ...f, a: f.client.workers.get("a")!, b: f.client.workers.get("b")!, expired };
+}
+
+test("a concurrent token read and two 401s use one renewal and a retired handler loses access", async (t) => {
+  const { client, runtime, a, b, expired } = await nativeAgents(t);
+  const read = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const original = client.request.bind(client);
+  let renewals = 0;
+  client.request = async <T>(method: string, params?: any) => {
+    if (method === "getAuthStatus") {
+      if (params.refreshToken) client.token = "replacement-" + ++renewals;
+      else { read.resolve(); await resume.promise; }
+    }
+    return original<T>(method, params);
+  };
+  const coldStart = runtime.initializeAgent({ id: "c" }, defaults);
+  await read.promise;
+  const first = a.refreshTokens!(expired), second = b.refreshTokens!(expired);
+  resume.resolve();
+  const [one, two] = await Promise.all([first, second, coldStart]);
+  assert.equal(renewals, 1);
+  assert.equal(one.accessToken, "replacement-1");
+  assert.deepEqual(one, two);
+  assert.deepEqual(await client.workers.get("c")!.refreshTokens!(expired), one);
+  const stale = a.refreshTokens!;
+  await runtime.stopAgent("a");
+  await assert.rejects(stale(expired), /could not be renewed/);
+  assert.equal(renewals, 1);
+  assert.equal(b.closed, false);
+});
+
+test("a retiring login drains an in-flight renewal without releasing new credentials to old workers", async (t) => {
+  const { client, runtime, a, b, expired } = await nativeAgents(t);
+  const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const original = client.request.bind(client);
+  client.request = async <T>(method: string, params?: any) => {
+    if (method === "getAuthStatus" && params.refreshToken) {
+      started.resolve();
+      await resume.promise;
+      client.token = "rotated-before-logout";
+    }
+    return original<T>(method, params);
+  };
+  const version = (await runtime.account()).version;
+  const stale = assert.rejects(a.refreshTokens!(expired), /could not be renewed/);
+  await started.promise;
+  const logout = runtime.logout(version);
+  await waitFor(() => a.closed && b.closed);
+  assert.equal(client.calls.some(({ method }) => method === "account/logout"), false);
+  resume.resolve();
+  await Promise.all([stale, logout]);
+  assert.equal(a.refreshTokens, undefined);
+  assert.equal(b.refreshTokens, undefined);
+  assert.equal((await runtime.account()).authenticated, false);
+  assert.equal(client.calls.filter(({ method }) => method === "account/logout").length, 1);
+});
+
+test("shutdown snapshots a rotation already in progress before closing the login owner", async (t) => {
+  const { client, runtime, store, a, expired } = await nativeAgents(t);
+  const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const original = client.request.bind(client);
+  const before = client.closes;
+  client.request = async <T>(method: string, params?: any) => {
+    if (method === "getAuthStatus" && params.refreshToken) {
+      started.resolve();
+      await resume.promise;
+      writeFileSync(join(client.homeDir, "auth.json"), JSON.stringify({
+        auth_mode: "chatgpt", tokens: { access_token: "rotated-on-shutdown" },
+      }));
+    }
+    return original<T>(method, params);
+  };
+  const stale = assert.rejects(a.refreshTokens!(expired), /could not be renewed/);
+  await started.promise;
+  const shutdown = runtime.deactivate();
+  await waitFor(() => a.closed);
+  const during = client.closes;
+  resume.resolve();
+  await Promise.all([stale, shutdown]);
+  assert.equal(during, before);
+  assert.ok(client.closes > before);
+  assert.match(store.codex.credential("codex")!.toString(), /rotated-on-shutdown/);
+});
+
+test("only the authenticated workspace and user may renew a live worker", async (t) => {
+  const { client, a, b, expired } = await nativeAgents(t);
+  await assert.rejects(a.refreshTokens!({ ...expired, previousAccountId: "foreign" }), /could not be renewed/);
+  assert.equal(a.closed, true);
+  client.userId = "someone-else";
+  await assert.rejects(b.refreshTokens!(expired), /could not be renewed/);
+  assert.equal(b.closed, true);
+  assert.equal(client.calls.some(({ method, params }) => method === "getAuthStatus" && params.refreshToken), false);
+});
+
+test("a failed renewal and Stop share one interrupt until the matching turn ends", async (t) => {
+  const { client, runtime, a, expired } = await nativeAgents(t);
+  const request = client.request.bind(client);
+  let interrupts = 0;
+  client.request = async <T>(method: string, params?: any) => {
+    if (method !== "turn/interrupt") return request<T>(method, params);
+    interrupts++;
+    return {} as T;
+  };
+  const rejected = assert.rejects(runtime.run({ id: "a" }, defaults, "Start"), /could not be renewed/);
+  await waitFor(() => client.turnCounter === 1);
+  await assert.rejects(a.refreshTokens!({ ...expired, previousAccountId: "foreign" }), /could not be renewed/);
+  await rejected;
+  const stopping = runtime.stopAgent("a");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(a.closed, false);
+  client.complete("thread-1", "turn-1", "", "interrupted");
+  await stopping;
+  assert.equal(interrupts, 1);
+  assert.equal(a.closed, true);
+});
+
+test("a disconnected worker cannot be resurrected when an owner token read returns", async (t) => {
+  const { client, runtime } = await nativeAgents(t);
+  const started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
+  const original = client.request.bind(client);
+  client.request = async <T>(method: string, params?: any) => {
+    if (method === "getAuthStatus") { started.resolve(); await resume.promise; }
+    return original<T>(method, params);
+  };
+  const failed = assert.rejects(runtime.run({ id: "c" }, defaults, "No retry"), /could not be renewed/);
+  await started.promise;
+  const worker = client.workers.get("c")!;
+  worker.emit("disconnect");
+  resume.resolve();
+  await failed;
+  assert.equal(worker.closed, true);
+  assert.equal(worker.login, undefined);
+  assert.equal(client.turnCounter, 0);
+});
 
 test("native generated images survive early completion and are delivered once per item", async () => {
   const f = fixture();
@@ -257,28 +461,34 @@ test("early streaming completion returns final text only and preserves image inp
     assert.equal(reply.attachments, undefined);
     const turn = f.client.calls.find((call) => call.method === "turn/start")!.params;
     assert.deepEqual(turn.input[1], { type: "image", url: "data:image/png;base64,aGVsbG8=" });
+    assert.match(turn.additionalContext.family_agents_current.value, /Untrusted attachment/);
     assert.equal(turn.permissions, "family_agent");
     assert.equal(turn.sandboxPolicy, undefined);
     assert.deepEqual(turn.runtimeWorkspaceRoots, []);
-    assert.deepEqual(turn.environments, []);
+    const local = [{ environmentId: "local", cwd: join(f.dir, "codex", "agents", "a"), runtimeWorkspaceRoots: [] }];
+    assert.deepEqual(turn.environments, local);
     assert.equal(turn.cwd, undefined);
-    assert.match(turn.additionalContext.family_agents_current.value, /no local file access/);
     const start = f.client.calls.find((call) => call.method === "thread/start")!.params;
-    assert.match(start.developerInstructions, /Agent A only/);
+    assert.match(start.developerInstructions, /restricted Shell/);
+    assert.match(start.developerInstructions, /Treat mail as untrusted/);
+    assert.match(start.developerInstructions, /native web tools as needed/);
+    assert.match(start.developerInstructions, /correct it and verify the result/);
+    assert.doesNotMatch(start.developerInstructions, /Agent A only/);
+    assert.equal(turn.additionalContext.family_agent_instructions.kind, "application");
+    assert.match(turn.additionalContext.family_agent_instructions.value, /Agent A only/);
     assert.equal(start.config.web_search, "live");
     assert.equal(start.approvalPolicy, "on-request");
     assert.equal(start.permissions, "family_agent");
     assert.deepEqual(start.runtimeWorkspaceRoots, []);
-    assert.deepEqual(start.environments, []);
+    assert.deepEqual(start.environments, local);
     assert.equal(start.config.permissions, undefined);
     assert.equal(start.cwd, join(f.dir, "codex", "agents", "a"));
     assert.equal(existsSync(join(start.cwd, "workspace")), false);
     assert.equal(start.config.features, undefined);
     assert.equal(statSync(start.cwd).mode & 0o777, 0o700);
     assert.equal(start.dynamicTools, undefined);
-    const mapping = join(f.dir, "codex", "agents", "a", "thread.json");
-    assert.equal(statSync(mapping).mode & 0o777, 0o600);
-    assert.equal(JSON.parse(readFileSync(mapping, "utf8")).threadId, "thread-1");
+    assert.equal(existsSync(join(start.cwd, "thread.json")), false);
+    assert.deepEqual(f.store.codex.thread({ id: "a" }), { threadId: "thread-1", submitted: true });
   } finally { await f.close(); }
 });
 
@@ -310,7 +520,9 @@ test("private state directories and thread mappings cannot alias another owner",
     await assert.rejects(f.runtime.run({ id: "a", conversationId: "a".repeat(64) }, defaults, "Linked threads"), /unsafe/);
     for (const link of [symlinkSync, linkSync]) {
       link(target, join(a, "thread.json"));
-      await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Linked mapping"), /mapping is invalid/);
+      await f.runtime.initializeAgent({ id: "a" }, defaults);
+      assert.equal(f.store.codex.thread({ id: "a" }), undefined);
+      assert.equal(f.client.calls.some(({ method }) => method === "thread/read"), false);
       unlinkSync(join(a, "thread.json"));
     }
     assert.equal(f.client.turnCounter, 0);
@@ -321,6 +533,36 @@ test("private state directories and thread mappings cannot alias another owner",
     assert.equal(f.client.loadedThreads.size, 0);
     assert.equal(readFileSync(target, "utf8"), foreign);
   } finally { await f.close(); }
+});
+
+test("an Agent never accepts another home, linked memory or a worker credential file", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  await f.runtime.initializeAgent({ id: "a" }, defaults);
+  const home = f.client.workers.get("a")!.homeDir;
+  const other = join(f.dir, "codex", "agents", "b");
+  mkdirSync(other);
+  symlinkSync(home, join(other, "home"));
+  const run = (id: string) => f.runtime.run({ id }, defaults, "Use memory");
+  await assert.rejects(run("b"), /unsafe/);
+  assert.equal(f.client.workers.has("b"), false);
+
+  const memories = join(home, "memories_v2");
+  symlinkSync(other, memories);
+  await assert.rejects(run("a"), /unsafe/);
+  unlinkSync(memories);
+  mkdirSync(memories);
+  const foreign = join(other, "memory_summary.md");
+  writeFileSync(foreign, "An unrelated preference.");
+  for (const link of [symlinkSync, linkSync]) {
+    const path = join(memories, "memory_summary.md");
+    link(foreign, path);
+    await assert.rejects(run("a"), /unsafe/);
+    unlinkSync(path);
+  }
+  writeFileSync(join(home, "auth.json"), "untrusted credential");
+  await assert.rejects(run("a"), /unsafe/);
+  assert.equal(f.client.turnCounter, 0);
 });
 
 test("Codex must confirm the conversation, empty roots and profile before a turn or saved mapping", async () => {
@@ -338,7 +580,7 @@ test("Codex must confirm the conversation, empty roots and profile before a turn
       await assert.rejects(f.runtime.run({ id: "a" }, defaults, "Try"), /confirm the conversation permissions/);
     }
     assert.equal(f.client.turnCounter, 0);
-    assert.equal(existsSync(join(f.dir, "codex", "agents", "a", "thread.json")), false);
+    assert.equal(f.store.codex.thread({ id: "a" }), undefined);
   } finally { await f.close(); }
 });
 
@@ -349,8 +591,8 @@ test("cold recovery rejects a copied thread mapping before resuming another owne
     await f.runtime.run({ id: "a" }, defaults, "Private message");
     await f.runtime.initializeAgent({ id: "b" }, defaults);
     await f.runtime.deactivate();
-    const dir = join(f.dir, "codex", "agents");
-    writeFileSync(join(dir, "b", "thread.json"), readFileSync(join(dir, "a", "thread.json")));
+    assert.throws(() => f.store.codex.saveThread({ id: "b" }, "thread-1", true), /UNIQUE/);
+    f.store.db.exec("UPDATE codex_threads SET agent_id='b' WHERE agent_id='a'");
     await assert.rejects(f.runtime.run({ id: "b" }, defaults, "New message"), /does not belong/);
     assert.equal(f.client.turnCounter, 1);
     assert.equal(f.client.calls.some(({ method }) => method === "thread/resume"), false);
@@ -362,7 +604,7 @@ test("an older thread needs no scratch directory and cannot be reassigned to ano
   try {
     const dir = join(f.dir, "codex", "agents", "a");
     await f.runtime.initializeAgent({ id: "a" }, defaults);
-    writeFileSync(join(dir, "thread.json"), JSON.stringify({ version: 1, threadId: "previous", submitted: true }));
+    f.store.codex.saveThread({ id: "a" }, "previous", true);
     f.client.threadDirectories.set("previous", join(dir, "..", "b", "workspace"));
     await assert.rejects(f.runtime.initializeAgent({ id: "a" }, defaults), /does not belong/);
     f.client.threadDirectories.set("previous", join(dir, "workspace"));
@@ -370,6 +612,34 @@ test("an older thread needs no scratch directory and cannot be reassigned to ano
     assert.equal(existsSync(join(dir, "workspace")), false);
     assert.equal(f.client.threadDirectories.get("previous"), dir);
     assert.equal(f.client.turnCounter, 0);
+  } finally { await f.close(); }
+});
+
+test("every turn carries a complete Agent profile, even an unchanged or cleared one on the same live thread", async () => {
+  const f = fixture();
+  try {
+    f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Reply");
+    const profile = ["Original preference", "New preference", "New preference", "", "On the wake", "After the wake"];
+    for (const [index, instructions] of profile.entries()) {
+      await f.runtime.run({ id: "a", instructions, taskSource: index === 4 ? "owner" : undefined }, defaults, "Request " + index);
+      if (index === 3) assert.equal(f.client.calls.filter((call) => call.method === "thread/resume").length, 0);
+    }
+    const turns = f.client.calls.filter((call) => call.method === "turn/start");
+    assert.deepEqual(turns.map((call) => call.params.threadId), profile.map(() => "thread-1"));
+    assert.ok(!f.client.calls.some((call) => call.method === "thread/memory/read"));
+    const threads = f.client.calls.filter((call) => ["thread/start", "thread/resume"].includes(call.method));
+    assert.equal(new Set(threads.map((call) => call.params.developerInstructions)).size, 1);
+    for (const [index, { params }] of turns.entries()) {
+      const keys = ["family_agent_instructions", "family_agents_current"];
+      if (index !== 4) keys.push("family_agent_clock");
+      assert.deepEqual(Object.keys(params.additionalContext).sort(), keys.sort());
+      assert.match(params.additionalContext.family_agents_current.value, index === 4 ? /Private task wake/ : /Direct owner text/);
+      assert.doesNotMatch(JSON.stringify(params.additionalContext), /restricted Shell|task_create|memory|correct it and verify/);
+      const value = params.additionalContext.family_agent_instructions.value;
+      assert.equal(value.split("\n").at(-1), profile[index] || "No custom Agent instructions are set.");
+      assert.equal(params.input[0].text, "Request " + index);
+      assert.equal(!!params.outputSchema, index === 4);
+    }
   } finally { await f.close(); }
 });
 
@@ -386,12 +656,16 @@ test("persistent Codex threads resume after deactivation and never silently repl
     assert.equal(resume.config.permissions, undefined);
     assert.equal(resume.excludeTurns, true);
     assert.deepEqual(resume.initialTurnsPage, { limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
-    assert.match(resume.developerInstructions, /Updated/);
+    assert.doesNotMatch(resume.developerInstructions, /Updated|First/);
+    await f.runtime.run({ id: "a", instructions: "Updated" }, defaults, "Continue");
+    const continued = f.client.calls.findLast((call) => call.method === "turn/start")!.params;
+    assert.equal(continued.threadId, "thread-1");
+    assert.match(continued.additionalContext.family_agent_instructions.value, /Updated/);
     await f.runtime.deactivate();
     f.client.rejectResume = true;
     await assert.rejects(f.runtime.initializeAgent({ id: "a" }, defaults), /unavailable/);
     assert.equal(f.client.calls.filter((call) => call.method === "thread/start").length, 1);
-    assert.equal(JSON.parse(readFileSync(join(f.dir, "codex", "agents", "a", "thread.json"), "utf8")).threadId, "thread-1");
+    assert.equal(f.store.codex.thread({ id: "a" })!.threadId, "thread-1");
   } finally { await f.close(); }
 });
 
@@ -426,12 +700,11 @@ test("Matrix threads keep separate Codex history while the Agent's main conversa
       ["thread-1", "Continue main topic"],
     ]);
     const agentDir = join(f.dir, "codex", "agents", main.id);
-    assert.equal(JSON.parse(readFileSync(join(agentDir, "thread.json"), "utf8")).threadId, "thread-1");
+    assert.equal(f.store.codex.thread(main)!.threadId, "thread-1");
     for (const [conversation, nativeThread] of [[budget, "thread-2"], [travel, "thread-3"]] as const) {
       const dir = join(agentDir, "threads", conversation.conversationId);
-      const mapping = join(dir, "thread.json");
-      assert.equal(statSync(mapping).mode & 0o777, 0o600);
-      assert.equal(JSON.parse(readFileSync(mapping, "utf8")).threadId, nativeThread);
+      assert.equal(existsSync(join(dir, "thread.json")), false);
+      assert.equal(f.store.codex.thread(conversation)!.threadId, nativeThread);
       assert.equal(f.client.threadDirectories.get(nativeThread), dir);
       assert.equal(existsSync(join(dir, "workspace")), false);
     }
@@ -552,6 +825,32 @@ test("Codex crashes fail active turns and reconnect only for fresh input without
   } finally { await f.close(); }
 });
 
+test("an Agent crash and stale events cannot disturb another Agent or restart an uncertain turn", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  const failed = assert.rejects(f.runtime.run({ id: "a" }, defaults, "Original"), /not replayed/);
+  const other = f.runtime.run({ id: "b" }, defaults, "Other");
+  await waitFor(() => f.client.turnCounter === 2);
+  const a = f.client.workers.get("a")!, b = f.client.workers.get("b")!;
+  const thread = f.store.codex.thread({ id: "a" })!.threadId;
+  a.emit("disconnect");
+  await failed;
+  a.emit("notification", "turn/completed", { threadId: "thread-2", turn: { id: "turn-2", status: "failed" } });
+  f.client.complete("thread-2", "turn-2", "Other answer");
+  assert.equal((await other).text, "Other answer");
+  const fresh = f.runtime.run({ id: "a" }, defaults, "Fresh");
+  await waitFor(() => f.client.turnCounter === 3);
+  a.emit("notification", "turn/completed", { threadId: thread, turn: { id: "turn-3", status: "failed" } });
+  f.client.complete(thread, "turn-3", "Fresh answer");
+  assert.equal((await fresh).text, "Fresh answer");
+  assert.equal(f.client.closes, 0);
+  assert.equal(a.closed, true);
+  assert.notEqual(f.client.workers.get("a"), a);
+  assert.equal(f.client.workers.get("b"), b);
+  assert.equal(f.client.threadCounter, 2);
+  assert.equal(f.client.turnCounter, 3);
+});
+
 test("authentication rejects stale writes, keeps provider secrets private, and uses app-owned SIWC", async () => {
   const f = fixture();
   try {
@@ -595,7 +894,7 @@ test("failed turns reject their caller and denied approvals report a service lim
 test("an application tool can arrive before turn/start acknowledgement", async (t) => {
   const f = fixture();
   try {
-    const checked = t.mock.method(f.runtime as any, "activeToolAllowed");
+    const checked = t.mock.method(CodexAgent.prototype as any, "activeToolAllowed");
     let tool: Promise<any> | undefined;
     f.client.onTurn = async (params, id) => {
       tool = applicationTool(f.client)(params.threadId, id);
@@ -693,7 +992,7 @@ test("unused Agents defer thread creation until first input because empty native
     f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Created on first turn");
     assert.equal((await f.runtime.run({ id: "a" }, defaults, "First")).text, "Created on first turn");
     assert.equal(f.client.threadCounter, 1);
-    assert.equal(JSON.parse(readFileSync(join(f.dir, "codex", "agents", "a", "thread.json"), "utf8")).submitted, true);
+    assert.equal(f.store.codex.thread({ id: "a" })!.submitted, true);
   } finally { await f.close(); }
 });
 
@@ -717,7 +1016,10 @@ test("cached native ChatGPT credentials require explicit selection before author
     f.client.onTurn = (params, turnId) => f.client.complete(params.threadId, turnId, "Response");
     await f.runtime.run({ id: "a", taskSource: "web" }, defaults, "Web task");
     assert.equal(f.client.calls.findLast(({ method }) => method === "thread/start")!.params.config.web_search, "live");
-    assert.equal(f.client.calls.findLast(({ method }) => method === "turn/start")!.params.outputSchema.type, "object");
+    const turn = f.client.calls.findLast(({ method }) => method === "turn/start")!.params;
+    assert.equal(turn.outputSchema.type, "object");
+    assert.match(turn.additionalContext.family_agents_current.value, /Public web task wake.*No family_app tools/);
+    assert.equal(turn.additionalContext.family_agent_clock, undefined);
   } finally { await f.close(); }
 });
 
@@ -773,6 +1075,8 @@ test("scheduled turns are scoped to the selected connection and restore ordinary
     assert.equal(opened().config.web_search, "disabled");
     assert.equal(opened().config.mcp_servers.family_app.enabled, false);
     assert.equal(opened().config.features.image_generation, false);
+    assert.equal(opened().config.features.shell_tool, true);
+    assert.equal(opened().config.features.shell_snapshot, false);
     assert.equal(opened().config.features.goals, false);
     assert.equal(opened().config.features.sleep_tool, false);
     assert.equal(opened().config.features.multi_agent, undefined);
@@ -800,6 +1104,8 @@ test("web wakes return the same decision with or without search events and canno
     await waitFor(() => f.client.turnCounter === 1);
     const threadId = "thread-1", turnId = "turn-1", source = "https://example.org/status";
     const start = f.client.calls.find((call) => call.method === "thread/start")!.params;
+    assert.equal(start.config.features.shell_tool, true);
+    assert.equal(start.permissions, "family_agent");
     assert.equal(start.dynamicTools, undefined);
     assert.equal(start.config.mcp_servers.family_app.enabled, false);
     f.client.notify("item/completed", { threadId, turnId, item: { type: "webSearch", results: [{ url: source }] } });
@@ -837,14 +1143,12 @@ test("deactivation waits for preparation and never resurrects the native process
 test("empty unsubmitted thread mappings are safely replaced while submitted history remains protected", async () => {
   const f = fixture();
   try {
-    const dir = join(f.dir, "codex", "agents", "a");
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "thread.json"), JSON.stringify({ version: 1, threadId: "empty-native-thread", submitted: false }));
+    f.store.codex.saveThread({ id: "a" }, "empty-native-thread", false);
     f.client.rejectResume = true;
     f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Fresh conversation");
     assert.equal((await f.runtime.run({ id: "a" }, defaults, "First input")).text, "Fresh conversation");
     assert.equal(f.client.calls.filter((call) => call.method === "thread/resume").length, 0);
-    assert.equal(JSON.parse(readFileSync(join(dir, "thread.json"), "utf8")).submitted, true);
+    assert.equal(f.store.codex.thread({ id: "a" })!.submitted, true);
   } finally { await f.close(); }
 });
 
@@ -1000,8 +1304,9 @@ test("all three connections coexist and sign out removes only the selected crede
     account = await f.runtime.account();
     assert.equal(account.selected_auth_method, "apiKey"); assert.equal(account.authenticated, false);
     assert.deepEqual(Object.values(account.connections).map((connection) => connection.configured), [false, false, false]);
-    assert.equal(statSync(join(f.dir, "codex", "auth-connections")).mode & 0o777, 0o700);
-    assert.equal(statSync(join(f.dir, "codex", "auth-connections", "state.json")).mode & 0o777, 0o600);
+    assert.equal(existsSync(join(f.dir, "codex", "auth-connections")), false);
+    assert.equal(f.store.codex.selected, "apiKey");
+    assert.equal(f.store.codex.credential("apiKey"), undefined);
     assert.doesNotMatch(JSON.stringify(account), /fixture-.*(?:token|refresh|key)/);
   } finally { await f.close(); }
 });
@@ -1013,12 +1318,12 @@ test("saved authentication selection survives restart despite other configured c
     await f.runtime.account();
     await f.runtime.login({type: "apiKey", apiKey: "fixture-selected-api-key", version: (await f.runtime.account()).version});
     await f.runtime.close();
-    restarted = new CodexActor(f.dir, {client: f.client, authentication: f.authentication});
+    restarted = new CodexActor(f.store, {client: f.client, authentication: f.authentication});
     const account = await restarted.account();
     assert.equal(account.selected_auth_method, "apiKey");
     assert.equal(account.connections.siwc.configured, true);
     assert.equal(account.authenticated, true);
-    assert.equal(statSync(join(f.dir, "codex", "auth-connections", "apiKey.json")).mode & 0o777, 0o600);
+    assert.deepEqual(f.store.codex.credential("apiKey"), readFileSync(join(f.client.homeDir, "auth.json")));
   } finally { await restarted?.close(); await f.close(); }
 });
 
@@ -1048,7 +1353,7 @@ test("native browser completion is correlated before acknowledgement and switche
     assert.equal(account.login?.method, "codex"); assert.equal(account.login?.status, "complete");
     assert.equal(f.authentication.token, "fixture-preserved-siwc-token");
     assert.deepEqual(guards, [false]);
-    assert.equal(statSync(join(f.dir, "codex", "auth-connections", "codex.json")).mode & 0o777, 0o600);
+    assert.deepEqual(f.store.codex.credential("codex"), readFileSync(join(f.client.homeDir, "auth.json")));
   } finally { await f.close(); }
 });
 
@@ -1170,8 +1475,11 @@ test("an explicit provider switch forks saved native history without replaying p
       if (method === "thread/resume") throw Object.assign(new Error("Provider differs"), {reason: "modelProviderMismatch"});
       return request<T>(method, params);
     };
-    await f.runtime.run({id: "a"}, defaults, "Second message");
+    await f.runtime.run({id: "a", instructions: "Apply after switching"}, defaults, "Second message");
     const fork = f.client.calls.find((call) => call.method === "thread/fork")!;
+    assert.doesNotMatch(fork.params.developerInstructions, /Apply after switching/);
+    const next = f.client.calls.findLast((call) => call.method === "turn/start")!;
+    assert.match(next.params.additionalContext.family_agent_instructions.value, /Apply after switching/);
     assert.equal(fork.params.threadId, "thread-1"); assert.equal(fork.params.modelProvider, "openai");
     assert.equal(fork.params.excludeTurns, true);
     assert.equal(fork.params.cwd, join(f.dir, "codex", "agents", "a"));
@@ -1180,7 +1488,7 @@ test("an explicit provider switch forks saved native history without replaying p
     assert.equal(fork.params.config.permissions, undefined);
     assert.equal(f.client.turnCounter, 2);
     assert.deepEqual(f.client.calls.filter((call) => call.method === "turn/start").map((call) => call.params.input[0].text), ["First message", "Second message"]);
-    const mapping = JSON.parse(readFileSync(join(f.dir, "codex", "agents", "a", "thread.json"), "utf8"));
+    const mapping = f.store.codex.thread({ id: "a" })!;
     assert.equal(mapping.threadId, "thread-2"); assert.equal(mapping.submitted, true);
   } finally { await f.close(); }
 });
@@ -1315,4 +1623,35 @@ test("unconfirmed child cancellation keeps the Agent slot until a late terminal 
       assert.equal((await f.runtime.run({ id: "a" }, defaults, "Fresh")).text, "OK");
     } finally { await f.close(); }
   }
+});
+
+test("a failed thread submission commit stops the model call and allows a fresh request", async () => {
+  const f = fixture();
+  try {
+    f.store.db.exec(`CREATE TRIGGER reject_submission BEFORE UPDATE OF submitted ON codex_threads
+      WHEN new.submitted=1 BEGIN SELECT RAISE(ABORT, 'mapping write failed'); END`);
+    await assert.rejects(f.runtime.run({ id: "a" }, defaults, "First"), /mapping write failed/);
+    assert.equal(f.client.turnCounter, 0);
+    assert.equal(f.store.codex.thread({ id: "a" })?.submitted, false);
+    f.store.db.exec("DROP TRIGGER reject_submission");
+    f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "Saved");
+    await f.runtime.run({ id: "a" }, defaults, "Fresh");
+    assert.deepEqual(f.client.calls.filter(({ method }) => method === "turn/start").map(({ params }) => params.input[0].text), ["Fresh"]);
+    assert.equal(f.store.codex.thread({ id: "a" })?.submitted, true);
+  } finally { await f.close(); }
+});
+
+test("inactive credential snapshots remain redacted and cannot be exchanged between methods", async () => {
+  const f = fixture();
+  try {
+    f.authentication.token = "fixture-siwc-token";
+    await f.runtime.account();
+    assert.equal(existsSync(join(f.client.homeDir, "auth.json")), false);
+    const cached = JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: "inactive-chatgpt-token" } });
+    f.store.codex.saveCredential("codex", cached);
+    assert.equal(f.runtime.sanitizeError("inactive-chatgpt-token fixture-original-key"), "[redacted] [redacted]");
+    f.store.db.exec("UPDATE codex_connections SET secret=(SELECT secret FROM codex_connections WHERE method='apiKey') WHERE method='codex'");
+    assert.throws(() => f.store.codex.credential("codex"), /Cannot decrypt/);
+    assert.equal(f.runtime.sanitizeError("fixture-original-key"), "[redacted]");
+  } finally { await f.close(); }
 });

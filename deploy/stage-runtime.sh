@@ -24,6 +24,10 @@ install -m 0755 "$gateway" "$target/bin/family-matrix-gateway"
 if [ -n "${CODEX_DIST:-}" ]; then
     test -x "$CODEX_DIST/bin/codex"
     test -x "$CODEX_DIST/bin/codex-code-mode-host"
+    test -x "$CODEX_DIST/bin/codex-exec-server"
+    test -x "$CODEX_DIST/codex-resources/bwrap"
+    test -x "$CODEX_DIST/codex-path/rg"
+    test -s "$CODEX_DIST/codex-package.json"
     mkdir "$target/codex"
     cp -R "$CODEX_DIST/bin" "$CODEX_DIST/codex-resources" "$CODEX_DIST/codex-path" \
         "$CODEX_DIST/codex-package.json" "$target/codex/"

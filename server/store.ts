@@ -1,5 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, chmodSync } from "node:fs";
+import { mkdirSync, chmodSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   randomUUID,
@@ -7,12 +7,15 @@ import {
   createDecipheriv,
   randomBytes,
 } from "node:crypto";
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
 
 import { AppError } from "./validation.js";
 import { ActorHost, transaction, type Delivery } from "./actor-host.js";
 import type { Route, FamilyMail } from "./conversation.js";
 import { ScheduleStore, familyTimeZone } from "./schedules.js";
+import { CodexStore } from "./codex-store.js";
+import { prepareCodexMigration, finishCodexMigration } from "./codex-migration.js";
+
+const schemaVersion = 10;
 
 export interface Person {
   id: string;
@@ -52,37 +55,65 @@ export class Store {
   private transport?: ReadonlyMap<string, Transport>;
   private deliveryErrors?: ReadonlyMap<string, string>;
   readonly schedules: ScheduleStore;
+  readonly codex: CodexStore;
 
   constructor(public dir: string, readonly now: () => number = Date.now) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     chmodSync(dir, 0o700);
-    const keyPath = join(dir, "credentials.key");
-    if (!existsSync(keyPath))
-      writeFileSync(keyPath, randomBytes(32), { mode: 0o600, flag: "wx" });
-    this.key = readFileSync(keyPath);
-    chmodSync(keyPath, 0o600);
     this.db = new DatabaseSync(join(dir, "application.sqlite"));
-    chmodSync(join(dir, "application.sqlite"), 0o600);
     try {
+      chmodSync(join(dir, "application.sqlite"), 0o600);
+      const version = Number(this.db.prepare("PRAGMA user_version").get()!.user_version);
+      if (version > schemaVersion) throw new Error("This database requires a newer version of Family Agents.");
+      this.key = this.credentialKey();
       this.db.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
+      const importCodex = version < 8 ? prepareCodexMigration(this) : undefined;
       const migrated = this.transaction(() => {
-        const version = Number(this.db.prepare("PRAGMA user_version").get()!.user_version);
-        if (version > 6) throw new Error("This database requires a newer version of Family Agents.");
         this.schema();
+        const codex = new CodexStore(this);
+        // Never import old files with a different key from the one protecting this database.
+        const sample = this.db.prepare(`SELECT agent_id AS context,secret FROM credentials
+          UNION ALL SELECT 'mailbox:' || person_id,mailbox FROM gmail_connections
+          UNION ALL SELECT 'codex:' || method,secret FROM codex_connections LIMIT 1`).get();
+        if (sample) {
+          try { this.decryptBytes(String(sample.context), sample.secret as Uint8Array); }
+          catch { throw new Error("Cannot decrypt saved credentials. Restore the matching credentials.key and database."); }
+        }
+        importCodex?.(codex);
+        if (version < 10) codex.markSharedThreads();
         const host = new ActorHost<FamilyMail>(this.db, now);
         const schedules = new ScheduleStore(this.db, {
           now, defaultTimeZone: familyTimeZone(), toolBinding: (scope) => this.gmailBinding(scope),
         }, host);
         if (version === 0) this.migrateMessages(host);
-        if (version < 6) this.db.exec("PRAGMA user_version=6");
-        return { host, schedules };
+        if (version < schemaVersion) this.db.exec(`PRAGMA user_version=${schemaVersion}`);
+        return { host, schedules, codex };
       });
       this.host = migrated.host;
       this.schedules = migrated.schedules;
+      this.codex = migrated.codex;
+      finishCodexMigration(this);
     } catch (error) {
       this.db.close();
       throw error;
     }
+  }
+
+  private credentialKey() {
+    const path = join(this.dir, "credentials.key");
+    const info = lstatSync(path, { throwIfNoEntry: false });
+    if (!info) {
+      for (const table of ["credentials", "gmail_connections", "codex_connections"]) {
+        if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) &&
+            this.db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get())
+          throw new Error("Restore the matching credentials.key before opening this database.");
+      }
+      writeFileSync(path, randomBytes(32), { mode: 0o600, flag: "wx" });
+    } else if (!info.isFile() || info.nlink !== 1 || info.size !== 32) {
+      throw new Error("Invalid credentials.key. Restore the matching key from backup.");
+    }
+    chmodSync(path, 0o600);
+    return readFileSync(path);
   }
 
   private schema() {
@@ -188,7 +219,7 @@ export class Store {
     if (a.version !== version)
       throw new AppError(
         409,
-        "This Agent changed in another browser. Reload before saving.",
+        "This Agent changed. Reload before saving.",
       );
     return a;
   }
@@ -199,13 +230,16 @@ export class Store {
     return row ? this.decrypt(id, row.secret) : "";
   }
   decrypt(id: string, secret: Uint8Array) {
+    return this.decryptBytes(id, secret).toString();
+  }
+  decryptBytes(id: string, secret: Uint8Array) {
     const b = Buffer.from(secret);
     const d = createDecipheriv("aes-256-gcm", this.key, b.subarray(0, 12));
     d.setAAD(Buffer.from(id));
     d.setAuthTag(b.subarray(-16));
-    return Buffer.concat([d.update(b.subarray(12, -16)), d.final()]).toString();
+    return Buffer.concat([d.update(b.subarray(12, -16)), d.final()]);
   }
-  encrypt(id: string, value: string) {
+  encrypt(id: string, value: string | Buffer) {
     const nonce = randomBytes(12);
     const c = createCipheriv("aes-256-gcm", this.key, nonce);
     c.setAAD(Buffer.from(id));
@@ -328,9 +362,15 @@ export class Store {
     });
   }
 
-  sent(mail: Delivery<FamilyMail, "matrix">) {
+  sent(mail: Delivery<FamilyMail, "matrix">, proposal = false) {
     this.host.receive(mail, () => {
       this.db.prepare("UPDATE outbox SET sent=1 WHERE agent_id=? AND id=?").run(mail.target, mail.key);
+      // A message already in the inbox when the proposal was delivered cannot approve it.
+      if (proposal) this.db.prepare(`UPDATE outbox SET payload=json_set(payload,'$.instruction_proposal.delivered',1)
+        WHERE agent_id=? AND id=? AND json_extract(payload,'$.instruction_proposal.event')=(
+          SELECT i.event_id FROM inbox i WHERE i.agent_id=outbox.agent_id AND i.room_id=outbox.room_id
+            AND json_extract(i.payload,'$.thread_root_id') IS json_extract(outbox.payload,'$.thread_root_id')
+          ORDER BY i.rowid DESC LIMIT 1)`).run(mail.target, mail.key);
     });
   }
   close() {

@@ -1,0 +1,34 @@
+abi <abi/4.0>,
+#include <tunables/global>
+
+# The container runs without capabilities. Bubblewrap mounts inside its own
+# unprivileged user and mount namespaces. The login owner never needs them.
+profile family-agents flags=(attach_disconnected,mediate_deleted) {
+  file,
+  capability,
+  network inet,
+  network inet6,
+  network netlink,
+  unix,
+  signal (receive),
+  signal (send) peer=family-agents,
+  ptrace peer=family-agents,
+
+  userns,
+  mount fstype=(tmpfs,devpts,proc),
+  mount options=(rbind,silent),
+  mount options=(rprivate,silent),
+  mount options=(rslave,silent),
+  remount options in (bind,silent,ro,nosuid,nodev,noexec,relatime,noatime,nodiratime),
+  pivot_root,
+  umount,
+
+  # Docker's masks prevent a fresh procfs in a private PID namespace.
+  # Enforce sensitive paths here for both the container and its sandboxes.
+  deny @{PROC}{acpi,asound,scsi}/** rwklx,
+  deny @{PROC}{interrupts,kcore,keys,latency_stats,sched_debug,sysrq-trigger,timer_list,timer_stats} rwklx,
+  deny @{PROC}{bus,fs,irq,sys}/** wklx,
+  deny /sys/** wklx,
+  deny /sys/{kernel/security,firmware,devices/virtual/powercap}/** r,
+  deny /sys/devices/system/cpu/**/thermal_throttle/** r,
+}

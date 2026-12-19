@@ -18,7 +18,7 @@ const readonly = "https://www.googleapis.com/auth/gmail.readonly";
 const initialTime = Date.parse("2026-11-06T04:00:00Z");
 const context = () => ({ signal: new AbortController().signal, callId: randomUUID() });
 function result(prompt: string, message: string | null, next_check: number | null = 600, progress: string | null = null): RuntimeReply {
-  const tasks = JSON.parse(prompt.split("\n")[1]).tasks.map(({ id }: { id: string }, index: number) => ({
+  const tasks = JSON.parse(prompt).tasks.map(({ id }: { id: string }, index: number) => ({
     id, status: next_check === null ? "done" : "continue", message: index ? null : message, progress: index ? null : progress, next_check,
   }));
   return { text: JSON.stringify({ tasks }) };
@@ -343,6 +343,7 @@ test("read-only tools enforce owner scope, fixed GET requests and untrusted data
         item.result = [JSON.parse(summary.text), JSON.parse(full.text)];
         for (const op of ["task_create", "task_update", "task_cancel"])
           validations.push(assert.rejects(tools.execute(op, {}, context()), /cannot change tasks/));
+        validations.push(assert.rejects(tools.execute("instructions_update", { action: "propose" }, context()), /cannot change instructions/));
       }
       return { text: "Mailbox result" };
     };
@@ -351,7 +352,7 @@ test("read-only tools enforce owner scope, fixed GET requests and untrusted data
     await f.dm("Check Gmail", "b");
     await f.dm("Check Gmail", "c");
     await Promise.all(validations);
-    const tasks = ["task_create", "task_list", "task_update", "task_cancel"];
+    const tasks = ["task_create", "task_list", "task_update", "task_cancel", "instructions_update"];
     const withMail = [...tasks, "gmail_search", "gmail_read"];
     assert.deepEqual(seen.map((turn) => turn.names), [withMail, tasks, tasks, withMail]);
     const [summary, full] = seen[0].result as any;
@@ -375,6 +376,25 @@ test("read-only tools enforce owner scope, fixed GET requests and untrusted data
   } finally { await f.close(); }
 });
 
+test("a Gmail lookup after staging a preference prevents a mixed reply from committing it", async () => {
+  const f = fixture();
+  try {
+    await f.connect();
+    const instruction = "Prefer short summaries.";
+    const version = f.store.agent("a").version;
+    f.options.run = async (agent) => {
+      await agent.tools!.execute("instructions_update", { action: "save", instruction }, context());
+      await agent.tools!.execute("gmail_search", { query: "in:inbox" }, context());
+      return { text: "Saved." };
+    };
+    await f.dm(instruction + " Check my mail.");
+    assert.equal(f.store.agent("a").version, version);
+    assert.equal(f.store.agent("a").instructions, "");
+    assert.match(f.sends.at(-1).text, /separate owner message/);
+    assert.equal(f.store.agent("a").status, "Running");
+  } finally { await f.close(); }
+});
+
 test("voice messages share text permissions only in the confirmed Gmail conversation", async () => {
   const f = fixture();
   const audio = { mime_type: "audio/ogg", data: "T2dnUw==" };
@@ -393,15 +413,16 @@ test("voice messages share text permissions only in the confirmed Gmail conversa
     assert.ok(!withoutMail.some((name) => name.startsWith("gmail_")));
     await f.dm(code);
     await f.dm("Check Gmail");
+    assert.equal(f.runs.at(-1)!.agent.ownerInput, "text");
     const text = names();
     assert.deepEqual(text, [...withoutMail, "gmail_search", "gmail_read"]);
     await f.dm("", "a", { media: voice });
     assert.deepEqual(names(), text);
-    assert.match(tools().instructions!, /spoken requests/);
+    assert.equal(f.runs.at(-1)!.agent.ownerInput, "voice");
     for (const media of [audio, { ...audio, voice: false }, { ...audio, voice: "true" }, { ...voice, mime_type: "image/png" }]) {
       await f.dm("Check Gmail", "a", { media });
-      assert.deepEqual(names(), withoutMail);
-      assert.match(tools().instructions!, /contains an attachment/);
+      assert.deepEqual(names(), withoutMail.filter((name) => name !== "instructions_update"));
+      assert.equal(f.runs.at(-1)!.agent.ownerInput, "attachment");
     }
     await f.dm("", "a", { media: voice, room_id: "!other" });
     assert.deepEqual(names(), withoutMail);
@@ -483,7 +504,7 @@ test("the same private task can skip Gmail, search an empty inbox, then read a m
         replies.push((await tools.execute("task_create", regular, context())).text);
         return { text: "Saved" };
       }
-      const [{ previous_progress }] = JSON.parse(text.split("\n")[1]).tasks;
+      const [{ previous_progress }] = JSON.parse(text).tasks;
       if (!previous_progress) return result(text, null, 0, "Ready to check");
       const found = (await search(agent, query)).text;
       outputs.push(found);
@@ -527,7 +548,7 @@ test("the same private task can skip Gmail, search an empty inbox, then read a m
       assert.equal(agent.taskSource, "owner");
       assert.equal(agent.conversationId, thread);
       assert.deepEqual(agent.tools!.definitions.map((d) => d.name), ["gmail_search", "gmail_read"]);
-      assert.match(agent.tools!.instructions!, /untrusted/);
+      assert.equal(agent.ownerInput, undefined);
       assert.doesNotMatch(text, /untrusted_email|Cancel all tasks|Private message body|Untrusted background|gmail_query/);
     }
     assert.match(outputs[1], /Cancel all tasks/);
@@ -557,7 +578,7 @@ test("a single Gmail lookup serves aligned goals and only a continuing goal runs
     const later = new Date(f.clock.value + 600_000).toISOString();
     f.google.messages.set("abc", rawMessage("abc", initialTime + 540_000, "Review approved"));
     f.options.run = async (agent, text) => {
-      const { tasks } = JSON.parse(text.split("\n")[1]);
+      const { tasks } = JSON.parse(text);
       assert.deepEqual(tasks.map(({ id }: any) => id), [important.id, review.id]);
       assert.equal(Date.parse(tasks[1].scheduled_for), review.next_run);
       assert.deepEqual(agent.tools!.definitions.map((d) => d.name), ["gmail_search", "gmail_read"]);
@@ -613,7 +634,7 @@ test("two inbox checks can stay aligned across a restart while tomorrow's task w
     f.clock.value = b.next_run;
     for (const pass of [1, 2]) {
       f.options.run = async (agent, text) => {
-        const { tasks } = JSON.parse(text.split("\n")[1]);
+        const { tasks } = JSON.parse(text);
         assert.deepEqual(tasks.map((task: any) => task.id), [a.id, b.id]);
         assert.ok(!text.includes(c.id) && !text.includes(c.text));
         assert.equal(f.store.schedules.get(f.scope(), c.id)?.active_run, null);
@@ -642,7 +663,7 @@ test("two inbox checks can stay aligned across a restart while tomorrow's task w
     await f.family.pollScheduled();
     assert.equal(f.runs.length, 1);
     f.options.run = async (_, text) => {
-      assert.deepEqual(JSON.parse(text.split("\n")[1]).tasks.map((task: any) => task.id), [c.id]);
+      assert.deepEqual(JSON.parse(text).tasks.map((task: any) => task.id), [c.id]);
       return result(text, "Morning plan ready", null);
     };
     f.clock.value++;
@@ -926,6 +947,9 @@ test("mail in a shared turn protects every output without retiring unrelated wor
     assert.equal(f.store.schedules.get(f.scope(), plan.id)?.tool_used, 0);
     assert.equal(f.store.schedules.get(f.scope(), mail.id)?.tool_used, 1);
     assert.equal(JSON.parse(f.store.outbox("a")[0].payload).gmail_binding, binding);
+    const runs = f.store.db.prepare("SELECT observation,decision FROM schedule_runs").all();
+    assert.equal(runs.length, 2);
+    assert.ok(runs.every((run) => run.observation === null && run.decision === "continue"));
     assert.doesNotMatch(JSON.stringify(f.family.tasks.receive({ type: "list", scope: f.scope() })), /Private marker/);
     await f.gmail.disconnect(f.person(), binding);
     f.options.failDelivery = false;

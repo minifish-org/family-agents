@@ -1,7 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
-import { join } from "node:path";
+import type { Store } from "./store.js";
 import { EventEmitter } from "node:events";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import { AppError } from "./validation.js";
@@ -58,9 +57,32 @@ type Options = {
   requestTimeoutMs?: number;
 };
 
+export function validHostId(value: string) {
+  return /^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
+}
+
+function validClientId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(value) && value !== DYNAMIC_CLIENT;
+}
+function validTokens(value: Tokens) {
+  return typeof value.access === "string" && !!value.access && typeof value.refresh === "string" && !!value.refresh &&
+    typeof value.idToken === "string" && !!value.idToken && typeof value.expires === "number" && Number.isFinite(value.expires) &&
+    Array.isArray(value.scopes) && value.scopes.every((scope) => typeof scope === "string") && value.scopes.includes(DIRECT_SCOPE);
+}
+
+export function readChatGptState(bytes: Buffer): Stored {
+  const value = JSON.parse(bytes.toString()) as Stored;
+  if (value.version !== 1 || !Array.isArray(value.registrations) || value.registrations.length > 100 ||
+    !value.registrations.every((entry) => typeof entry.id === "string" && validClientId(entry.clientId) &&
+      typeof entry.subject === "string" && !!entry.subject && (entry.email === undefined || typeof entry.email === "string") &&
+      (!entry.tokens || validTokens(entry.tokens))) ||
+    (value.active !== null && !value.registrations.some((entry) => entry.id === value.active)) ||
+    (value.preferred !== null && !value.registrations.some((entry) => entry.id === value.preferred))) throw new Error();
+  return value;
+}
+
 /** Public-client SIWC. Credentials belong to this app, independently of native Codex auth. */
 export class ChatGptAuth extends EventEmitter {
-  private readonly path: string;
   private readonly hostId: string;
   private readonly fingerprintKey = randomBytes(32);
   private readonly fetcher: typeof globalThis.fetch;
@@ -75,45 +97,21 @@ export class ChatGptAuth extends EventEmitter {
   private retryIssuedClientId?: string;
   private closed = false;
 
-  constructor(dataDir: string, private readonly options: Options = {}) {
+  constructor(private readonly store: Store, private readonly options: Options = {}) {
     super();
-    const directory = join(dataDir, "codex", "siwc");
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-    chmodSync(directory, 0o700);
-    this.path = join(directory, "credentials.json");
-    const hostPath = join(directory, "host-id");
-    if (!existsSync(hostPath)) writeFileSync(hostPath, `urn:uuid:${randomUUID()}\n`, { mode: 0o600, flag: "wx" });
-    chmodSync(hostPath, 0o600);
-    this.hostId = readFileSync(hostPath, "utf8").trim();
-    if (!/^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(this.hostId))
-      this.storageInvalid = true;
+    this.hostId = store.codex.hostId;
     this.fetcher = options.fetch ?? globalThis.fetch;
     this.now = options.now ?? Date.now;
-    if (existsSync(this.path)) {
-      chmodSync(this.path, 0o600);
-      try {
-        const value = JSON.parse(readFileSync(this.path, "utf8")) as Stored;
-        if (value.version !== 1 || !Array.isArray(value.registrations) || value.registrations.length > 100 ||
-          !value.registrations.every((entry) => typeof entry.id === "string" && this.validClientId(entry.clientId) &&
-            typeof entry.subject === "string" && !!entry.subject && (!entry.tokens || this.validTokens(entry.tokens))) ||
-          (value.active !== null && !value.registrations.some((entry) => entry.id === value.active)) ||
-          (value.preferred !== null && !value.registrations.some((entry) => entry.id === value.preferred))) throw new Error();
-        this.stored = value;
-      } catch { this.storageInvalid = true; }
-    }
+    try {
+      if (!validHostId(this.hostId)) throw new Error();
+      const bytes = store.codex.credential("siwc");
+      if (bytes) this.stored = readChatGptState(bytes);
+    } catch { this.storageInvalid = true; }
   }
 
   private ready() {
     if (this.closed) throw new AppError(503, "ChatGPT authentication is shutting down.");
     if (this.storageInvalid) throw new AppError(400, "ChatGPT credential storage is invalid. Restore its private backup before continuing.");
-  }
-  private validClientId(value: unknown): value is string {
-    return typeof value === "string" && /^[A-Za-z0-9_-]{1,256}$/.test(value) && value !== DYNAMIC_CLIENT;
-  }
-  private validTokens(value: Tokens) {
-    return typeof value.access === "string" && !!value.access && typeof value.refresh === "string" && !!value.refresh &&
-      typeof value.idToken === "string" && !!value.idToken && typeof value.expires === "number" && Number.isFinite(value.expires) &&
-      Array.isArray(value.scopes) && value.scopes.every((scope) => typeof scope === "string") && value.scopes.includes(DIRECT_SCOPE);
   }
   private active() { return this.stored.registrations.find((entry) => entry.id === this.stored.active); }
 
@@ -249,7 +247,7 @@ export class ChatGptAuth extends EventEmitter {
     const codes = url.searchParams.getAll("code"), ids = url.searchParams.getAll("client_id");
     if (codes.length !== 1 || !codes[0] || ids.length > 1) throw new AppError(400, "The ChatGPT callback is incomplete. Start sign in again.");
     const clientId = ids[0] ?? attempt.issuedClientId;
-    if (!this.validClientId(clientId) || (attempt.issuedClientId && clientId !== attempt.issuedClientId))
+    if (!validClientId(clientId) || (attempt.issuedClientId && clientId !== attempt.issuedClientId))
       throw new AppError(400, "The ChatGPT callback did not return the expected client registration.");
     attempt.issuedClientId = clientId;
     attempt.consuming = true;
@@ -361,11 +359,10 @@ export class ChatGptAuth extends EventEmitter {
     const release = await this.options.beforeCommit?.(reason);
     try {
       validate?.();
-      const temporary = `${this.path}.${randomUUID()}.tmp`;
-      try {
-        writeFileSync(temporary, JSON.stringify(next, null, 2) + "\n", { mode: 0o600, flag: "wx" });
-        renameSync(temporary, this.path);
-      } finally { if (existsSync(temporary)) unlinkSync(temporary); }
+      this.store.transaction(() => {
+        this.store.codex.saveCredential("siwc", JSON.stringify(next));
+        if (reason === "login") this.store.codex.select("siwc");
+      });
       this.stored = next;
       this.emit("changed", reason);
     } finally { if (typeof release === "function") release(); }
@@ -446,8 +443,10 @@ export class ChatGptAuth extends EventEmitter {
   sanitizeError(error: unknown) {
     let text = error instanceof Error ? error.message : String(error);
     const secrets = new Set(this.secrets);
-    for (const entry of this.stored.registrations) if (entry.tokens)
-      for (const value of [entry.tokens.access, entry.tokens.refresh, entry.tokens.idToken]) secrets.add(value);
+    for (const entry of this.stored.registrations) {
+      for (const value of [entry.id, entry.clientId, entry.email, entry.subject]) if (value) secrets.add(value);
+      if (entry.tokens) for (const value of [entry.tokens.access, entry.tokens.refresh, entry.tokens.idToken]) secrets.add(value);
+    }
     for (const secret of [...secrets].sort((a, b) => b.length - a.length)) if (secret.length >= 4) text = text.split(secret).join("[redacted]");
     return text.replace(/https?:\/\/[^\s]+[?&](?:code|id_token_hint|access_token)=[^\s]+/g, "[redacted authentication URL]");
   }

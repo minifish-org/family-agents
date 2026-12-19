@@ -2,7 +2,7 @@
 
 A private, self-hosted control panel for family AI assistants in encrypted Matrix chats.
 
-Give each family member their own assistants, each with a dedicated Matrix account, name, avatar, and instructions. Manage them from the private web panel, then chat through your existing Matrix client. One Codex App Server handles model turns. Family Agents verifies owner-only routing, wakes Agents for saved tasks and delivers replies and generated images.
+Give each family member their own assistants, each with a dedicated Matrix account, name, avatar, and instructions. Manage them from the private web panel, then chat through your existing Matrix client. Each Agent has its own Codex App Server, history and memory. A single login can serve the family. Family Agents verifies owner-only routing, wakes Agents for saved tasks and delivers replies and generated images.
 
 - **Owner-only chat.** Each Agent responds to its owner's verified, encrypted Matrix direct messages.
 - **Persistent conversations.** Codex manages history and automatic context compaction separately for each Agent and Matrix thread.
@@ -35,7 +35,7 @@ Private web control panel
 
 Only encrypted, invite-only, one-to-one direct messages between an Agent and its owner are accepted. Group chats, outsiders, and self messages do not trigger replies. Existing eligible direct conversations are discovered automatically.
 
-Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools manage saved tasks and provide authorized read-only access to Gmail. Agents have no local file access. Shell execution and extension discovery are disabled. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
+Matrix encryption protects messages in transit between clients. The Agent decrypts accepted messages and sends the relevant content to Codex for a response. Application tools manage saved tasks and provide authorized read-only access to Gmail. Codex can run offline commands in an isolated Linux sandbox. Agents have no writable workspace. Extension discovery stays disabled. Native live web search is available when the model and account permit it. A per-turn authenticated loopback bridge inside Node exposes the fixed application tools.
 
 The [actor host](ARCHITECTURE.md) keeps pending owner messages, task wakeups and outbound deliveries in SQLite. A slow model turn occupies one assistant. Other assistants can continue independently. The panel stays available when Codex is unavailable.
 
@@ -46,7 +46,7 @@ Before installing, prepare:
 - An existing Matrix homeserver reachable from the machine running Family Agents. Family Agents does not install or administer a homeserver.
 - A Matrix account for each family member, and a separate existing Matrix account and password for each Agent. Create Agent accounts through your homeserver's normal process.
 - A Matrix client that supports encrypted direct messages.
-- The official `codex-cli 0.177.3` distribution with its matching `codex-code-mode-host` and access to a supported Codex connection. The panel remains usable without model access.
+- Linux with nested unprivileged user namespaces and the official `codex-cli 0.177.3` distribution, including its matching Code Mode host and Bubblewrap. Use a supported Codex connection. The panel remains usable without model access.
 
 To build from source, install:
 
@@ -145,11 +145,29 @@ Each message starts one ordinary Codex turn. The Agent can use tools, check resu
 
 The Agent can read the clock. Native Sleep is disabled, so for work that needs another turn, ask the Agent to [save a task](#tasks-in-your-matrix-conversation). On waking, the Agent reviews due tasks in their original conversations. It can finish individual goals, ask for input, report a blocker or save progress and choose when to check each task again. It can continue on the next clock check or wait for a more useful time. The Agent is free to process messages between wakes.
 
+### Agent instructions
+
+Open **Agent Details → Instructions** to see what applies across this Agent's conversations and scheduled checks. Changes take effect on the next turn, including a turn in an existing Matrix thread. Clearing the field removes the standing preferences. Earlier messages remain in the conversation history. Saving just the instructions keeps Matrix connected.
+
+You can also type “From now on, use metric units.” in your encrypted direct message. Codex can add one line using your wording. For a replacement or removal, quote the line you want to change. Use the panel for larger edits. Keep private facts, mail and credentials out of instructions. Anyone who can open the panel can read them.
+
+If Codex infers a useful preference from your feedback or hears a preference in a voice message, it can show you the proposed change first. To accept it, type the requested phrase as your next message in that conversation. A different reply, a newer Agent version or an intervening message from the Agent invalidates the suggestion. Task checks and attachments cannot edit instructions.
+
+If a saved preference changes while you have the editor open, an untouched field refreshes automatically. If you have a draft, compare both versions and choose **Use latest** or **Keep my draft** before saving.
+
+### Agent memory
+
+An Agent can remember useful context across its main chat, Matrix threads and scheduled checks. Each Agent has a separate Codex memory even when two Agents use the same login. Codex decides which memories to use. It can supply a summary to a new conversation and search memory on demand in an existing conversation or scheduled check. The Host never reads or adds a memory summary to a turn.
+
+Codex can save a note and search it immediately. It can also extract information from eligible idle conversations in the background. Timing and availability depend on Codex, account limits and the selected model. Background work can use additional quota. The native Memory worker can use offline Shell to read its extraction files and update a combined summary inside the Agent’s memory directory. Notes and individual conversation summaries remain searchable while consolidation is pending.
+
+Existing conversations may continue without the latest memory summary. To set, review or clear a preference for the very next message or check, use **Instructions**. Edits preserve existing history and memory.
+
 ### Connect your Gmail account
 
 This is optional. Each Person supplies their own Google Cloud client and authorizes their own mailbox. There is no shared Google client to configure in the deployment. One grant covers **one Agent in the encrypted owner DM where you confirm it**, including threads in that room.
 
-**Before connecting**, review the shared Codex connection in Settings. Matching sender names, subjects, timestamps, snippets and requested message text go to OpenAI for processing. Mail read during a conversation or a task can remain in the same Codex thread as your request. Replies can remain in Matrix and the private delivery records. The panel has no login. Anyone with panel access can disconnect a grant. The panel offers no mailbox viewer.
+**Before connecting**, review the shared Codex connection in Settings. Matching sender names, subjects, timestamps, snippets and requested message text go to OpenAI for processing. Mail read during a conversation or a task may remain in that Agent’s Codex history and memory, including context available in other conversations with that Agent. Replies can remain in Matrix and the private delivery records. The panel has no login. Anyone with panel access can disconnect a grant. The panel offers no mailbox viewer.
 
 1. Open the private panel over HTTPS, for example through Tailscale Serve, or use `http://127.0.0.1:18090` on the same machine or through a tunnel. For a TLS reverse proxy, set `PUBLIC_ORIGIN` to the exact browser origin, including the scheme and any nonstandard port, without a trailing slash. Keep callback query strings out of proxy logs.
 2. Select **Person → Gmail**. Choose a started Agent and copy the displayed redirect URI. It ends in `/api/gmail/oauth/callback`. Google requires an [exact registered redirect URI](https://developers.google.com/identity/protocols/oauth2/web-server). The browser returns to this private address.
@@ -185,7 +203,7 @@ Describe the goal in your encrypted direct message. You can include a deadline, 
 
 **Timing and progress.** Ordinary requests can finish in the current conversation. For delegated work Codex chooses the next available turn, a delay in seconds or a specific future time. The default time zone is `Asia/Singapore`. You can specify another IANA zone such as `Europe/London`. The service checks the clock every second. Adding, changing or cancelling a task updates the shared wake automatically. Fixed text reminders are no longer supported.
 
-Each task retains its instructions, any completion criteria and its progress through restarts and conversation compaction. An Agent can have up to 20 active tasks, including paused ones. Paused tasks wait for your input.
+Each task retains its instructions, any completion criteria and its progress through restarts and conversation compaction. Codex checks new findings against the goal, revises a failed approach and records what to verify next. A correction about one task stays with that task. An Agent can have up to 20 active tasks, including paused ones. Paused tasks wait for your input.
 
 Tasks due in the same conversation with the same permissions share one Codex turn. Separate rooms, Matrix threads, public searches and different mailbox permissions require separate turns. They share the Agent’s execution slot with your messages. Web tasks require **Codex Native Login**. Codex chooses when to use native search within those tasks. Private tasks have web search disabled. They can use the two read-only Gmail tools when the original grant is still active in the confirmed DM.
 
@@ -195,7 +213,7 @@ Codex decides when the goal is met, whether to continue and when to check again.
 
 Each task belongs to the original homeserver, Agent account, owner and room. You can manage it across threads in that room. Results return to the original thread. **Stop** pauses work and **Start** resumes it. Overdue work gets one wake. Codex can pause individual tasks for input or a blocker. A failed, invalid or interrupted turn pauses all tasks submitted in that turn. Ask the Agent to resume after resolving the issue. A failed Matrix delivery retries the saved result without repeating the model work.
 
-**Upgrading existing tasks.** The upgrade pauses fixed reminders that have yet to run. You can list and cancel those records. Already committed replies remain in the delivery queue. Tasks keep their IDs and progress. If the previous version saved only a shared wake, each pending task starts there or at its own later requested time. Existing Gmail checks become private tasks. The previous filter and check time are available to Codex as context. Codex decides how to continue when they wake.
+**Upgrading existing tasks.** The upgrade pauses fixed reminders that have yet to run. You can list and cancel those records. Already committed replies remain in the delivery queue. Tasks keep their IDs and progress. Existing daily times and intervals become part of the task description so the Agent can still follow them. If the previous version saved only a shared wake, each pending task starts there or at its own later requested time. Existing Gmail checks become private tasks. The previous filter and check time are available to Codex as context. Codex decides how to continue when they wake.
 
 ### Matrix attachments and application tools
 
@@ -203,13 +221,14 @@ Paste text into the chat or send a photo or screenshot as an image. Add a questi
 
 For voice messages, choose a model marked **Voice** under **Settings → Default Model**. This setting applies to every Agent. Use the microphone in your Matrix chat to ask questions, manage tasks or search and read Gmail in the conversation where you connected it. The Agent passes the recording directly to Codex and replies in the same conversation without local transcription or conversion.
 
-The Agent relies on the voice marker (`org.matrix.msc3245.voice`) sent by your Matrix client. It cannot verify who spoke. Forwarding a recording with that marker from your account gives it the same permissions as your typed messages. Audio uploads without the marker, images and their captions cannot authorize task changes or Gmail reads. Type the confirmation code when first connecting Gmail.
+The Agent relies on the voice marker (`org.matrix.msc3245.voice`) sent by your Matrix client. It cannot verify who spoke. Forwarding a recording with that marker from your account gives it the same task and Gmail permissions as your typed messages. Saving a spoken Agent preference requires typed confirmation. Audio uploads without the marker, images and their captions cannot authorize task changes or Gmail reads. Type the confirmation code when first connecting Gmail.
 
 Matrix treats a file upload (`m.file`) separately from an image (`m.image`) or audio message (`m.audio`). A file upload, including a text file, receives a notice in the same conversation. The Gateway skips the download and the Agent ignores the caption. The pinned [Codex turn input](server/generated/codex/v2/UserInput.ts) has no general document type.
 
 | Application tools | Purpose |
 | --- | --- |
 | `task_create`, `task_list`, `task_update`, `task_cancel` | Manage delegated work in the current owner conversation. |
+| `instructions_update` | Save an explicit standing preference or propose a change for the owner to approve in the same conversation. |
 | `gmail_search`, `gmail_read` | Search or read the owner's mailbox in the confirmed conversation, including authorized task wakes. |
 
 ## Configuration
@@ -242,23 +261,27 @@ Changing the Matrix Server setting reinitializes Agent connections, archives pre
 
 **Upgrading from Pi.** Upgrading preserves Pi credentials, model defaults and conversation files on disk. The service leaves that history untouched. The first start keeps the Matrix server, accounts, scheduled work and private data, and clears the active model selection. Choose a Codex connection and model in **Settings** before running model turns. Existing Codex installations retain their saved model, credentials, connection and threads. See [Tasks in your Matrix conversation](#tasks-in-your-matrix-conversation) for changes to older tasks.
 
-Codex requires the official CLI package, including its matching `codex-code-mode-host` companion (protocol types currently generated with `codex-cli 0.177.3`). Responses Lite models use that isolated host to invoke native tools. Local shell and browser tools remain disabled. Choose **Sign in with ChatGPT (New)**, **Codex Native Login**, or **API Key**. Each connection is saved separately. **Use Connection** explicitly activates a saved connection. Native ChatGPT OAuth and token refresh remain owned by Codex. ChatGPT plan authorization and credentials are kept separately under `DATA_DIR/codex/siwc`. None of these connections reuse desktop credentials. Model discovery lists the runtime's catalog and reasoning efforts. Catalog presence alone does not guarantee account access to a model.
+Codex requires the official CLI package, including its matching `codex-code-mode-host` companion (protocol types currently generated with `codex-cli 0.177.3`). Responses Lite models use that isolated host to invoke native tools. The login process has Shell and Memory disabled. Browser tools remain disabled across all processes. Choose **Sign in with ChatGPT (New)**, **Codex Native Login**, or **API Key**. Each connection is saved separately. **Use Connection** explicitly activates a saved connection. Native ChatGPT OAuth and token refresh remain owned by Codex. The Host encrypts ChatGPT plan registrations, renewable credentials and separate native credential snapshots in `application.sqlite`. None of these connections reuse desktop credentials. Model discovery lists the runtime's catalog and reasoning efforts. Catalog presence alone does not guarantee account access to a model.
 
 For the new ChatGPT sign-in, open the authorization link and approve access to your ChatGPT plan. If your browser is on another machine, its final `http://127.0.0.1:.../auth/callback` page may not load. Copy the entire address from the browser and paste it into **Final Browser URL**, then choose **Complete Sign In**. Keep the code and URL private. The app checks the authorization state, PKCE exchange, ID-token signature/identity/nonce, and granted plan-use scopes before replacing a working connection. Saved account registrations retain their own client IDs for future sign-in. A native Codex login does not authorize the new flow. For **Codex Native Login**, use **Sign In with Device Code** when your browser is on another machine, or the native browser flow when its loopback callback can reach the service. Existing native credentials can be selected with **Use Connection** without replacing the new connection. Sign-out clears only the active connection; other saved connections remain available.
 
-Requests authorized through the new flow are sent through the documented Responses provider using a token in the child process environment. Tokens refresh before expiry; new turns wait while existing turns finish, then the App Server restarts with the refreshed token and resumes persistent threads. Signing out of the new flow clears its local tokens and attempts remote session revocation. Review usage and app access in [ChatGPT usage settings](https://chatgpt.com/settings/usage). Follow current OpenAI account and application eligibility requirements.
+Requests authorized through the new flow are sent through the documented Responses provider using a token in the child process environment. SIWC tokens refresh before expiry. New turns wait for existing turns to finish. Codex processes then restart with the refreshed token and resume persistent threads. Signing out of the new flow clears its local tokens and attempts remote session revocation. Review usage and app access in [ChatGPT usage settings](https://chatgpt.com/settings/usage). Follow current OpenAI account and application eligibility requirements.
 
-One shared App Server and one selected connection serve all Agents. Each Agent has its own main conversation. Each Matrix thread gets a separate Codex history. Cross-thread memories are disabled.
+Sign in once using **Codex Native Login**. A dedicated App Server manages the login and model catalog. Each running Agent uses a separate App Server and private home. The Host sends it the current access token over private stdio. If several Agents need renewal at once, the Host asks the login process to refresh once. Only that process holds the renewable native credential. Stopping one Agent leaves the others connected.
 
-Messages, task wakes and their helpers run without a local execution environment. Conversation history stays in Codex and task progress stays in SQLite. Upgrades leave earlier scratch files in place. Agents cannot read or modify those files.
+The selected connection, model, thinking level and account usage limits remain global. Each Matrix thread keeps a separate Codex history. All of an Agent’s conversations share its [native memory](#agent-memory).
 
-Codex uses independent developer instructions per Agent. It accepts text, images and audio according to the selected model and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
+Messages, task wakes and helpers can use restricted native Shell for calculations, text processing and in-memory scripts. Commands have a read-only system runtime, no network access and no writable workspace. Native web search and authorized application tools remain separate. Conversation history stays in Codex and task progress stays in SQLite. Upgrades leave earlier scratch files in place and outside each Agent’s sandbox.
+
+Set `CODEX_BIN` to the Linux distribution’s `bin/codex` or a symlink to that executable. Keep `DATA_DIR` outside system runtime directories. Each Agent starts inside its own filesystem and process namespaces. The login cache, application database, encryption key, Matrix devices and other Agents’ homes stay outside. If the sandbox cannot start, check the complete distribution, user namespaces and [container security profiles](#docker-deployment). There is no unrestricted fallback.
+
+The Host supplies fixed guidance through `developerInstructions`. Every owner message and scheduled check receives the latest Agent instructions, including clears, and current turn details through `turn/start.additionalContext`. It accepts text, images and audio according to the selected model and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
 
 Native web search is a separate capability from model inference. The SIWC provider declares standalone search support, but the observed ChatGPT plan grant on 5 November 2026 was denied by `/v1/alpha/search` with HTTP 401, `hardened_oauth_rule_missing`. ChatGPT sign-in and ordinary conversation work with that grant; live news search remains unavailable until the provider authorizes that operation. Reconnecting or widening the local sandbox does not grant access to the search endpoint. The existing native ChatGPT connection was separately verified against its native search endpoint and returned HTTP 200 with search results. Choose **Codex Native Login**, then **Use Connection**, to use that connection. The app never automatically changes authentication after a search failure. Switching between the new and native providers continues from a native fork of the saved history, preserving the original thread without replaying previous messages. Account-specific search access can change.
 
 The current Codex model can use local JavaScript calculations, data transformations, the native clock, and timezone conversion without web-search permission. Native web tools also cover public webpage reading, PDF screenshots, image search, weather, market quotes, and sports where the selected model/account authorizes that endpoint. The new Sign in with ChatGPT flow supports function/custom tools; the observed search denial is not a general tool ban. Its current public route does not support hosted image generation, file search, or Code Interpreter. See [OpenAI preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations).
 
-Codex image generation is enabled for native/API-key connections when the model and account support it, and disabled for the new sign-in route. Ask for a new image or edits to images already in this conversation. Completed images return as encrypted Matrix images after the turn completes, with at most four generated images and 8 MiB total per reply. The `family_agent` profile blocks local image paths before upload. Shell, browser automation, and automatic MCP/extension discovery remain disabled.
+Codex image generation is enabled for native/API-key connections when the model and account support it, and disabled for the new sign-in route. Ask for a new image or edits to images already in this conversation. Completed images return as encrypted Matrix images after the turn completes, with at most four generated images and 8 MiB total per reply. The `family_agent` profile blocks local image paths before upload. Browser automation and automatic MCP or extension discovery remain disabled.
 
 Matrix displays Markdown in model replies and task reports as rich text in compatible clients. The gateway keeps the original text as a fallback, including for long messages that exceed the rich-text size budget. Codex uses source links with direct HTTPS URLs because Matrix cannot resolve opaque native citation markers.
 
@@ -268,19 +291,17 @@ By default, private data lives in `data/`, which is excluded from Git. The appli
 
 | Location inside `DATA_DIR` | Contents |
 | --- | --- |
-| `application.sqlite` | People, Agent metadata, shared settings, encrypted Matrix passwords and Google credentials, inbox/outbox payloads and receipts, actor mailboxes, device reset markers, saved tasks, authorization bindings, progress and occurrence records. |
-| `credentials.key` | Key needed to decrypt Matrix passwords and Google OAuth credentials. |
+| `application.sqlite` | All persistent Node Host state, including People, Agents, settings, inbox and outbox, actor mail, Matrix reset markers, tasks, runs, grants, Codex connection selection, host ID and conversation mappings. Matrix passwords, Google credentials, Codex registrations, account details and credential snapshots are encrypted. |
+| `credentials.key` | Separate master key for encrypted Host data. Keep it with the matching database when backing up or restoring. |
 | `pi/`, `agents/<id>/sessions/` | Preserved legacy data on installations upgraded from Pi. |
-| `codex/home/` | Codex-native credentials and persistent conversation state. |
-| `codex/auth-connections/` | Selected login method and separate native credential snapshots. |
-| `codex/siwc/` | Sign in with ChatGPT registrations, stable host ID, and private renewable credentials. |
-| `codex/agents/<id>/` | The main conversation’s `thread.json` mapping. Matrix threads have separate mappings in `threads/<hash>/thread.json`. |
+| `codex/home/`, `codex/host-home/` | Native login state, its active `auth.json`, the login process home and retained history from the earlier shared process. |
+| `codex/agents/<id>/` | The Agent’s private `home/` for native histories, artifacts and memory, its isolated `host-home/` and Matrix thread directories. Preserve these paths across upgrades. |
 | `matrix/<id>/` | Matrix device session, encryption keys, sync state, and pending events. |
 | `matrix-archives/` | Matrix stores archived after identity/server changes or recovery. |
 
 **Stop the application and back up the entire data directory together.** Restore it with its ownership and private permissions intact. A database without its credential key, Codex files and Matrix stores is not a complete backup. Protect backups because they contain credentials, conversation content and encryption keys.
 
-**Upgrading an existing installation** requires the Node application and Rust Gateway from the same release. Start them with the existing data directory. The first open migrates the database in one transaction, retaining pending messages, delivery IDs, task progress and deadlines. No account reset or conversation import is needed. If the migration fails, correct the reported problem and restart. To downgrade, restore the pre-upgrade backup together with the earlier release. See [recovery guarantees](ARCHITECTURE.md#recovery).
+**Upgrading an existing installation** requires the Node application and Rust Gateway from the same release. Start them with the existing data directory. The first open migrates the database in one transaction, retaining pending messages, delivery IDs, task progress and deadlines. Version 8 imports the Host's previous connection files, ChatGPT host ID and registrations, and main and Matrix thread mappings. Only after the commit does it remove the matching originals. A restart can finish interrupted cleanup without reimporting files. Version 9 records the task version, decision and changed non-mail progress on new checks. Earlier checks keep their original data. Version 10 transfers each saved conversation into its Agent’s private home on first use. The original stays in place. Allow disk space for both copies. The migration leaves Codex history, the Matrix device directory and the separate key in place. If the migration fails, correct the reported problem and restart. To downgrade, restore the pre-upgrade backup together with the earlier release. See [recovery guarantees](ARCHITECTURE.md#recovery).
 
 Normal restarts preserve Matrix devices and conversation state. Do not delete Matrix stores to troubleshoot a login error. An account with an existing signing identity needs its original signing secrets to verify a replacement device; a password alone is insufficient. Family Agents preserves native signing secrets separately and does not replace an unknown account identity.
 
@@ -303,7 +324,7 @@ After an interrupted model execution, send a fresh message to continue. The appl
 | A task is late or silent | Start the Agent and check its model access, Matrix connection and original owner-only room. Ask what it is working on and when it plans to check again. |
 | A web task is rejected or paused | Select Codex Native Login with working live search. Ask to list tasks, then ask to resume the existing task after restoring access. |
 | A follow-up paused | Ask the Agent what it needs. Supply an update, confirm completion or ask it to stop. |
-| Changes are rejected as stale | Another browser changed the record. Load the latest version, review your edits, and save again. |
+| Changes are rejected as stale | A panel or Matrix update changed the record. Load the latest version, review your edits, and save again. |
 
 Check service readiness with:
 
@@ -347,7 +368,7 @@ cargo fmt --check --manifest-path gateway/Cargo.toml
 
 After building the Gateway, set `GATEWAY_BIN="$PWD/gateway/target/release/family-matrix-gateway"` for the local login rejection and credential privacy regression. Tests cover crashes on both sides of a transaction commit, migration, actor isolation, owner-only routing, lifecycle operations, persistent Codex threads, task recovery, progress, cancellation and Gateway policies. Read [`AGENTS.md`](AGENTS.md) before changing architecture or routing, and [`VALIDATION.md`](VALIDATION.md) for deployment acceptance results and remaining limitations.
 
-Regenerate version-matched Codex protocol types with `npm run codex:generate` after installing the target CLI version. Integration tests exercise a fake stdio server without model credentials. Set `CODEX_BIN` when running `npm test` to include isolated native checks with a local model/search peer, dummy credentials and the real App Server. Native startup, authentication, live model inference, image understanding, and live search depend on the service host's CLI, credentials, and model access. Do not claim those live checks passed without running them.
+Regenerate version-matched Codex protocol types with `npm run codex:generate` after installing the target CLI version. Integration tests exercise a fake stdio server without model credentials. Set `CODEX_BIN` when running `npm test` to include isolated native checks with local authentication, model and search fixtures, dummy credentials and real App Servers. The Shell and memory checks require Git and the bundled sandbox helper. They exercise commands, isolation and consolidation with real Codex processes. Native startup, authentication, live model inference, image understanding, and live search depend on the service host's CLI, credentials, and model access. Do not claim those live checks passed without running them.
 
 The optional `scripts/live-e2e.mjs` driver is destructive. Run it only on an isolated Docker test deployment with dedicated test accounts. It restarts the container, changes settings and deliberately corrupts a test Agent's crypto store. Set `LIVE_CONTAINER`, `LIVE_API`, the host path `LIVE_DATA_DIR`, and `LIVE_RECOVERY_DIR` containing the three private probe files. The isolated instance must have a working Codex model and connection. Never run this driver against production.
 
@@ -355,10 +376,12 @@ The optional `scripts/live-e2e.mjs` driver is destructive. Run it only on an iso
 
 Run one dedicated container with a read-only release and a separate writable data directory. The service runs as UID 1000. Docker publishes the control panel on host loopback only. Use a trusted private tunnel for remote access.
 
+Use a Linux Docker host with AppArmor enabled, a parser supporting ABI 4.0 and unprivileged user namespaces. The [Compose template](deploy/compose.yaml), [seccomp policy](deploy/agent-seccomp.json) and [AppArmor profile](deploy/family-agents.apparmor) work together. The container drops all capabilities and prevents privilege escalation. Seccomp allows nested Bubblewrap sandboxes. Docker’s default system path masks block the private procfs mounts those sandboxes need. The template uses [Docker’s system paths option](https://docs.docker.com/reference/cli/docker/container/run/#security-opt) to replace the masks with explicit AppArmor protections. It refuses to start unless `family-agents` is in enforce mode. Keep the startup check and both policies together on upgrades.
+
 | Host directory | Purpose | Container access |
 | --- | --- | --- |
 | Git checkout | Code, tests and public templates | Unmounted |
-| `config/` | Local Compose file and optional `.env` | Read by Compose on the host |
+| `config/` | Local Compose file, seccomp profile and optional `.env` | Read by Compose on the host |
 | `runtime/` | Compiled app, corresponding source archive, production dependencies, Codex distribution and Gateway | Read-only at `/opt/family-agents` |
 | `data/` | Accounts, credentials, devices, sessions and SQLite | Read/write at `/var/lib/family-agents` by default |
 
@@ -367,7 +390,9 @@ Build on Linux for the target architecture with a compatible glibc, Node 24, npm
 ```sh
 service="$HOME/services/family-agents"
 install -d -m 0700 "$service" "$service/config" "$service/data"
-install -m 0600 deploy/compose.yaml "$service/config/compose.yaml"
+install -m 0600 deploy/compose.yaml deploy/agent-seccomp.json "$service/config/"
+sudo install -m 0644 deploy/family-agents.apparmor /etc/apparmor.d/family-agents
+sudo apparmor_parser -r /etc/apparmor.d/family-agents
 docker build -t family-agents-runtime:node24.22.3 deploy
 npm ci
 npm run check
@@ -381,11 +406,11 @@ docker compose up -d --wait
 curl -fsS http://127.0.0.1:18090/api/health
 ```
 
-Set `CODEX_DIST` before staging to the unpacked official Linux distribution containing `bin/codex` and its matching `bin/codex-code-mode-host`. Keep all login files out of that distribution. The Compose template defaults to `CODEX_BIN=/opt/family-agents/codex/bin/codex`. Check the path in existing private Compose files when upgrading. The image build context is limited to `deploy/`.
+Set `CODEX_DIST` before staging to the unpacked official Linux distribution with `bin/codex`, both companion binaries, `codex-resources/bwrap`, `codex-path/rg` and `codex-package.json`. Keep all login files out of that distribution. The Compose template defaults to `CODEX_BIN=/opt/family-agents/codex/bin/codex`. Check the path in existing private Compose files when upgrading. The image build context is limited to `deploy/`.
 
 Compose also reads `FAMILY_TIME_ZONE`, `FAMILY_PORT`, `PUBLIC_ORIGIN` and `CONTAINER_DATA_DIR` from the private environment. When moving existing data, preserve the absolute in-container data path with `CONTAINER_DATA_DIR` so native histories can locate their files. Stop the old service first and verify a complete backup. The bind mounts require existing directories.
 
-For updates, build in a clean tree and stage into a new sibling directory. Run `docker compose stop` from `config/`, back up the full data directory, swap the staged and installed release directories, then run `docker compose up -d --force-recreate --wait`. Check the health endpoint, process identities, private access and an encrypted owner DM. Keep the previous release until verification succeeds. Use `docker compose restart` for a restart without configuration changes. Never run two services on the same data.
+On upgrade, apply the Compose security settings and startup check together, preserving private overrides. Install both profiles and rebuild the runtime image with the Dockerfile above. Native memory consolidation uses Git inside the container. For updates, build in a clean tree and stage into a new sibling directory. Run `docker compose stop` from `config/`, back up the full data directory, swap the staged and installed release directories, then run `docker compose up -d --force-recreate --wait`. Check the health endpoint, process identities, private access and an encrypted owner DM. Keep the previous release until verification succeeds. Use `docker compose restart` for a restart without configuration changes. Never run two services on the same data.
 
 ## License
 

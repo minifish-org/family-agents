@@ -146,7 +146,7 @@ export function GmailSettings({ person, agents, loading, expired, onClose }: {
           <p className="hint">Credentials are encrypted on this server. Confirm in Matrix after Google authorization.</p>
           <label className="consent">
             <input name="consent" type="checkbox" required />
-            I allow OpenAI to process email summaries and message text through the shared Codex connection for my requests and saved tasks. Content may remain in Codex and Matrix history.
+            I allow OpenAI to process email summaries and message text through the shared Codex connection for my requests and saved tasks. Content may remain in Matrix history and in this Agent’s Codex conversations and memory.
           </label>
           <div className="actions">
             <button type="button" disabled={busy} className="secondary" onClick={() => renew ? setRenew(false) : onClose()}>Cancel</button>

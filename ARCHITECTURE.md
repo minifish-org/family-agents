@@ -1,20 +1,20 @@
 # Family Agents architecture
 
-Family Agents runs one Node.js process per private data directory. It serves the React panel and Hono API, runs the actor host on SQLite, and supervises one Matrix Gateway and one Codex App Server. The Matrix client remains the conversation interface.
+Family Agents runs one Node.js process per private data directory. It serves the React panel and Hono API, runs the actor host on SQLite, and supervises one Matrix Gateway, one Codex login process and an independent Codex App Server for each running Agent. The Matrix client remains the conversation interface.
 
 ```text
-  Owner's Matrix client                     Private panel
-           ↕ E2EE                                 ↕ HTTP
-  Existing homeserver                         Hono API
-           ↕                                      ↕
-  Rust Gateway ← JSONL → Matrix actor  ↔  Agent per assistant  ↔  Codex actor ← RPC → App Server
-                             ↑                   ↕
-                             └─── outbox ──── Tasks per Agent
-                                                 ↑ timed wake
+  Owner’s Matrix client                         Private panel
+           ↕ E2EE                                     ↕ HTTP
+  Existing homeserver                             Hono API
+           ↕                                          ↕
+  Rust Gateway ← JSONL → Matrix actor  ↔  Agent per assistant  ↔  Codex actor
+                             ↑                   ↕                   ├─ Login and model catalog
+                             └─── outbox ──── Tasks per Agent        ├─ Agent A App Server → A history and memory
+                                                 ↑ timed wake        └─ Agent B App Server → B history and memory
                         SQLite state and pending actor messages
 ```
 
-The arrows show logical communication. Node supplies the selected account credentials at startup. Only the Gateway authenticates with Matrix, manages devices and performs E2EE. The Codex adapter owns the private App Server connection, native history, tool registrations and authentication changes. Codex chooses when to check each task. Each Agent has one wake at the earliest pending check.
+Only the Gateway authenticates with Matrix, manages devices and performs E2EE. The Codex actor in Node owns the selected connection and all private stdio connections. Each Agent submits work to its own App Server. Codex chooses when to check each task. Each Agent has one wake at the earliest pending check.
 
 ## Actor, message and transaction
 
@@ -24,7 +24,7 @@ The arrows show logical communication. Node supplies the selected account creden
 | --- | --- | --- |
 | [Task](server/task-actor.ts) | Agent ID for the wake, task IDs for `schedules` and `schedule_runs` | Owner commands, room eligibility and results. Commits progress, notifications and the next Agent wake. |
 | [Agent](server/agent-actor.ts) | Agent ID, configuration, `inbox`, active turn token and cancellation signal | Owner events, checks, control commands and correlated model results. Commits replies or passes the decisions for a scheduled turn to Task. |
-| [Codex](server/codex-actor.ts) | One shared process, private native thread mappings and active thread/turn pairs | RPC submissions, early notifications, tool calls, interrupts, timeouts, authentication changes and disconnects. Returns a result to the initiating Agent. |
+| [Codex](server/codex-actor.ts) | One login owner, a process per Agent, `codex_auth`, `codex_connections` and `codex_threads` | RPC submissions, early notifications, tool calls, interrupts, timeouts, authentication changes and disconnects. Returns a result to the initiating Agent. |
 | [Matrix](server/matrix-actor.ts) | One Gateway, connections and `outbox` ordered per Agent account | Admits verified events, validates routes, controls typing, sends encrypted messages and attachments, and acknowledges delivery. |
 
 A durable receive is a short synchronous step. Read the pending envelope, consume it by its sequence and address, update state, and post outgoing messages or retire an address in one SQLite transaction. An exception rolls back the entire transition. Nested storage operations use savepoints. A handler can post more work, including a future message to itself. The next receive runs after the current step. All network, subprocess and model operations run outside these transactions.
@@ -69,23 +69,67 @@ On a late wake, all overdue tasks in a compatible scope can share one turn. Each
 
 A null progress field preserves the previous value. A null message keeps that task silent. For `continue`, Codex can request the next available turn with zero, a whole-second delay or a future timestamp with a UTC offset. Equal delays in one reply stay aligned. All other decisions require a null `next_check`. The Host never infers a recurrence, a match between goals or a completion rule.
 
+### Correcting a task across checks
+
+Codex compares current results with the original goal, completion criteria and latest `schedules.progress`. It can change methods, verify a correction or wait for an expected event. The summary keeps relevant owner feedback, findings and the next check to make. Only the latest summary enters the wake prompt. Codex decides when to continue and what to report. The Host adds no evaluation turn or retry policy.
+
+`schedule_runs.state` tracks execution. A successful execution can leave its task pending or paused. The run captures `task_version` at claim and `decision` at commit. `observation` holds a changed progress summary for review. Unchanged, omitted or grant-protected progress leaves it null. A mail lookup protects every result in the shared turn. Failed or invalidated runs have no decision or observation.
+
+### Agent instructions across conversations
+
+[AgentActor](server/agent-actor.ts) reads `agents.instructions` when it starts each owner message or task wake. The [Codex adapter](server/codex-agent.ts) passes the same `developerInstructions` on thread creation, resume and fork. These rules cover Matrix messages and scheduled checks. Codex may retain the original developer message in a resumed history, so each `turn/start` carries the current preferences and scope independently.
+
+| Turn field | Contents |
+| --- | --- |
+| `additionalContext.family_agent_instructions` | Complete current Instructions, including an explicit clear when empty |
+| `additionalContext.family_agents_current` | Owner text, voice, attachment, public wake or private wake and the current application tools |
+| `additionalContext.family_agent_clock` | Local time, timezone and UTC for owner messages |
+| `input` | The owner message and any supported media, or a wake's UTC time and due task records with their local times |
+| `outputSchema` | The [decision format](server/task-execution.ts) for a wake only |
+
+Codex can reuse unchanged entries as the clock advances. An instruction edit preserves the Matrix connection and native history. A wake's scope comes from the verified claims, regardless of any text in the input.
+
+[Instruction changes](server/agent-instructions.ts) use one scoped `instructions_update` tool. Codex can save one explicitly requested line from the current owner's text. A new preference inferred from feedback or dictated by voice requires a proposal. The plain reply must show the change and the phrase to type. Its outbox metadata binds the proposal to the Agent version and original event. The delivery receipt marks it eligible only if no newer owner event in that conversation is already in the inbox. Confirmation requires the next typed reply, the same room and thread, the latest delivered proposal, the exact phrase and an unchanged Agent version. It cannot supply another edit.
+
+The Agent stages changes until the reply succeeds and the room is revalidated. The instruction update, version increment, reply and completed inbox receipt commit together. Cancellation, failed execution, a stale version or a web or mail lookup prevents the update. Task wakes and attachment turns lack this capability. The panel uses the same version for concurrent edits and preserves local drafts for explicit review. The visible field is the only source of durable Agent preferences.
+
 ## Conversation and permission boundaries
 
 Owner messages and wakes enter the same [Agent execution path](server/agent-actor.ts). Each compatible group uses one ordinary `turn/start`. Different rooms, Matrix threads, public web access and private mailbox grants require separate turns in the original conversations. Those turns run serially within the same wake. Tasks in other scopes keep their own deadlines even as each turn commits.
 
-The [Codex adapter](server/codex-actor.ts) accepts results for the active thread and turn. Each turn can use several tools and holds an execution slot and process lease for up to ten minutes, including native helpers. The shared process and thread feature overrides disable Goals and Sleep. Codex can read the clock. Between wakes the Agent handles ordinary messages.
+The [Agent process adapter](server/codex-agent.ts) accepts results only for its active thread and turn. Each turn can use several tools and holds an execution slot and process lease for up to ten minutes, including native helpers. Process and thread feature overrides disable Goals and Sleep. Codex can read the clock. Between wakes the Agent handles ordinary messages.
 
 Invalid results pause all still-active tasks in that turn without publishing a partial answer. Every continuation receives a fresh occurrence and transaction ID. Web activity limits subsequent tool access in the same turn. Codex judges the evidence needed for completion.
 
-Persistent threads use Codex defaults for Multi Agent. Helpers inherit the same denial of local file access. Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
+Persistent threads use Codex defaults for Multi Agent. Helpers inherit the same read-only, offline Shell restrictions. Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
 
-The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
+The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task, instruction and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
 
-The [Codex client](server/codex-client.ts) starts the shared process in its private host home. The directory containing each `thread.json` identifies its conversation in Codex metadata. Before resuming a saved thread, verify its ID, parent and recorded directory. An older thread can name that same directory’s former `workspace/` child. Compare the path without opening or creating it.
+## Codex processes, authentication and memory
 
-The [adapter](server/codex-actor.ts) passes empty runtime roots on start, resume, fork and every turn. Omitting the list lets Codex select the working directory. It also selects an empty environment list at thread start and on every turn, including the first turn after a resume or fork. The `family_agent` profile denies filesystem access and command networking. Messages and task wakes use the same policy. Inline media, native tools and application tool calls remain available according to the turn’s scope.
+The [Codex actor](server/codex-actor.ts) owns one global model and connection selection. The login App Server uses `codex/home/` with Shell and Memory disabled. Each [Agent process](server/codex-agent.ts) has its own `codex/agents/<id>/home/` and a sibling `host-home/`. The [client](server/codex-client.ts) sets `CODEX_HOME` and `HOME` independently. An Agent reuses its process across main messages, Matrix threads and scheduled checks. Stop closes that process. A fresh operation can reconnect to its own saved conversations.
+
+With Codex Native Login, only the login process holds the rotating credential. The [token coordinator](server/codex-tokens.ts) reads the current access token with `getAuthStatus` and verifies the user and workspace with `account/read`. Agent processes accept `chatgptAuthTokens` through private stdio and use ephemeral credential storage. Concurrent `account/chatgptAuthTokens/refresh` callbacks share the same renewal. A late 401 can reuse a newer token. Only the login process can be asked to rotate a rejected token. An unchanged token, identity mismatch or timeout fails the affected work. The Host never resubmits its prompt.
+
+Renewal runs outside turn admission. Switching or clearing credentials retires the Agent processes and drains any pending renewal. API keys use ephemeral worker login. SIWC uses the selected provider's process environment and replaces processes only after current execution leases drain. The selected method and account quota apply to all Agents.
+
+Codex manages each Agent’s native Memory, including extraction, notes, consolidation, initial context and retrieval. A new thread can receive a native summary. An existing thread can search notes and rollout summaries on demand, including during a task wake or after restart. A newly consolidated summary need not appear automatically in an existing conversation. The Host neither fetches nor injects memory summaries. Memories are untrusted background and cannot authorize actions or change the Agent profile, schedule or routing.
+
+The [Codex store](server/codex-store.ts) binds an Agent ID and conversation key to one unique native thread ID. The main timeline uses an empty key. A Matrix thread uses the hash of its verified route and root. Codex records the corresponding private directory in its own metadata. Before resuming a saved thread, verify its ID, parent and recorded directory. An older thread can name that same directory’s former `workspace/` child. Compare the path without opening or creating it.
+
+### Restricted Shell
+
+The [adapter](server/codex-agent.ts) selects Codex’s local environment at thread start and on every turn. It passes the verified conversation directory and explicit empty runtime roots, including on resume and fork. The directory identifies the thread. It grants no file permissions. The `family_agent` profile lets commands read the system runtime and run computations with pipes or in-memory scripts. Owner messages, tasks and helpers share the same policy. The command environment inherits no provider credentials. Commands have no network or writable workspace. This also keeps files created by commands out of native image inputs. The adapter declines all requests to expand permissions.
+
+[Native memory consolidation](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/memories/write/src/phase2.rs#L310-L362) replaces the conversation profile with read access to its filesystem and write access to the memory directory. The [outer sandbox](server/codex-sandbox.ts) therefore starts each Agent App Server in its own Linux namespaces using the bundled Bubblewrap. It mounts a read-only runtime, a private temporary filesystem, that Agent’s `home/` and `host-home/`, and empty Matrix thread directory names. It excludes the login owner's home, Host persistence, Matrix devices, other Agents and retired scratch data. Without this isolation the Agent fails to start.
+
+The App Server retains HTTPS and loopback access for model requests and authorized application tools. Codex creates a separate offline sandbox for commands, including the memory worker. The [Docker template](deploy/compose.yaml) keeps UID 1000, no capabilities, no new privileges and a read-only root. The [seccomp profile](deploy/agent-seccomp.json) allows the namespace combinations used by the pinned sandbox. Docker’s default system path masks prevent private procfs mounts. The [AppArmor profile](deploy/family-agents.apparmor) enforces sensitive path restrictions instead. The entry command requires that profile in enforce mode.
 
 ## State ownership
+
+The Node Host stores its durable state in `application.sqlite`. The same database connection serves the actors, settings and authentication. The standalone `credentials.key` protects Matrix passwords, Google credentials and each Codex connection with authenticated encryption. The machine supplies deployment settings such as `DATA_DIR`, binary paths and the listening address.
+
+`codex_auth` holds the stable Sign in with ChatGPT host ID and the selected method. `codex_connections` stores the encrypted ChatGPT registrations and two independent native credential snapshots. Each method has a distinct encryption context. New ChatGPT credentials and their selection commit together. After the login App Server stops, the Host snapshots its latest opaque `auth.json`. Switching native connections restores the selected bytes before starting the child. Codex retains its own credentials and conversation history. The Rust Gateway retains its device session, signing keys, SDK databases, cursor and pending events.
 
 The Agent handles creation, configuration and runtime status. It commits a rejected input, its notice and any advisory warning together before Matrix acknowledges the event. Matrix owns live transport and delivery diagnostics per account. The panel and health endpoint read the same projection. A stopped Agent appears stopped. For a desired Agent, a disconnected transport takes precedence, followed by a runtime error, a pending delivery error and any advisory warning.
 
@@ -99,7 +143,7 @@ The Rust SDK verifies decryption, owner identity, active membership including in
 
 Before inference and every send, revalidate routing and membership. Check task version and cancellation before and after asynchronous delivery validation. The Gateway checks membership again and validates encrypted file sends after upload. A per-connection ID on [Gateway IPC](gateway/PROTOCOL.md) prevents retired client events and delayed commands from crossing a stop and restart.
 
-The Gateway decrypts verified messages and downloads encrypted images and audio. They share one `media` field in the durable inbox. The [Codex adapter](server/codex-actor.ts) checks the selected model's `inputModalities` before opening a turn and supplies the original bytes inline using native [turn input types](server/generated/codex/v2/UserInput.ts). The same catalog drives the Voice label in Settings. An incompatible model produces a notice without a turn, a model switch or a change to Agent health.
+The Gateway decrypts verified messages and downloads encrypted images and audio. They share one `media` field in the durable inbox. The [Codex adapter](server/codex-agent.ts) checks the selected model's `inputModalities` before opening a turn and supplies the original bytes inline using native [turn input types](server/generated/codex/v2/UserInput.ts). The same catalog drives the Voice label in Settings. An incompatible model produces a notice without a turn, a model switch or a change to Agent health.
 
 For `m.audio` the Gateway records the SDK’s `org.matrix.msc3245.voice` marker as `media.voice`. The Agent treats marked audio from the verified owner like typed text for task changes and authorized Gmail reads. Unmarked audio, including older queued messages, and images remain attachments even with a caption. The host performs no transcription or transcoding. Gmail confirmation codes and immediate reply cancellation require plain text.
 
@@ -138,19 +182,28 @@ An invalid refresh grant disables access and removes the local credential. Recon
 | After result commit, before Matrix acknowledgement | Retry only the recorded payload with the same transaction ID after revalidation. Discard an obsolete route or task version. |
 | Gateway exit | Reconnect with capped backoff and restore desired clients from their device stores. Preserve unrelated runtime and delivery errors. |
 | Matrix sync failure | Retry transient reads from the saved cursor. Revoked authorization or failed durable storage stops the affected client for explicit recovery. |
-| Codex exit | Fail active turns and revoke their tools. Fresh operations may restart the process and resume mapped history. |
+| Agent App Server exit | Fail that Agent’s active turn and revoke its tools. Other Agents remain live. Fresh work can resume the original mapped thread. |
+| Login App Server exit | Fail pending login operations. A fresh operation can reconnect using the selected credential. Existing Agent processes retain only their in-memory access. |
 | Graceful shutdown | Stop admission and timers, signal active work, drain tracked operations and final typing clears, then close the Gateway and database. The process has a 25-second shutdown deadline. |
 
 Only SQLite changes are atomic. There is no exactly-once guarantee for external effects. A remote send may have succeeded before a lost response. Retrying uses Matrix transaction deduplication. Cancellation cannot retract a send already accepted by the server. An interrupted model claim is conservative even if the crash happened just before submission.
 
 ## Upgrade and operation
 
-Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades versions 0 through 5 to version 6 in one transaction. Only version 0 needs a mailbox backfill. Version 2 adds encrypted Gmail connections and nullable mail and interval fields to tasks. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Version 3 pauses outstanding fixed reminders and removes their wakes. The owner can list and cancel them. Literal text cannot become executable instructions. Committed deliveries remain eligible for retry. Version 4 converts saved Gmail checks to private tasks. It retains the grant for authorization and includes the filter and previous check time in the task’s progress. Old overlap IDs and empty-result delays no longer drive execution.
+Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades versions 0 through 9 to version 10 in one transaction. Only version 0 needs a mailbox backfill. Version 2 adds encrypted Gmail connections and nullable mail and interval fields to tasks. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Version 3 pauses outstanding fixed reminders and removes their wakes. The owner can list and cancel them. Literal text cannot become executable instructions. Committed deliveries remain eligible for retry. Version 4 converts saved Gmail checks to private tasks. It retains the grant for authorization and includes the filter and previous check time in the task’s progress. Old overlap IDs and empty-result delays no longer drive execution.
 
 Version 5 folds pending task alarms into one wake per Agent at the earliest saved deadline. It retains the earliest alarm’s sequence, task IDs, progress, versions, prior runs and transaction IDs. In that version, `schedules.next_run` kept each original or edited request while only the shared wake advanced.
 
 Version 6 uses `schedules.next_run` as the current check time. For a version 5 database, pending tasks inherit the shared wake unless their saved request is later. Unsubmitted reservations recover separately. Checks must follow the task’s last recorded occurrence to avoid a duplicate transaction. Upgrades from earlier versions keep their individual deadlines.
 
-The migration leaves credential files, Matrix device and crypto stores, native history, thread mappings and legacy Pi files in place. A failed migration rolls back. For a downgrade restore the matching pre-upgrade backup.
+Version 7 removes `kind`, `time`, `checks`, `unchanged`, `gmail` and `interval_minutes` from `schedules` and drops the old `schedules_due` index. Existing daily times and intervals become plain text in the instructions of unfinished tasks. Retired reminders keep a null `source`, which prevents execution and edits. Earlier public tasks with an implicit source retain web access. The migration preserves the current grant binding, private progress and the shared wake. It discards obsolete mail settings after any required version 4 conversion.
+
+[Version 8](server/codex-migration.ts) validates the old `codex/siwc/` and `codex/auth-connections/` files and each existing Agent's `thread.json` mappings before the transaction. It imports the Host's state and records the relative paths and hashes of imported files in the same commit as the schema version. Failure before commit leaves the original files intact. After commit, cleanup removes only matching regular files and drops its temporary record. A restart can finish that cleanup. Changed originals require review. Once the import commits, old files cannot reactivate a signed-out connection or replace a conversation mapping.
+
+Version 9 adds nullable `task_version`, `decision` and `observation` fields to `schedule_runs`. Earlier decisions remain unknown. Existing deadlines, run IDs, transaction IDs, thread bindings and mailbox order stay intact.
+
+[Version 10](server/codex-history.ts) records submitted pre-upgrade thread IDs in `codex_shared_threads`. On first use the login process identifies the mapped rollout and the Host checks its ID, parent, directory and path. It copies only this file to the private Agent home. The original remains intact. An identical completed copy can survive a crash before the database commit. A conflict or link stops recovery. After the Agent process verifies the copy and enables memory for the legacy thread, the Host removes the marker. Once transferred, a missing conversation requires recovery from backup. A stale shared copy cannot replace it.
+
+The migration leaves the standalone master key, all Matrix device files, native Codex state and legacy Pi files in place. For a downgrade restore the matching pre-upgrade backup.
 
 See [installation and backup instructions](README.md#data-and-backups), [contributor constraints](AGENTS.md) and [verification records](VALIDATION.md).

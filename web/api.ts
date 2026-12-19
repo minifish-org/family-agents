@@ -21,7 +21,7 @@ export async function api<T>(
   if (!response.ok) {
     const message =
       response.status === 409
-        ? "This item changed in another browser. Reload the latest version before saving. Your edits are still here."
+        ? "This item changed. Reload the latest version before saving. Your edits are still here."
         : (typeof value.error === "string"
             ? value.error
             : value.error?.message) ||

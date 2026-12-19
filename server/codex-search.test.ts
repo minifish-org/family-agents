@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CodexClient } from "./codex-client.js";
 
 const binary = process.env.CODEX_BIN;
@@ -13,23 +13,32 @@ const completed = (id: string) => ({
   response: { id, usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } },
 });
 
+function agentClient(directory: string) {
+  const client = new CodexClient(directory, { binary, agentId: "a" });
+  const cwd = dirname(client.homeDir);
+  return { client, cwd, environments: [{ environmentId: "local", cwd, runtimeWorkspaceRoots: [] }] };
+}
+
 test("native Codex preserves history when an explicit connection switch requires a provider fork", {
   skip: !binary && "Set CODEX_BIN to run the isolated native protocol regression.",
   timeout: 20_000,
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "family-native-provider-test-"));
-  const client = new CodexClient(directory, { binary });
+  const { client, cwd, environments } = agentClient(directory);
   let provider = "openai_chatgpt_plan";
   const requests: any[] = [];
   const server = createServer((request, response) => {
     void (async () => {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      requests.push(JSON.parse(Buffer.concat(chunks).toString()));
-      const id = `response-${requests.length}`;
+      const body = JSON.parse(Buffer.concat(chunks).toString());
+      // Startup consolidation runs independently of the owner turn being counted.
+      const memory = body.client_metadata?.["x-openai-subagent"] === "memory_consolidation";
+      if (!memory) requests.push(body);
+      const id = `${memory ? "memory" : "response"}-${requests.length}`;
       response.writeHead(200, { "Content-Type": "text/event-stream" }).end(sse([
         { type: "response.created", response: { id } },
-        { type: "response.output_item.done", item: { type: "message", id: `answer-${requests.length}`, role: "assistant", content: [{ type: "output_text", text: "Saved response proof." }] } },
+        { type: "response.output_item.done", item: { type: "message", id: `answer-${id}`, role: "assistant", content: [{ type: "output_text", text: memory ? "Memory ready." : "Saved response proof." }] } },
         completed(id),
       ]));
     })().catch(() => { response.writeHead(500).end(); });
@@ -43,7 +52,7 @@ test("native Codex preserves history when an explicit connection switch requires
     client.on("notification", notification);
     try {
       await client.request("turn/start", {
-        threadId, environments: [], runtimeWorkspaceRoots: [], input: [{ type: "text", text, text_elements: [] }],
+        threadId, environments, runtimeWorkspaceRoots: [], input: [{ type: "text", text, text_elements: [] }],
         permissions: "family_agent",
       });
       await done;
@@ -68,11 +77,11 @@ test("native Codex preserves history when an explicit connection switch requires
     ];
     await client.setAccessToken("dummy-provider-fixture-token");
     const common = () => ({
-      model: "gpt-6.1-terra", modelProvider: provider, cwd: directory, runtimeWorkspaceRoots: [],
+      model: "gpt-6.1-terra", modelProvider: provider, cwd, runtimeWorkspaceRoots: [],
       approvalPolicy: "on-request", permissions: "family_agent", developerInstructions: "Keep the saved fixture history.",
     });
     const original: any = await client.request("thread/start", {
-      ...common(), environments: [], ephemeral: false,
+      ...common(), environments, ephemeral: false,
     });
     await turn(original.thread.id, "Original conversation proof.");
     await client.setAccessToken(undefined);
@@ -83,7 +92,7 @@ test("native Codex preserves history when an explicit connection switch requires
       (error: any) => error.reason === "modelProviderMismatch" && error.code === -32600);
     const nativeFork: any = await client.request("thread/fork", { ...common(), threadId: original.thread.id, ephemeral: false });
     assert.equal(nativeFork.modelProvider, "openai");
-    assert.equal(nativeFork.cwd, directory);
+    assert.equal(nativeFork.cwd, cwd);
     assert.deepEqual(nativeFork.runtimeWorkspaceRoots, []);
     assert.equal(nativeFork.activePermissionProfile?.id, "family_agent");
     assert.equal(nativeFork.approvalPolicy, "on-request");
@@ -111,12 +120,12 @@ test("native Codex preserves history when an explicit connection switch requires
   }
 });
 
-test("native Codex executes live search through the Responses Lite tool host without local execution tools", {
+test("native live search and restricted Shell work together through the Responses Lite tool host", {
   skip: !binary && "Set CODEX_BIN to run the isolated native protocol regression.",
   timeout: 20_000,
 }, async () => {
   const directory = mkdtempSync(join(tmpdir(), "family-native-search-test-"));
-  const client = new CodexClient(directory, { binary });
+  const { client, cwd, environments } = agentClient(directory);
   const requests: Array<{ path: string; body: any }> = [];
   const webItems = new Set<string>();
   const sources = [{ url: "https://example.org/source", title: "Native search fixture" }];
@@ -142,7 +151,9 @@ test("native Codex executes live search through the Responses Lite tool host wit
           type: "response.output_item.done",
           item: {
             type: "custom_tool_call", call_id: "native-search", namespace: "functions", name: "exec",
-            input: 'text({tools:ALL_TOOLS.map(tool=>tool.name),search:await tools.web__run({search_query:[{q:"native integration fixture"}],response_length:"short"})});',
+            input: `text(ALL_TOOLS.map(tool => tool.name));
+              text(await tools.exec_command({cmd:"echo CALCULATION=$((37 * 13))"}));
+              text(await tools.web__run({search_query:[{q:"native integration fixture"}],response_length:"short"}));`,
           },
         },
         completed("first"),
@@ -184,12 +195,12 @@ test("native Codex executes live search through the Responses Lite tool host wit
     ];
     await client.setAccessToken("dummy-native-search-test-credential");
     const thread: any = await client.request("thread/start", {
-      model: "gpt-6.1-terra", modelProvider: "openai_chatgpt_plan", cwd: directory, runtimeWorkspaceRoots: [], environments: [],
+      model: "gpt-6.1-terra", modelProvider: "openai_chatgpt_plan", cwd, runtimeWorkspaceRoots: [], environments,
       approvalPolicy: "on-request", permissions: "family_agent", ephemeral: true,
       config: { web_search: "live" },
     });
     await client.request("turn/start", {
-      threadId: thread.thread.id, model: "gpt-6.1-terra", environments: [], runtimeWorkspaceRoots: [],
+      threadId: thread.thread.id, model: "gpt-6.1-terra", environments, runtimeWorkspaceRoots: [],
       permissions: "family_agent",
       input: [{ type: "text", text: "Search the web using the local fixture.", text_elements: [] }],
     });
@@ -207,7 +218,8 @@ test("native Codex executes live search through the Responses Lite tool host wit
     const output = JSON.stringify(result.output);
     assert.match(output, new RegExp(proof));
     assert.match(output, /web__run/);
-    assert.doesNotMatch(output, /exec_command|browser_use|computer_use/);
+    assert.match(output, /CALCULATION=481/);
+    assert.doesNotMatch(output, /browser_use|computer_use/);
   } finally {
     await client.close();
     server.closeAllConnections();

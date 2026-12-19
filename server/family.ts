@@ -20,7 +20,7 @@ export class FamilyAgents {
   closing = false;
   transitioning = false;
 
-  constructor(readonly store: Store, gateway: Gateway, readonly codex = new CodexActor(store.dir), gmailHttp?: typeof fetch) {
+  constructor(readonly store: Store, gateway: Gateway, readonly codex = new CodexActor(store), gmailHttp?: typeof fetch) {
     this.live = store.host.activations<AgentMessage, AgentActor>((id) => new AgentActor(id, this));
     this.tasks = new TaskActor(store);
     this.gmail = new Gmail(store, this.tasks, gmailHttp);

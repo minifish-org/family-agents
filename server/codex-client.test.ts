@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
@@ -140,6 +140,19 @@ test("Codex missing binary fails promptly and keeps installation guidance", asyn
   const client = new CodexClient(dir, { binary: join(dir, "missing") });
   try { await assert.rejects(client.start(), /not installed/); }
   finally { await client.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a missing or linked sandbox helper never launches an Agent directly", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-codex-incomplete-"));
+  const binary = join(dir, "bin", "codex");
+  const client = new CodexClient(dir, { binary, agentId: "a" });
+  t.after(async () => { await client.close(); rmSync(dir, { recursive: true, force: true }); });
+  for (const name of ["bin", "codex-path", "codex-resources"]) mkdirSync(join(dir, name));
+  for (const file of ["bin/codex", "bin/codex-exec-server", "bin/codex-code-mode-host", "codex-path/rg", "codex-package.json"])
+    writeFileSync(join(dir, file), "", { mode: 0o700 });
+  await assert.rejects(client.start(), /official Linux Codex distribution/);
+  symlinkSync(binary, join(dir, "codex-resources", "bwrap"));
+  await assert.rejects(client.start(), /official Linux Codex distribution/);
 });
 
 test("Codex process receives an isolated home and no inherited provider key", async () => {

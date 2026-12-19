@@ -52,7 +52,7 @@ test("Codex can delegate work now without asking the owner for a schedule", asyn
     const tools = f.make();
     const schema = familyToolDefinitions[0].inputSchema;
     assert.deepEqual(schema.required, ["text"]);
-    assert.match(familyToolInstructions(), /Choose when to check each task/);
+    assert.match(familyToolInstructions, /Choose when to check each task/);
     for (const [key, value] of Object.entries({ action: "message", schedule: "daily", interval_minutes: 10, time: "10:30", gmail_query: "in:inbox", gmail_empty_delay_seconds: 60 })) {
       assert.ok(!Object.hasOwn(schema.properties as object, key));
       await assert.rejects(tools.execute("task_create", { text: "Do not save", [key]: value }, f.context()), /unsupported/);

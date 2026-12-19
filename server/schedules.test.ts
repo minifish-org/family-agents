@@ -193,6 +193,8 @@ test("an immediate edit after a completed check cannot reuse its transaction ID"
     assert.notEqual(current[0].txn_id, original[0].txn_id);
     assert.equal(f.schedules.complete(original, () => assert.fail(), done(task.id)), false);
     assert.equal(f.schedules.complete(current, () => {}, done(task.id)), true);
+    const records = f.db.prepare("SELECT task_version,decision,observation FROM schedule_runs ORDER BY occurrence_at").all();
+    assert.deepEqual(records.map((run) => Object.values(run)), [[1, "continue", "Started"], [2, "done", null]]);
   } finally { f.close(); }
 });
 
@@ -254,8 +256,11 @@ test("a failure in the second delivery rolls back both decisions, run records an
     assert.equal(schedules.nextWake("a"), null);
     assert.equal(f.db.prepare("SELECT count(*) n FROM outbox").get()!.n, 0);
     assert.equal(f.db.prepare("SELECT count(*) n FROM schedule_runs WHERE state='running'").get()!.n, 2);
+    assert.equal(f.db.prepare("SELECT count(*) n FROM schedule_runs WHERE decision IS NOT NULL OR observation IS NOT NULL").get()!.n, 0);
     assert.ok(schedules.list(owner).every((task) => task.state === "running" && task.progress === null));
     assert.ok(schedules.complete(claims, (claim, message) => insert.run(claim.txn_id, message), result));
+    const records = f.db.prepare("SELECT schedule_id,decision,observation FROM schedule_runs ORDER BY observation").all();
+    assert.deepEqual(records.map((run) => Object.values(run)), [[first.id, "continue", "First pass"], [second.id, "done", "Second pass"]]);
     assert.equal(f.db.prepare("SELECT count(*) n FROM outbox").get()!.n, 2);
     assert.equal(schedules.get(owner, second.id)?.state, "done");
     assert.equal(schedules.nextWake("a"), f.now.value + 90_000);
@@ -391,12 +396,11 @@ test("opening an existing scheduler preserves IDs, original deadlines, routes an
       );
     }
     const store = new ScheduleStore(db, { now: () => now.value });
-    store.init();
     const reminder = store.get(owner, "reminder")!, briefing = store.get(owner, "briefing")!;
     assert.equal(reminder.source, null);
     assert.equal(reminder.next_run, now.value);
     assert.equal(reminder.state, "needs_attention");
-    assert.equal(briefing.timing_hint, "Daily at 12:00 in Asia/Singapore");
+    assert.equal(briefing.text, "Original goal\nDaily at 12:00 in Asia/Singapore.");
     assert.equal(briefing.source, "web");
     assert.equal(briefing.state, "needs_attention");
     assert.deepEqual(store.due(), []);
@@ -404,6 +408,7 @@ test("opening an existing scheduler preserves IDs, original deadlines, routes an
     assert.equal(db.prepare("SELECT txn_id FROM schedule_runs WHERE id='reminder-run'").get()!.txn_id, "txn-reminder");
     assert.equal(store.cancel(owner, reminder.id, 1)!.state, "cancelled");
     const updated = store.update(owner, briefing.id, 1, { delay_seconds: 7200 });
+    assert.equal(updated.text, briefing.text);
     assert.equal(scheduleReceipt(updated, store.nextWake("a")).local_time, "2026-11-06 14:00 Asia/Singapore");
     assert.equal(db.prepare("SELECT state FROM schedule_runs WHERE id='briefing-run'").get()!.state, "needs_attention");
   } finally { db.close(); }

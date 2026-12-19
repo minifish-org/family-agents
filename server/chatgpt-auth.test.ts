@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { request } from "node:http";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { Store } from "./store.js";
 import { ChatGptAuth } from "./chatgpt-auth.js";
 
 const ISSUER = "https://auth.openai.com";
@@ -50,7 +51,8 @@ async function fixture(options: ConstructorParameters<typeof ChatGptAuth>[1] = {
     return Response.json({access_token: `access-${tokenCount}`, refresh_token: `refresh-${tokenCount}`, id_token: state.badSignature ? `${idToken.slice(0, -8)}xxxxxxxx` : idToken,
       expires_in: state.expiresIn, token_type: "Bearer", scope: state.scope});
   }) as typeof fetch;
-  const auth = new ChatGptAuth(dir, {...options, fetch: fetcher, callbackPort: 0, now: () => now});
+  const store = new Store(dir);
+  const auth = new ChatGptAuth(store, {...options, fetch: fetcher, callbackPort: 0, now: () => now});
   const begin = async (params: Parameters<ChatGptAuth["begin"]>[0] = {}) => {
     const result = await auth.begin(params); currentAuthorization = new URL(result.authUrl); return result;
   };
@@ -63,9 +65,9 @@ async function fixture(options: ConstructorParameters<typeof ChatGptAuth>[1] = {
   const signin = async (params: Parameters<typeof begin>[0] = {}) => {
     const login = await begin(params); await auth.submit(login.loginId, callback(login)); return login;
   };
-  return {dir, auth, state, calls, begin, callback, signin, advance(ms: number) {now += ms;},
-    stored: () => readFileSync(join(dir, "codex", "siwc", "credentials.json"), "utf8"),
-    counts: () => ({tokenCount, refreshCount}), async close() {await auth.close(); rmSync(dir, {recursive: true, force: true});}};
+  return {dir, store, auth, state, calls, begin, callback, signin, advance(ms: number) {now += ms;},
+    stored: () => store.codex.credential("siwc")!.toString(),
+    counts: () => ({tokenCount, refreshCount}), async close() {await auth.close(); if (store.db.isOpen) store.close(); rmSync(dir, {recursive: true, force: true});}};
 }
 
 test("SIWC registers with PKCE, verifies identity and scopes, and saves credentials privately", async () => {
@@ -84,8 +86,11 @@ test("SIWC registers with PKCE, verifies identity and scopes, and saves credenti
     assert.equal(f.auth.status()!.auth_method, "siwc");
     assert.equal(f.auth.loginStatus()!.status, "complete");
     assert.equal(await f.auth.accessToken(), "access-1");
-    assert.equal(statSync(join(f.dir, "codex", "siwc", "credentials.json")).mode & 0o777, 0o600);
-    assert.equal(statSync(join(f.dir, "codex", "siwc")).mode & 0o777, 0o700);
+    assert.equal(existsSync(join(f.dir, "codex", "siwc")), false);
+    assert.equal(statSync(join(f.dir, "application.sqlite")).mode & 0o777, 0o600);
+    const secret = f.store.db.prepare("SELECT secret FROM codex_connections WHERE method='siwc'").get()!.secret;
+    assert.doesNotMatch(Buffer.from(secret as Uint8Array).toString(), /access-1|refresh-1|person@example|oaiapp_registered/);
+    assert.equal(f.store.codex.selected, "siwc");
     assert.ok(!JSON.stringify(f.auth.status()).includes("access-1"));
     assert.equal(f.auth.sanitizeError("access-1 refresh-1 authorization-code"), "[redacted] [redacted] [redacted]");
   } finally {await f.close();}
@@ -108,13 +113,15 @@ test("saved client registration and host identity survive restart and are reused
     assert.equal(afterLogout.searchParams.get("id_token_hint"), null);
     assert.equal(afterLogout.searchParams.get("ext_agent_host_id"), initialHost);
     await f.auth.cancel(); await f.auth.close();
-    const reopened = new ChatGptAuth(f.dir, {callbackPort: 0});
+    f.store.close();
+    const store = new Store(f.dir);
+    const reopened = new ChatGptAuth(store, {callbackPort: 0});
     try {
       assert.equal(reopened.status(), null);
       const restored = await reopened.begin();
       assert.equal(new URL(restored.authUrl).searchParams.get("client_id"), f.state.clientId);
       assert.equal(new URL(restored.authUrl).searchParams.get("ext_agent_host_id"), initialHost);
-    } finally {await reopened.close();}
+    } finally {await reopened.close(); store.close();}
   } finally {await f.close();}
 });
 
@@ -166,9 +173,9 @@ test("refresh rotation is serialized and the complete replacement is persisted a
     const request = f.calls.find((call) => call.body?.get("grant_type") === "refresh_token")!;
     assert.equal(request.body!.get("refresh_token"), "refresh-1");
     assert.equal(request.body!.get("client_id"), "oaiapp_registered");
-    const file = JSON.parse(readFileSync(join(f.dir, "codex", "siwc", "credentials.json"), "utf8"));
-    assert.equal(file.registrations[0].tokens.refresh, "refresh-2");
-    assert.equal(file.registrations[0].tokens.access, "access-2");
+    const saved = JSON.parse(f.stored());
+    assert.equal(saved.registrations[0].tokens.refresh, "refresh-2");
+    assert.equal(saved.registrations[0].tokens.access, "access-2");
   } finally {await f.close();}
 });
 
@@ -320,4 +327,23 @@ test("a consumed registration code retries with its issued client ID and fresh s
     await f.auth.submit(next.loginId, f.callback(next, {client_id: null}));
     assert.equal(f.auth.status()!.clientId, f.state.clientId);
   } finally {await f.close();}
+});
+
+test("a failed SIWC selection rolls back the registration and keeps the previous connection", async () => {
+  const f = await fixture();
+  try {
+    await f.signin();
+    const prior = f.stored();
+    f.store.codex.select("apiKey");
+    f.store.db.exec(`CREATE TRIGGER reject_selection BEFORE UPDATE OF selected ON codex_auth
+      BEGIN SELECT RAISE(ABORT, 'cannot change selection'); END`);
+    f.state.clientId = "second_client";
+    f.state.subject = "second_subject";
+    await assert.rejects(f.signin({ newAccount: true }), /could not be verified/);
+    assert.equal(f.store.codex.selected, "apiKey");
+    assert.equal(f.stored(), prior);
+    assert.equal(f.auth.registrations().length, 1);
+    assert.equal(await f.auth.accessToken(), "access-1");
+    assert.equal(f.auth.sanitizeError("person@example.org refresh-1"), "[redacted] [redacted]");
+  } finally { await f.close(); }
 });

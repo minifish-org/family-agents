@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 
 // Keep only protocol types used by this adapter and their dependencies.
 const roots = [
-  "InitializeParams", "InitializeResponse",
+  "InitializeParams", "InitializeResponse", "GetAuthStatusParams", "GetAuthStatusResponse",
   ...[
     "ModelListParams", "ModelListResponse", "ThreadStartParams", "ThreadStartResponse",
     "ThreadResumeParams", "ThreadResumeResponse", "ThreadForkParams", "ThreadForkResponse", "TurnStartParams", "TurnStartResponse",
@@ -13,6 +13,8 @@ const roots = [
     "ThreadReadParams", "ThreadReadResponse",
     "TurnInterruptParams", "TurnInterruptResponse", "ThreadItem", "Turn",
     "GetAccountParams", "GetAccountResponse", "LoginAccountParams", "LoginAccountResponse",
+    "ChatgptAuthTokensRefreshParams", "ChatgptAuthTokensRefreshResponse",
+    "ThreadMemoryModeSetParams", "ThreadMemoryModeSetResponse",
     "LogoutAccountResponse", "CancelLoginAccountParams", "CancelLoginAccountResponse",
     "ItemCompletedNotification", "ItemStartedNotification", "AgentMessageDeltaNotification",
     "TurnCompletedNotification", "ErrorNotification",

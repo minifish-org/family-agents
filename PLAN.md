@@ -8,11 +8,11 @@ Product phases 1–4 are implemented. Deployment and live account acceptance are
 
 ## Actor host refactoring
 
-All four implementation phases are complete. Task state and wakeups use the existing schedule tables and shared SQLite mailbox. Agent actors own conversational execution. The Codex and Matrix actors handle the shared processes and external results. See [architecture and recovery](ARCHITECTURE.md) and [validation records](VALIDATION.md).
+All four implementation phases are complete. Task state and wakeups use the existing schedule tables and shared SQLite mailbox. Agent actors own conversational execution. The Codex and Matrix actors handle child processes and external results. See [architecture and recovery](ARCHITECTURE.md) and [validation records](VALIDATION.md).
 
 ## 1. Simplify to Codex
 
-- Remove Pi dependencies, provider settings, API routes, runtime selection and switching. Keep one shared Codex App Server, native thread persistence and compaction, separate Agent and Matrix thread histories, permission restrictions and all three explicit Codex connections.
+- Remove Pi dependencies, provider settings, API routes, runtime selection and switching. Keep one selected Codex connection and login owner. Give each Agent its own App Server, native history and memory. Preserve native compaction, separate Matrix thread histories, permission restrictions and all three explicit Codex connections.
 - Preserve Pi files and saved settings on disk. Never convert or replay old conversations. On a Pi installation, require explicit Codex configuration before inference. Keep the panel available while model authentication is unavailable.
 - Verify fresh setup and upgrades from both runtimes. Test restart, thread isolation, credentials, tools, image delivery and live search. Keep native login for public web tasks and disable web search for private tasks.
 

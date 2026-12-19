@@ -2,6 +2,65 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Native memory and per-turn context
+
+On 19 December 2026 UTC all 308 Node tests passed with Codex CLI 0.177.3 and the release Gateway. All 20 optional Codex tests passed with CLI 0.179.0. Type checks, all 30 Rust tests, formatting, Clippy and the release Gateway build passed. The native tests used isolated homes, dummy credentials and local model responses.
+
+- [Memory tests](server/codex-native-work.test.ts) checked native extraction and consolidation. A new thread saw the native summary once. A thread opened earlier could search the extracted information without receiving the new summary on a message, task wake or restart. A second Agent saw neither marker.
+- [Native turn tests](server/runtime-tools-native.test.ts) confirmed that changing the clock and editing or clearing Instructions kept a single copy of fixed guidance in the model input. The current scope followed the actual owner message, attachment or task wake. The same thread kept its history across changes.
+- [Cancellation tests](server/codex-actor.test.ts) reproduced two simultaneous interrupts when a failed renewal was followed by Stop. The corrected implementation shares one interrupt and waits for the matching terminal event. Four concurrent local login fixtures passed on each CLI version.
+- Two loopback starts with the same disposable data returned HTTP 200 from `/api/health`. SQLite integrity, foreign keys, private modes and lock release passed. The source archive omitted the obsolete summary request and response types.
+
+## Restricted native Shell
+
+On 18 December 2026 UTC all 307 Node tests passed with the release Gateway, Codex CLI 0.177.3 and the [deployment seccomp rules](deploy/agent-seccomp.json) applied to the test processes. The 20 optional Codex tests also passed with CLI 0.179.0. All 30 Rust tests, formatting, Clippy, type checks and both release builds passed.
+
+- [Native work](server/codex-native-work.test.ts) ran commands in owner turns, Matrix threads, task wakes, helpers and after restart. Calculations and pipes worked. Commands could not reach a loopback listener, inherit provider credentials, write scratch files or access Host storage, Matrix data, the shared login, another Agent or a former workspace. A request for elevated execution was declined.
+- For native Memory, a stopped fixture was aged to make its history eligible. The real consolidation process read its change list and rollout summaries through Shell. A scripted model used the extracted value to write the combined summary. Later turns and wakes received that summary only in the same Agent. Writes outside the memory directory failed.
+- [Image tests](server/codex-native-image.test.ts) verified generation and inline edits. Attempts to stage a local image with Shell or upload private paths, links and renamed files produced no image API requests.
+- [Search and history](server/codex-search.test.ts) verified a Shell calculation and native search through a local search endpoint in the same turn. Switching providers preserved the original history without repeating the owner request. The fixture counts background consolidation separately.
+- An offline Linux VM ran Docker 29.10.2 and Compose with a disposable image, the deployment security settings and the real Codex binaries. The container ran as UID 1000 with no effective capabilities, no new privileges, seccomp, enforced AppArmor and a read-only root. A mismatched profile stopped startup. The correct profile blocked access to `/proc/keys` and allowed private procfs mounts. The Shell, escalation, Memory and image regressions passed inside that container.
+- The staged Node service and Rust Gateway started and shut down in the VM’s Docker container. Its health endpoint returned HTTP 200. Two separate loopback starts using disposable data also returned HTTP 200. Source archive contents, private modes, SQLite integrity, foreign keys and lock release passed.
+- One intermediate full run reported a native `-32600` rejection in the [shared login regression](server/codex-native-login.test.ts). The next full run passed. A further 24 isolated repetitions with diagnostic logging and up to six concurrent fixtures all passed. The original rejection remains unexplained.
+
+These checks used dummy credentials and local model responses. They did not exercise a live model, an owner DM or the production container.
+
+## Per-Agent Codex processes and native Memory
+
+On 18 December 2026 UTC, all 304 Node tests and 30 Rust tests passed with Codex CLI 0.177.3, the release Gateway, disposable data and local authentication, model and search fixtures. An earlier isolated experiment with OpenAI verified one Native Login, two external-token workers, a requested renewal and four real replies across restarts. The integrated tests use synthetic credentials.
+
+- [Native login](server/codex-native-login.test.ts) ran three real App Servers. Concurrent 401s caused one rotation and Codex retried each request within its original turn. A late 401 reused the newer token. A failed refresh and a nine-second rotation both stopped the affected turns. Fresh work recovered without replay. Changing to an API key and back preserved both conversations. The worker homes contained no `auth.json` or literal fixture credentials.
+- [Lifetime tests](server/codex-actor.test.ts) covered identity mismatch, concurrent initialization, logout and shutdown during renewal, a disconnected worker awaiting authentication, and independent failure and recovery of one Agent. The login owner persisted an outstanding rotation before shutdown.
+- [Memory tests](server/codex-native-work.test.ts) wrote a note through the native memory tool, found it immediately in another Matrix thread and read it from a task after restart. The other Agent could not retrieve it. Aging only a stopped fixture exercised native extraction. A separate search found the extracted information without depending on the combined summary. Independently scripted consolidation checked delivery of an updated summary to new and existing histories and exclusion of internal citations from the reply.
+- With Shell disabled, the pinned consolidation worker exposed `apply_patch` but no tool for reading its source files. The scripted summary write verifies the output path. Autonomous production of a useful combined summary remains unverified. Direct native notes and search over extracted rollout summaries work without Shell.
+- [Upgrade tests](server/migration.test.ts) covered version 10 markers, interruption before commit, conflicting files and links. A real App Server resumed the original main timeline and transferred a dormant Matrix thread to a running Agent. Removing the transferred history failed closed while its earlier shared copy remained intact.
+- A staged release started twice on loopback. Both health checks returned HTTP 200. SQLite integrity, foreign keys, schema version, file modes and lock release passed. Chromium at 1280, 375 and 320 pixels showed the Agent memory and Gmail consent text without horizontal overflow. Only the displayed Agent status was simulated to open the Gmail form.
+
+## Live instructions and task corrections
+
+On 18 December 2026 UTC, 291 Node tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. All 30 Rust tests passed. The native tests use dummy credentials and a local model endpoint with scripted responses. They verify the protocol and persistence. The quality of a model's proposed changes still depends on its judgment.
+
+- [Native tool tests](server/runtime-tools-native.test.ts) exercised a thread containing an old developer preference, replaced and cleared the current instructions, saved a new line and confirmed a proposed one through the scoped bridge. A different Matrix thread picked up both lines on a task wake after Codex restarted. The original thread IDs and histories survived.
+- [Agent tests](server/family-schedules.test.ts) checked concurrent edits, voice proposals, confirmation after restart, wrong rooms and threads, pending deliveries, invalidated versions, cancellation, retrieval and failed reply storage. A simulated release check corrected a mistaken assumption and continued through two restarts using only its latest summary.
+- [Migration tests](server/migration.test.ts) opened a version 8 installation twice without changing prior transactions or inferring historical decisions. [Storage tests](server/schedules.test.ts) checked atomic publication and [Gmail tests](server/gmail.test.ts) checked private summaries and lookup restrictions.
+- Chromium with a simulated panel API at widths of 1280, 375 and 320 pixels checked automatic refresh, stale saves, draft review, both conflict choices and clearing. Two isolated starts verified readiness, source archive contents, lock release, file modes and SQLite integrity.
+
+## Node Host storage
+
+On 18 December 2026 UTC, all 281 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. All 14 native integration tests also passed with Codex CLI 0.179.0. These checks used temporary data, dummy credentials and a local model endpoint.
+
+- [Upgrade tests](server/migration.test.ts) checked encrypted storage for all three connections, stable host identity, thread bindings, key loss and mismatch, invalid files, links, transaction rollback and interrupted cleanup. The tests checked that native history, Matrix device files and legacy Pi data stayed unchanged.
+- [Login tests](server/chatgpt-auth.test.ts) verified that a failed connection selection rolls back the new registration. [Actor tests](server/codex-actor.test.ts) checked inactive credential redaction, per-method encryption and failure before model submission. [Store tests](server/store.test.ts) verified that deleting an Agent and its mappings rolls back together.
+- A rehearsal with commit `785f106` created a version 6 installation with three login methods, two tasks sharing one wake and two separate native histories. Version 8 opened it twice. Both task IDs, their deadlines and the shared wake were unchanged. Each conversation resumed its own history. Six owner inputs across the three starts produced six model requests.
+- Two isolated `npm start` runs on the same fresh directory returned HTTP 200 from `/api/health`, released the lock on shutdown and left SQLite integrity checks clean. The data directory had mode `0700` and the database and separate master key had mode `0600`.
+
+## Task storage cleanup
+
+On 18 December 2026 UTC, all 273 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3.
+
+- [Migration tests](server/migration.test.ts) verified the same 24 task columns for new installations and upgrades from versions 0 through 6. They checked that earlier timing instructions survive a second open, a stale mail configuration cannot replace a current grant and the two due tasks retain their shared alarm and run history.
+- A deliberately conflicting index prevented the last column removal. SQLite rolled back the earlier column removals, task text changes, index removal and schema version together. After the conflict was removed, the upgrade preserved a full-length task description and allowed the owner to reschedule it.
+
 ## Per-task check times
 
 On 18 December 2026 UTC, all 270 Node tests and 30 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The 14 native integration tests also passed with Codex CLI 0.179.0. The tests used temporary data, local service fixtures and scripted model responses.

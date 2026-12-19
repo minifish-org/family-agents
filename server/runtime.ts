@@ -9,7 +9,10 @@ export interface RuntimeAgent {
   conversationId?: string;
   /** Earlier root text supplied as background for a new conversation's first turn. */
   initialContext?: string;
+  /** Latest visible Agent preferences for this turn, including an explicit clear. */
   instructions?: string;
+  /** A Matrix voice message has owner authority. Other media and captions are untrusted. */
+  ownerInput?: "text" | "voice" | "attachment";
   /** Present only for a scheduled model check. */
   taskSource?: "web" | "owner";
   tools?: RuntimeTools;
@@ -24,8 +27,6 @@ export interface RuntimeToolResult {
 }
 /** The application captures owner, room and message identity in this per-run closure. */
 export interface RuntimeTools {
-  /** Current application guidance, separate from the Agent's persistent instructions. */
-  instructions?: string;
   /** The trusted adapter has exposed external content during this turn. */
   onRetrieval?(): void;
   definitions: RuntimeToolDefinition[];

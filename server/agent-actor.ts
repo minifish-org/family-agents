@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { effect, SerialMailbox, type Outcome } from "./actor-host.js";
+import { commitInstructions, instructionText, prepareInstructions, type InstructionEdit } from "./agent-instructions.js";
 import { applicationTools } from "./app-tools.js";
 import { cancelRequest, threadContext, threadReply, unsupportedFile, type Route, type ThreadReply } from "./conversation.js";
 import type { FamilyAgents } from "./family.js";
@@ -34,6 +35,8 @@ type Turn = {
   initialContext?: string;
   task?: TaskRun;
   gmailBinding?: string;
+  instructionEdit?: InstructionEdit;
+  retrieved?: boolean;
   controller: AbortController;
   stopping?: Promise<void>;
 };
@@ -87,7 +90,7 @@ export class AgentActor {
         const agent = store.agent(id);
         if (!agent.desired) return;
         // A Gateway exit can interrupt first start. Recheck after earlier commands have settled.
-        if (agent.status === "Stopped") await this.initializeRuntime(agent, store.settings());
+        if (agent.status === "Stopped") await this.initializeRuntime(store.settings());
         if (await family.matrix.flush(id)) await this.inbox(store.host.ready("agent", id, -1, command.through), command.fresh);
         return;
       }
@@ -157,6 +160,10 @@ export class AgentActor {
       family.gmail.retire(id);
       family.matrix.archive(id);
     }
+    else if (!secret && fields.name === old.display_name && fields.avatar === old.avatar && fields.instructions !== old.instructions) {
+      // The next message or wake reads the saved instructions. Keep Matrix and native history live.
+      return family.public(store.agent(id));
+    }
     else if (old.desired) await family.disconnect(id);
     if (old.desired) await this.start();
     return family.public(store.agent(id));
@@ -168,17 +175,17 @@ export class AgentActor {
     try {
       if (!settings.homeserver) throw new Error("Configure Matrix Server in Settings first.");
       if ((!refresh || !family.matrix.connected(id)) && !await family.matrix.connect(agent)) return;
-      const initialized = await this.initializeRuntime(agent, settings);
+      const initialized = await this.initializeRuntime(settings);
       if (!family.paused && await family.matrix.flush(id) && initialized && store.host.ready("agent", id, 1).length)
         void family.send(id, { type: "inbox" }).catch((error) => store.runtimeStatus(id, "Error", family.error(error)));
     } catch (error) { store.runtimeStatus(id, "Error", family.error(error)); }
   }
 
-  private async initializeRuntime(agent: Agent, settings: Settings) {
+  private async initializeRuntime(settings: Settings) {
     const { id, family, store } = this;
     try {
       if (!settings.model) throw new Error("Configure a default model in Settings first.");
-      await family.codex.initializeAgent({ id, instructions: agent.instructions }, settings);
+      await family.codex.initializeAgent({ id }, settings);
     } catch (error) {
       store.runtimeStatus(id, "Error", family.error(error));
       return false;
@@ -313,11 +320,14 @@ export class AgentActor {
       if (family.paused || !family.matrix.connected(id) || !store.current(turn.route))
         throw new Error("The conversation changed before execution.");
       const clear = family.matrix.typing(turn.route, signal);
+      let result: RuntimeReply;
       try {
         const text = claims ? taskPrompt(claims, store.now()) : input!.body;
         const media = input?.media ? [{ data: input.media.data, mimeType: input.media.mime_type }] : [];
-        return await family.codex.run(this.runtimeAgent(store.agent(id), turn, input?.media), store.settings(), text, media);
+        result = await family.codex.run(this.runtimeAgent(store.agent(id), turn, input), store.settings(), text, media);
       } finally { await clear(); }
+      if (turn.instructionEdit && !signal.aborted) await family.matrix.validate(turn.route);
+      return result;
     }, (outcome) => this.receive({ type: "settled", token: turn.token, outcome }));
   }
 
@@ -355,6 +365,11 @@ export class AgentActor {
           throw new Error("Gmail access changed before the reply was ready.");
         const payloads = replyPayloads(outcome.result);
         store.transaction(() => {
+          if (turn.instructionEdit) {
+            if (family.paused || turn.retrieved)
+              throw new AppError(409, "Instructions were not changed. Send a separate owner message without a lookup.");
+            commitInstructions(store, id, turn.instructionEdit, payloads[0]);
+          }
           for (const payload of payloads) store.addOutbox(id, route.room_id,
             { ...payload, ...thread, ...(turn.gmailBinding && { gmail_binding: turn.gmailBinding }) });
           store.finish(id, event, "done");
@@ -365,25 +380,28 @@ export class AgentActor {
         store.transaction(() => {
           store.finish(id, event, family.closing && !turn.stopping ? "interrupted" : "failed");
           if (!family.closing) notice(store, id, route.room_id, `${event}:failed`, message, thread);
-          if (!aborted && !(error instanceof AppError && error.status === 415)) store.runtimeStatus(id, "Error", message);
+          const refusedEdit = turn.instructionEdit && outcome.type === "completed" && error instanceof AppError && error.status === 409;
+          if (!aborted && !refusedEdit && !(error instanceof AppError && error.status === 415)) store.runtimeStatus(id, "Error", message);
         });
       }
     }
     if (!family.paused) await family.matrix.flush(id);
   }
 
-  private runtimeAgent(agent: Agent, turn: Turn, media?: MessageMedia): RuntimeAgent {
+  private runtimeAgent(agent: Agent, turn: Turn, input?: { body: string; media?: MessageMedia }): RuntimeAgent {
     const scope = turn.route;
     const conversationId = turn.thread ? createHash("sha256").update(JSON.stringify([
       scope.agent_id, scope.homeserver, scope.agent_matrix_id, scope.owner_matrix_id, scope.room_id, turn.thread.thread_root_id,
     ])).digest("hex") : undefined;
     const claims = turn.task?.claims, claim = claims?.[0];
-    const base = {
+    const media = input?.media;
+    const voice = media?.voice === true && media.mime_type.startsWith("audio/");
+    const base: RuntimeAgent = {
       id: agent.id, conversationId, initialContext: turn.initialContext, instructions: agent.instructions,
+      ownerInput: claim ? undefined : voice ? "voice" : media ? "attachment" : "text",
       taskSource: claim?.schedule.source ?? undefined,
     };
-    const voice = media?.voice === true && media.mime_type.startsWith("audio/");
-    const origin = claim ? "wake" : media && !voice ? "attachment" : "owner";
+    const origin = claim ? "wake" : base.ownerInput === "attachment" ? "attachment" : "owner";
     const binding = origin !== "attachment" && this.store.gmailBinding(scope);
     if (claim && (!binding || claim.schedule.tool_binding !== binding || base.taskSource !== "owner")) {
       if (claims?.some((item) => item.schedule.tool_used || item.schedule.progress_private)) throw new AppError(403, "Access changed. Reconnect the original account before resuming.");
@@ -392,8 +410,14 @@ export class AgentActor {
     if (binding && claims?.some(({ schedule }) => schedule.tool_used || schedule.progress_private))
       turn.gmailBinding = binding;
     const tools = applicationTools(this.family.tasks, {
-      scope, source_event_id: turn.event, now: this.store.now(), origin,
+      scope, source_event_id: turn.event, origin,
       taskIds: claims?.map((item) => item.schedule.id),
+      onRetrieval: () => { turn.retrieved = true; },
+      instructions: input && origin === "owner" ? (args) => {
+        if (turn.instructionEdit) throw new AppError(409, "An instruction change is already staged for this reply.");
+        turn.instructionEdit = prepareInstructions(this.store, agent, scope, turn.thread?.thread_root_id,
+          turn.event, voice ? undefined : input.body, args);
+      } : undefined,
       gmail: binding ? async (name, args, signal, taskIds) => {
         if (claims) {
           const selected = taskIds ? claims.filter((item) => taskIds.includes(item.schedule.id)) : claims;
@@ -432,7 +456,6 @@ function agentFields(body: Record<string, unknown>, owner: string, old?: Agent) 
   const mxid = matrixId(body.matrix_id), name = required(body.display_name, "Display Name", 255);
   if (mxid === owner) throw new AppError(400, "Agent and owner must have different Matrix accounts.");
   const avatar = body.avatar === undefined ? old?.avatar ?? null : JSON.stringify(image(body.avatar));
-  const instructions = typeof body.instructions === "string" ? body.instructions : "";
-  if (instructions.length > 65536) throw new AppError(400, "Instructions are too long.");
+  const instructions = instructionText(body.instructions === undefined ? old?.instructions ?? "" : body.instructions);
   return { mxid, name, avatar: avatar === "null" ? null : avatar, instructions };
 }

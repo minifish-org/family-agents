@@ -100,12 +100,13 @@ export class CodexStore {
       WHERE agent_id=? AND conversation_id=? AND submitted=1`).get(id, conversationId)?.thread_id as string | undefined;
   }
 
-  finishThreadImport(agent: Conversation, threadId: string) {
+  finishThreadImport(agent: Conversation, threadId: string, resumedId = threadId) {
     this.store.transaction(() => {
       if (this.sharedThread(agent) !== threadId) throw new AppError(409, "The saved Codex conversation changed during transfer.");
       this.store.db.prepare("DELETE FROM codex_shared_threads WHERE thread_id=?").run(threadId);
       if (!this.store.db.prepare("SELECT 1 FROM codex_shared_threads LIMIT 1").get())
         this.store.db.exec("DROP TABLE codex_shared_threads");
+      if (resumedId !== threadId) this.saveThread(agent, resumedId, true);
     });
   }
 

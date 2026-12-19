@@ -559,10 +559,12 @@ test("version 9 marks only submitted conversations once and retires each transfe
     assert.equal(reopened.codex.sharedThread(main), undefined);
     assert.equal(reopened.codex.sharedThread(empty), undefined);
     assert.equal(reopened.codex.sharedThread(reply), "reply");
-    reopened.codex.finishThreadImport(reply, "reply");
+    assert.throws(() => reopened.codex.finishThreadImport(reply, "reply", "main"), /UNIQUE/);
+    assert.equal(reopened.codex.sharedThread(reply), "reply");
+    reopened.codex.finishThreadImport(reply, "reply", "provider-fork");
     assert.equal(reopened.db.prepare("SELECT 1 FROM sqlite_schema WHERE name='codex_shared_threads'").get(), undefined);
     assert.equal(reopened.codex.thread(main)?.threadId, "main");
-    assert.equal(reopened.codex.thread(reply)?.threadId, "reply");
+    assert.equal(reopened.codex.thread(reply)?.threadId, "provider-fork");
     assert.deepEqual(reopened.db.prepare("PRAGMA foreign_key_check").all(), []);
   } finally { reopened.close(); }
 });

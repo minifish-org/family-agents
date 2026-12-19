@@ -615,6 +615,34 @@ test("an older thread needs no scratch directory and cannot be reassigned to ano
   } finally { await f.close(); }
 });
 
+test("fork migration rejects foreign, mapped and cyclic ancestors before copying history", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  const agent = { id: "a" };
+  const dir = join(f.dir, "codex", "agents", agent.id);
+  f.store.codex.saveThread(agent, "leaf", true);
+  f.store.codex.saveThread({ id: "b" }, "mapped", true);
+  f.store.codex.markSharedThreads();
+  const request = f.client.request.bind(f.client);
+  let base = "foreign";
+  f.client.request = async <T>(method: string, params?: any) => {
+    if (method !== "thread/read") return request<T>(method, params);
+    const id = params.threadId;
+    assert.notEqual(id, "mapped");
+    return { thread: {
+      id, parentThreadId: null, cwd: id === "foreign" ? join(dir, "..", "b") : dir,
+      historyMode: "paginated", forkedFromId: id === "leaf" ? base : "leaf",
+    } } as T;
+  };
+  await assert.rejects(f.runtime.initializeAgent(agent, defaults), /does not belong/);
+  for (base of ["mapped", "cycle"]) {
+    await assert.rejects(f.runtime.initializeAgent(agent, defaults), /conflicts with a conversation/);
+    assert.equal(f.store.codex.sharedThread(agent), "leaf");
+  }
+  assert.equal(existsSync(join(dir, "home", "sessions")), false);
+  assert.equal(f.client.turnCounter, 0);
+});
+
 test("every turn carries a complete Agent profile, even an unchanged or cleared one on the same live thread", async () => {
   const f = fixture();
   try {

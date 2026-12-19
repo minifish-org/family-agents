@@ -2,6 +2,13 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Paginated history transfer
+
+On 19 December 2026 UTC all 309 Node tests passed with Codex CLI 0.177.3 and the release Gateway. All 20 native Codex tests passed with CLI 0.179.0.
+
+- [Native history transfer](server/codex-native-work.test.ts) reproduced a resume failure when only the latest rollout of a paginated fork was present. The corrected import recovered the entire conversation through two forks, retried after an interrupted resume and retained the same mapped thread. No request was replayed.
+- [Actor tests](server/codex-actor.test.ts) rejected a foreign directory, an ancestor mapped to another conversation and a cycle before copying any files. [Store tests](server/migration.test.ts) verified that a conflicting fork mapping leaves the transfer marker intact.
+
 ## Native memory and per-turn context
 
 On 19 December 2026 UTC all 308 Node tests passed with Codex CLI 0.177.3 and the release Gateway. All 20 optional Codex tests passed with CLI 0.179.0. Type checks, all 30 Rust tests, formatting, Clippy and the release Gateway build passed. The native tests used isolated homes, dummy credentials and local model responses.

@@ -218,15 +218,16 @@ test("an older writable thread resumes with its history and no old workspace acc
   assert.equal(f.requests.length, 5);
 });
 
-test("a dormant Matrix thread migrates to a running Agent without copying other histories or falling back after loss", options, async (t) => {
+test("a dormant Matrix thread migrates its fork history without copying other conversations or falling back after loss", options, async (t) => {
   const f = await fixture(t);
   const thread = { id: "a", conversationId: "a".repeat(64) };
   const dir = join(f.dir, "threads", thread.conversationId);
   const other = join(f.dir, "..", "b");
-  const seed = async (cwd: string, message: string) => {
+  const seed = async (cwd: string, message: string, from?: string) => {
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
-    const { thread: { id } } = await f.client.request<{ thread: {id: string} }>("thread/start", {
-      model: defaults.model, modelProvider: "openai_chatgpt_plan", cwd, runtimeWorkspaceRoots: [], environments: [],
+    const { thread: { id } } = await f.client.request<{ thread: {id: string} }>(from ? "thread/fork" : "thread/start", {
+      model: defaults.model, modelProvider: "openai_chatgpt_plan", cwd, runtimeWorkspaceRoots: [],
+      ...(from ? { threadId: from, ephemeral: false, excludeTurns: true } : { environments: [] }),
       permissions: "family_agent", approvalPolicy: "on-request",
     });
     const finished = Promise.withResolvers<void>();
@@ -242,7 +243,9 @@ test("a dormant Matrix thread migrates to a running Agent without copying other 
     return id;
   };
   await f.client.setAccessToken("dummy-native-work-token");
-  const replyId = await seed(dir, "DORMANT-THREAD-TOPIC");
+  const original = await seed(join(dir, "workspace"), "DORMANT-THREAD-TOPIC");
+  const previous = await seed(dir, "FIRST-FORK-TOPIC", original);
+  const replyId = await seed(dir, "LATEST-FORK-TOPIC", previous);
   const otherId = await seed(other, "OTHER-PERSON-TOPIC");
   await f.client.close();
   f.store.codex.saveThread(thread, replyId, true);
@@ -253,9 +256,19 @@ test("a dormant Matrix thread migrates to a running Agent without copying other 
   const worker = f.workers.get("a")!;
   const files = (home: string) => readdirSync(join(home, "sessions"), { recursive: true, encoding: "utf8" });
   assert.ok(!files(worker.homeDir).some((file) => file.includes(replyId)));
+  const request = worker.request.bind(worker);
+  worker.request = async <T>(method: string, params?: unknown) => {
+    if (method === "thread/resume") throw new Error("Interrupted before resume");
+    return request<T>(method, params);
+  };
+  await assert.rejects(f.runtime.initializeAgent(thread, defaults), /Interrupted before resume/);
+  assert.equal(f.store.codex.sharedThread(thread), replyId, "metadata alone cannot confirm a paginated history");
+  worker.request = request;
   await f.runtime.run(thread, defaults, "Continue.");
   assert.equal(f.workers.get("a"), worker);
   assert.match(JSON.stringify(f.requests.at(-1).input), /DORMANT-THREAD-TOPIC/);
+  assert.match(JSON.stringify(f.requests.at(-1).input), /FIRST-FORK-TOPIC/);
+  assert.match(JSON.stringify(f.requests.at(-1).input), /LATEST-FORK-TOPIC/);
   assert.doesNotMatch(JSON.stringify(f.requests.at(-1).input), /OTHER-PERSON-TOPIC|Main timeline/);
   assert.equal(f.store.codex.thread(thread)!.threadId, replyId);
   assert.equal(f.store.codex.sharedThread(thread), undefined);
@@ -266,7 +279,7 @@ test("a dormant Matrix thread migrates to a running Agent without copying other 
   assert.ok(existsSync(join(f.client.homeDir, "sessions", relative)));
   rmSync(join(worker.homeDir, "sessions", relative));
   await assert.rejects(f.runtime.run(thread, defaults, "Must not replay."));
-  assert.equal(f.requests.length, 4);
+  assert.equal(f.requests.length, 6);
   assert.equal(existsSync(join(worker.homeDir, "sessions", relative)), false);
 });
 

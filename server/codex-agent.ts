@@ -236,6 +236,7 @@ export class CodexAgent {
           await this.unloadSession(otherDir);
     }
     let threadId = existing?.submitted ? existing.threadId : saved?.submitted ? saved.threadId : undefined;
+    let importing = false;
     if (threadId && !existing?.submitted) {
       const params: ThreadReadParams = { threadId, includeTurns: false };
       const { thread } = await this.request<ThreadReadResponse>("thread/read", params);
@@ -245,7 +246,7 @@ export class CodexAgent {
         // after both homes confirm ownership. Preserve subsequent native decisions.
         const memory: ThreadMemoryModeSetParams = { threadId, mode: "enabled" };
         await this.request<ThreadMemoryModeSetResponse>("thread/memoryMode/set", memory);
-        this.store.codex.finishThreadImport(agent, threadId);
+        importing = true;
       }
     }
     if (existing) await this.unloadSession(dir);
@@ -292,9 +293,12 @@ export class CodexAgent {
         checkSession(response);
         if (!response.thread.id || response.thread.id === threadId || response.modelProvider !== common.modelProvider)
           throw new AppError(502, "Codex could not continue the saved history with this connection. No message was sent.");
-        threadId = response.thread.id;
-        this.store.codex.saveThread(agent, threadId, true);
       }
+      // Metadata alone can be readable even when the fork's base is missing.
+      // Only a confirmed resume or provider fork completes the transfer.
+      if (importing) this.store.codex.finishThreadImport(agent, threadId, response.thread.id);
+      else if (threadId !== response.thread.id) this.store.codex.saveThread(agent, response.thread.id, true);
+      threadId = response.thread.id;
       if (response.thread.status?.type === "active") {
         const turns = "initialTurnsPage" in response ? response.initialTurnsPage?.data : response.thread.turns;
         const turn = turns?.findLast((turn) => turn.status === "inProgress");

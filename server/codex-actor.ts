@@ -586,10 +586,20 @@ export class CodexActor implements AgentRuntime {
   private async importHistory(agent: RuntimeAgent, dir: string, home: string) {
     const threadId = this.store.codex.sharedThread(agent);
     if (!threadId) return;
-    // Only the login owner has the old index. An Agent never sees the shared home.
-    const { thread } = await this.request<ThreadReadResponse>("thread/read", { threadId, includeTurns: false });
-    verifyThread(thread, threadId, dir);
-    await copySharedThread(this.client.homeDir, home, thread);
+    // Paginated forks refer to earlier rollouts. Verify the whole conversation
+    // through the login owner's index before copying its history, oldest first.
+    const history = new Map<string, ThreadReadResponse["thread"]>();
+    let id: string | null = threadId;
+    while (id) {
+      if (history.has(id) || (id !== threadId && this.store.codex.isConversation(id)))
+        throw new AppError(409, "The saved Codex fork history conflicts with a conversation mapping.");
+      const { thread }: ThreadReadResponse = await this.request("thread/read", { threadId: id, includeTurns: false });
+      verifyThread(thread, id, dir);
+      history.set(id, thread);
+      id = thread.historyMode === "paginated" ? thread.forkedFromId : null;
+    }
+    for (const thread of [...history.values()].reverse())
+      await copySharedThread(this.client.homeDir, home, thread);
   }
 
   private async worker(agent: RuntimeAgent, dir: string, check: () => void) {

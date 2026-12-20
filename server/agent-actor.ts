@@ -9,7 +9,7 @@ import type { FamilyAgents } from "./family.js";
 import { RoutingDenied } from "./gateway.js";
 import { gmailLookup } from "./gmail-messages.js";
 import { notice, replyPayloads } from "./reply.js";
-import type { RuntimeAgent, RuntimeReply } from "./runtime.js";
+import type { RuntimeAgent, RuntimeCall, RuntimeReply } from "./runtime.js";
 import type { AgentWake } from "./schedules.js";
 import type { Agent, Incoming, Settings } from "./store.js";
 import type { TaskRun } from "./task-actor.js";
@@ -19,6 +19,7 @@ import { AppError, image, matrixId, password, required, type MessageMedia } from
 export type Lifecycle = "start" | "stop" | "restart";
 type AgentCommand =
   | { type: "inbox"; fresh?: boolean }
+  | { type: "call"; call: RuntimeCall; route: Route; event: string; controller: AbortController }
   | { type: "check"; wake: AgentWake }
   | { type: "restore" | "refresh" }
   | { type: "lifecycle"; op: Lifecycle; version: unknown }
@@ -34,6 +35,7 @@ type Turn = {
   thread?: ThreadReply;
   initialContext?: string;
   task?: TaskRun;
+  call?: boolean;
   gmailBinding?: string;
   instructionEdit?: InstructionEdit;
   retrieved?: boolean;
@@ -77,14 +79,38 @@ export class AgentActor {
         return this.finish(this.turn, message.outcome);
     }
 
+    // Never queue a phone call behind an existing operation. A valid stop or
+    // identity change must be able to release the slot even while ringing.
+    if (message.type === "call") {
+      if (this.commands.current) return Promise.resolve(false);
+      // Reserve synchronously. A stop can arrive before the mailbox runs.
+      this.turn = { token: message.call.id, event: message.event, controller: message.controller, route: message.route, call: true };
+    }
+    if (this.turn?.call && (message.type === "delete" || (message.type === "lifecycle" && message.op !== "start")
+        || (message.type === "edit" && message.body.matrix_id !== this.turn.route.agent_matrix_id))) {
+      this.store.checkVersion(this.id, "body" in message ? message.body.version : message.version);
+      this.turn.controller.abort();
+    }
     const command = "body" in message ? structuredClone(message) : message;
     return this.commands.send({ ...command, through: this.store.host.lastSequence("agent", this.id) });
   }
 
   private async handle(command: QueuedCommand) {
     const { family, id, store } = this;
-    if (family.closing) return;
+    if (family.closing && command.type !== "call") return;
     switch (command.type) {
+      case "call": {
+        const { call, route } = command;
+        try {
+          if (family.paused || call.signal.aborted || !family.matrix.connected(id) || !store.current(route)) return;
+          const agent = store.agent(id);
+          await family.matrix.validate(route);
+          if (family.paused || call.signal.aborted || !store.current(route)) return;
+          store.checkVersion(id, agent.version);
+          await family.codex.call({ id, instructions: agent.instructions }, store.settings(), call);
+          return true;
+        } finally { this.turn = undefined; }
+      }
       case "inbox": {
         if (family.paused || !family.matrix.connected(id)) return;
         const agent = store.agent(id);

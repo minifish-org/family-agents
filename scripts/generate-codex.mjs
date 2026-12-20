@@ -11,6 +11,8 @@ const roots = [
     "ThreadResumeParams", "ThreadResumeResponse", "ThreadForkParams", "ThreadForkResponse", "TurnStartParams", "TurnStartResponse",
     "ThreadUnsubscribeParams", "ThreadUnsubscribeResponse", "ThreadLoadedListParams", "ThreadLoadedListResponse",
     "ThreadReadParams", "ThreadReadResponse",
+    "ThreadRealtimeStartParams", "ThreadRealtimeStartResponse", "ThreadRealtimeStopParams", "ThreadRealtimeStopResponse",
+    "ThreadRealtimeSdpNotification", "ThreadRealtimeClosedNotification", "ThreadRealtimeErrorNotification", "ThreadRealtimeStartedNotification",
     "TurnInterruptParams", "TurnInterruptResponse", "ThreadItem", "Turn",
     "GetAccountParams", "GetAccountResponse", "LoginAccountParams", "LoginAccountResponse",
     "ChatgptAuthTokensRefreshParams", "ChatgptAuthTokensRefreshResponse",

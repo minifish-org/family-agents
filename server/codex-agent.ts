@@ -5,12 +5,13 @@ import { familyTimeZone, scheduleLocalTime } from "./schedules.js";
 import { taskResultInstructions, taskResultSchema } from "./task-execution.js";
 import { AppError } from "./validation.js";
 import { codexFeatures, type CodexConnection } from "./codex-client.js";
+import { realtime } from "./codex-realtime.js";
 import { verifyThread } from "./codex-history.js";
 import type { CodexTokens } from "./codex-tokens.js";
 import type { CodexAuthMethod } from "./codex-store.js";
 import { generatedImage, MAX_GENERATED_IMAGE_BYTES } from "./codex-image.js";
 import type { RuntimeToolServer, RuntimeToolLease } from "./runtime-tool-server.js";
-import type { MediaInput, RuntimeAgent, RuntimeAttachment, RuntimeDefaults, RuntimeReply } from "./runtime.js";
+import type { MediaInput, RuntimeAgent, RuntimeAttachment, RuntimeCall, RuntimeDefaults, RuntimeReply } from "./runtime.js";
 import type { Model } from "./generated/codex/v2/Model.js";
 import type { LoginAccountResponse } from "./generated/codex/v2/LoginAccountResponse.js";
 import type { ThreadMemoryModeSetResponse } from "./generated/codex/v2/ThreadMemoryModeSetResponse.js";
@@ -126,6 +127,7 @@ type Environment = {
 export class CodexAgent {
   private readonly sessions = new Map<string, Session>();
   private active?: Active;
+  private voice?: AbortController;
   private stopping?: Promise<void>;
   private disconnected = false;
 
@@ -224,9 +226,9 @@ export class CodexAgent {
     return new AppError(error instanceof AppError ? error.status : 400, this.env.sanitizeError(error));
   }
 
-  private async loadSession(agent: RuntimeAgent, dir: string, defaults: RuntimeDefaults, toolConfig?: Record<string, any>): Promise<Session> {
+  private async loadSession(agent: RuntimeAgent, dir: string, defaults: RuntimeDefaults, toolConfig?: Record<string, any>, voice = false): Promise<Session> {
     const existing = this.sessions.get(dir);
-    if (existing && !toolConfig && !agent.taskSource && !existing.taskSource) return existing;
+    if (existing && !voice && !toolConfig && !agent.taskSource && !existing.taskSource) return existing;
     const saved = this.store.codex.thread(agent);
     if (agent.conversationId) {
       // Keep only the most recently used Matrix thread loaded for each Agent.
@@ -250,7 +252,7 @@ export class CodexAgent {
       }
     }
     if (existing) await this.unloadSession(dir);
-    else if ((toolConfig || agent.taskSource) && threadId) {
+    else if ((voice || toolConfig || agent.taskSource) && threadId) {
       // Retire any loaded configuration before installing a fresh per-message capability.
       await this.unloadThread(threadId);
     }
@@ -262,7 +264,7 @@ export class CodexAgent {
       developerInstructions: assistantInstructions,
       config: {
         web_search: agent.taskSource && agent.taskSource !== "web" ? "disabled" : "live",
-        ...(agent.taskSource && { features: { ...codexFeatures, image_generation: false } }),
+        ...((voice || agent.taskSource) && { features: { ...codexFeatures, image_generation: false } }),
         project_doc_max_bytes: 0, thread_unload_delay_secs: 0,
         // Disabled entries still require a valid native transport configuration.
         mcp_servers: { family_app: { enabled: false, url: "http://127.0.0.1:9/mcp" } }, ...toolConfig,
@@ -354,6 +356,42 @@ export class CodexAgent {
       if (Date.now() >= deadline) throw new AppError(409, "Codex is still closing the previous tool session. Try again shortly.");
       await new Promise<void>((resolve) => setTimeout(resolve, 10));
     }
+  }
+
+  async call(agent: RuntimeAgent, dir: string, defaults: RuntimeDefaults, call: RuntimeCall, checkCurrent: () => void) {
+    if (this.method !== "codex" || this.active || this.voice) throw new AppError(409, "Voice calling is unavailable.");
+    const controller = this.voice = new AbortController();
+    const signal = AbortSignal.any([call.signal, controller.signal]);
+    try {
+      const session = await this.loadSession(agent, dir, defaults, undefined, true);
+      const submitted = () => {
+        if (session.submitted) return;
+        this.store.codex.saveThread(agent, session.threadId, true);
+        session.submitted = true;
+      };
+      try {
+        checkCurrent();
+        await realtime(this.client, session.threadId, agent, { ...call, signal }, this.store.now(), {
+          limit: this.env.turnTimeoutMs, stopLimit: this.env.interruptTimeoutMs,
+          submitted, retired: () => this.retired, retire: () => this.close(),
+        });
+      } finally {
+        if (!this.retired) {
+          try { await this.unloadSession(dir); }
+          catch { await this.close(); }
+        }
+        if (!session.submitted && !this.retired) {
+          // Silence can leave a new thread without a rollout. Only bind the
+          // first call permanently if native history exists after unload.
+          const params: ThreadReadParams = { threadId: session.threadId, includeTurns: false };
+          const saved = await this.request<ThreadReadResponse>("thread/read", params).catch(() => undefined);
+          if (saved?.thread.path) {
+            verifyThread(saved.thread, session.threadId, dir);
+            submitted();
+          }
+        }
+      }
+    } finally { this.voice = undefined; }
   }
 
   async run(agent: RuntimeAgent, dir: string, defaults: RuntimeDefaults, model: Model,
@@ -632,11 +670,13 @@ export class CodexAgent {
   }
 
   async interruptCurrent() {
+    this.voice?.abort();
     if (this.active) await this.interrupt(this.active);
   }
 
   close() {
     if (this.stopping) return this.stopping;
+    this.voice?.abort();
     this.client.refreshTokens = undefined;
     this.client.off("notification", this.notification);
     this.client.off("approval-denied", this.denied);

@@ -2,6 +2,15 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Element X voice calls
+
+On 19 December 2026 UTC a disposable encrypted owner DM used Tuwunel, MatrixRTC authorization and LiveKit. A Chromium client ran Element Web with the Element Call widget and the same `start_call_dm_voice` intent used for a new voice call in Element X. These tests used synthetic microphone input. No physical phone was tested.
+
+- The release Gateway ran under UID 1000 with the deployment image, AppArmor, seccomp, a read-only root and no capabilities. An independent WebRTC peer sent and received audio across two minutes, membership renewal, mute and unmute. Service shutdown cleared both memberships.
+- The selected Codex Native Login established Realtime v3 audio through an isolated Agent. Test calls in English and Mandarin produced spoken replies. A Mandarin phrase was misheard. Subsequent arithmetic and seasons questions were transcribed and answered correctly. The browser measured inbound audio energy, hangup closed Realtime and redial reused one native main history.
+- A video ring started no session. Removing the invite-only room policy during a live audio call stopped media. Simulated login failure produced an encrypted decline and a safe message in the same DM. The SQLite inbox contained completed call receipts without session descriptions.
+- [Voice tests](server/voice.test.ts) cover admission, stop, crash, busy handling, replay and routing changes. [Codex tests](server/codex-actor.test.ts) cover connection selection, correlation, shutdown, delegation and deadlines. [Gateway tests](gateway/src/calls/) cover ring and membership validation, transport discovery, command identity and bidirectional Opus audio.
+
 ## Paginated history transfer
 
 On 19 December 2026 UTC all 309 Node tests passed with Codex CLI 0.177.3 and the release Gateway. All 20 native Codex tests passed with CLI 0.179.0.

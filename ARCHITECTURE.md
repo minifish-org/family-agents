@@ -105,6 +105,14 @@ Persistent threads use Codex defaults for Multi Agent. Helpers inherit the same 
 
 The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task, instruction and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
 
+### Live audio calls
+
+The [Gateway](gateway/src/calls/mod.rs) recognizes fresh encrypted MatrixRTC audio rings in the existing owner DM. It checks the exact referenced membership, device, intent and discovered LiveKit service. The [Matrix actor](server/matrix-actor.ts) commits a completed ring receipt, keeps the negotiation in memory and asks the Agent for immediate admission. A busy Agent declines. A fresh call holds the ordinary Agent slot and Codex execution lease until hangup or the ten-minute limit. A lifecycle stop, an identity change, a homeserver transition or a lost connection interrupts the call.
+
+Only the selected Codex Native Login can start [Realtime](server/codex-realtime.ts). The worker uses the persistent main thread under the same restricted profile, with the application bridge and image generation disabled. It supplies the clock, Agent preferences and voice guidance directly. Native startup context scanning is disabled. Codex owns any resulting transcript. The Host unloads the voice configuration before another operation and retires that worker if a stop is unconfirmed or native delegation occurred.
+
+Each peer uses audio-only WebRTC. The [media bridge](gateway/src/calls/media.rs) exchanges in-memory mono audio between Realtime and the encrypted microphone tracks of the bound pair. The [Matrix SDK adapter](gateway/src/calls/backend.rs) uses the existing logged-in device, room-state membership with an expiring lifetime and encrypted to-device key exchange. The Gateway checks authoritative membership before joining, before sending keys and state, before bridging and throughout the call. A new participant or replacement caller membership ends the session. Losing sync stops media. Recovery waits for a new ring.
+
 ## Codex processes, authentication and memory
 
 The [Codex actor](server/codex-actor.ts) owns one global model and connection selection. The login App Server uses `codex/home/` with Shell and Memory disabled. Each [Agent process](server/codex-agent.ts) has its own `codex/agents/<id>/home/` and a sibling `host-home/`. The [client](server/codex-client.ts) sets `CODEX_HOME` and `HOME` independently. An Agent reuses its process across main messages, Matrix threads and scheduled checks. Stop closes that process. A fresh operation can reconnect to its own saved conversations.

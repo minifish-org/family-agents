@@ -10,6 +10,7 @@ Give each family member their own assistants, each with a dedicated Matrix accou
 - **Tasks in plain language.** Describe a goal. Your Agent chooses when to check each task and can share work across tasks that are due together. Goals and progress survive restarts.
 - **Optional read-only Gmail.** Each Person connects their own Google OAuth client to one Agent in a verified DM. Search and read mail on demand or ask for a recurring check.
 - **Text, images and voice messages.** Models marked **Voice** accept spoken questions and requests in Matrix. Native image generation depends on the connection, model and account.
+- **Voice calls in Element X.** Call an Agent from its encrypted direct chat using MatrixRTC, LiveKit and Codex Native Login.
 - **Installable control panel:** open the panel in a standalone Chrome app window while conversations stay in Matrix.
 
 > The control panel has **no login or access controls**. Anyone who can reach it can manage all local configuration. Keep it on loopback or a trusted private network; do not expose it to the public Internet.
@@ -54,14 +55,15 @@ To build from source, install:
 | --- | --- |
 | Node.js | 24 or later, with npm |
 | Rust and Cargo | Rust 1.96 or later |
-| Native build tools | C/C++ compiler, `pkg-config`, and OpenSSL development files |
+| Native build tools | C compiler, Clang++ 21.1 or newer, `pkg-config`, OpenSSL and GLib/GIO development files |
 | Other tools | Git and `tar` |
 
 On Debian/Ubuntu, install the native build dependencies with:
 
 ```sh
 sudo apt-get update
-sudo apt-get install build-essential pkg-config libssl-dev git tar
+sudo apt-get install build-essential pkg-config libssl-dev libglib2.0-dev clang-22 git tar
+export PATH="/usr/lib/llvm-22/bin:$PATH"
 ```
 
 Install Node.js and Rust separately at the versions above. The commands below use a Unix shell.
@@ -78,7 +80,7 @@ npm run build
 npm run gateway:build
 ```
 
-Run these commands from the repository root. The first Rust build compiles the Matrix SDK and may take some time.
+Run these commands from the repository root. The first Rust build fetches the pinned MatrixRTC source and LiveKit's matching WebRTC archive. The WebRTC build uses `clang++` on your PATH. If your distribution uses another LLVM package name, check the compiler version with `clang++ --version` first.
 
 Install the Codex distribution on the service host. Make `codex` available on the service account's PATH or set `CODEX_BIN` to its executable. Keep the companion, resources and package metadata from the same distribution together.
 
@@ -138,6 +140,18 @@ Thread history persists on disk and resumes on demand. Stopping the Agent or res
 Open an Agent in the web panel to edit its details or use **Start**, **Stop**, and **Restart**. Leave the password blank while editing to keep the stored password.
 
 **Stop** takes its place in the Agent's queue. An active reply and requests already queued ahead of Stop can finish. Later requests wait for **Start**. Once Stop succeeds, restarting the service preserves the paused state and pending requests. To interrupt a reply immediately, send `cancel` or `取消` in the same conversation.
+
+### Call an Agent in Element X
+
+1. Choose **Codex Native Login** in Settings and use a signed-in account with access to Codex Realtime. Start the Agent. The **Voice** badge for recorded messages is independent of Realtime access.
+2. On a verified Element X device, open the same encrypted one-to-one chat. Tap the phone icon, choose **Voice call** and allow microphone access. If prompted for a provider, choose **Element Call**.
+3. Speak after the Agent joins. Hang up in Element X to finish. **Stop** in the panel also ends a call immediately. Each call can last up to ten minutes.
+
+Calls require an existing MatrixRTC deployment. The configured homeserver must publish its HTTPS LiveKit authorization service in `org.matrix.msc4143.rtc_foci` at `/.well-known/matrix/client`. The Agent needs network access to that service, its LiveKit server and the Codex WebRTC peer. The Agent uses its existing Matrix account and the selected Native Login. No microphone, speaker, LiveKit signing secret or separate OpenAI API key is required on the server.
+
+Only a fresh audio ring from the owner in an eligible DM can start a call. Group calls, video calls and silent joins are ignored. A busy Agent declines a call. Messages and task checks wait for the active call to finish. Use a Matrix message for tasks, Gmail, image generation or changing instructions.
+
+MatrixRTC encrypts audio between the caller and the Agent. The Agent decrypts the caller's microphone in memory and sends audio to OpenAI over a separate WebRTC connection. Family Agents does not record the call. Codex can retain a transcript in the Agent's private main conversation history. A dropped call must be dialed again.
 
 ### How the Agent works
 
@@ -320,6 +334,8 @@ After an interrupted model execution, send a fresh message to continue. The appl
 | Agent temporarily stops during a Matrix outage | It reconnects automatically with a capped delay and resumes queued messages after a successful sync. Authentication or local storage errors still require attention; connection recovery does not clear unrelated model errors. |
 | Agent does not reply | Check that it is Running, the sender matches its owner's full Matrix ID, and the room is encrypted, invite-only, and a direct conversation containing only those two accounts, with no third-party invitations. |
 | Images fail | Select a model with image input support. Send images as Matrix photos. Native generation and editing also require a supported connection and model. |
+| A voice call keeps ringing | Verify the calling device in Element X, check the owner DM and select Codex Native Login. Start a new **Voice call** after the previous call has ended. If the server could not send a leave event, the Agent's expiring membership can take up to 90 seconds to disappear. |
+| A call connects without sound | Check the phone's microphone permission and mute state. Verify the LiveKit authorization service, SFU and WebRTC media routes are reachable from the Gateway. |
 | Voice messages fail | Check for **Voice** in the model list. Use an encrypted Matrix audio message up to 8 MiB in Ogg, WebM, M4A, MP3 or WAV format. If no model lists voice support, send text. |
 | A task is late or silent | Start the Agent and check its model access, Matrix connection and original owner-only room. Ask what it is working on and when it plans to check again. |
 | A web task is rejected or paused | Select Codex Native Login with working live search. Ask to list tasks, then ask to resume the existing task after restoring access. |

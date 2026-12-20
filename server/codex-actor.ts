@@ -11,7 +11,7 @@ import { ChatGptAuth } from "./chatgpt-auth.js";
 import { RuntimeToolServer } from "./runtime-tool-server.js";
 import { CodexAuthState, type NativeAuthCheckpoint } from "./codex-auth-state.js";
 import type { CodexAuthMethod, CodexAccount } from "./codex-store.js";
-import type { AgentRuntime, MediaInput, RuntimeAgent, RuntimeDefaults, RuntimeModel, RuntimeReply } from "./runtime.js";
+import type { AgentRuntime, MediaInput, RuntimeAgent, RuntimeCall, RuntimeDefaults, RuntimeModel, RuntimeReply } from "./runtime.js";
 import type { ThreadReadResponse } from "./generated/codex/v2/ThreadReadResponse.js";
 import type { Model } from "./generated/codex/v2/Model.js";
 import type { ModelListResponse } from "./generated/codex/v2/ModelListResponse.js";
@@ -148,7 +148,9 @@ export class CodexActor implements AgentRuntime {
   }
 
   /** Admission is deliberately not acquired: tools call this inside an existing turn. */
-  nativeWebSearchAvailable() {
+  nativeWebSearchAvailable() { return this.nativeLoginAvailable(); }
+
+  nativeLoginAvailable() {
     this.ensureAuthState();
     return this.authState.selected === "codex" && this.store.codex.configured("codex");
   }
@@ -683,6 +685,19 @@ export class CodexActor implements AgentRuntime {
   run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, media: MediaInput[] = []): Promise<RuntimeReply> {
     return this.withAgent(agent, defaults, (worker, dir, model, check) =>
       worker.run(agent, dir, defaults, model, text, media, check));
+  }
+
+  async call(agent: RuntimeAgent, defaults: RuntimeDefaults, call: RuntimeCall) {
+    const requireNative = () => {
+      call.signal.throwIfAborted();
+      if (!this.nativeLoginAvailable() || agent.taskSource || agent.tools || agent.conversationId)
+        throw new AppError(400, "Voice calls require Codex Native Login in the main conversation.");
+    };
+    requireNative();
+    return this.withAgent(agent, defaults, async (worker, dir, _model, check) => {
+      requireNative();
+      await worker.call(agent, dir, defaults, call, () => { check(); requireNative(); });
+    });
   }
 
   stopAgent(id: string): Promise<void> {

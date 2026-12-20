@@ -305,7 +305,7 @@ export class Store {
     });
   }
 
-  enqueue(id: string, event: string, room: string, payload: unknown, state: "queued" | "rejected" = "queued") {
+  enqueue(id: string, event: string, room: string, payload: unknown, state: "queued" | "rejected" | "done" = "queued") {
     return this.transaction(() => {
       const result = this.db.prepare("INSERT OR IGNORE INTO inbox VALUES(?,?,?,?,?,?)")
         .run(id, event, room, JSON.stringify(payload), state, this.now());

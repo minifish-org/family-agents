@@ -26,6 +26,7 @@ class ScheduledRuntime implements AgentRuntime {
     if (this.onRun) return this.onRun(agent, text);
     return agent.taskSource ? taskReply(text, { status: "done", message: "Verified news https://example.org/source" }) : { text: "Ready" };
   }
+  async call() {}
   async stopAgent() {}
   async deactivate() {}
   async close() {}

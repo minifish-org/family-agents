@@ -49,6 +49,14 @@ export interface RuntimeModel {
   input_modalities: readonly string[];
   available: boolean;
 }
+/** One live, audio-only WebRTC negotiation. Never persist either description. */
+export interface RuntimeCall {
+  id: string;
+  name: string;
+  offer: string;
+  signal: AbortSignal;
+  answer(sdp: string): Promise<void>;
+}
 export interface AgentRuntime {
   initialize(): Promise<void>;
   validate(defaults: RuntimeDefaults): Promise<void>;
@@ -59,6 +67,7 @@ export interface AgentRuntime {
   }>;
   initializeAgent(agent: RuntimeAgent, defaults: RuntimeDefaults): Promise<void>;
   run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, media?: MediaInput[]): Promise<RuntimeReply>;
+  call(agent: RuntimeAgent, defaults: RuntimeDefaults, call: RuntimeCall): Promise<void>;
   stopAgent(id: string): Promise<void>;
   /** Release active sessions/processes while preserving credentials and conversation data. */
   deactivate(): Promise<void>;

@@ -123,6 +123,7 @@ export class FamilyAgents {
 
   private async stop() {
     this.closing = true;
+    this.matrix.endCalls();
     clearInterval(this.timer);
     this.gmail.close();
     this.live.forEach((actor) => { void actor.receive({ type: "shutdown" }); });
@@ -159,6 +160,7 @@ export class FamilyAgents {
       return saved;
     }
     this.transitioning = true;
+    this.matrix.endCalls();
     let settled = false;
     try {
       const drained = this.store.host.drain();

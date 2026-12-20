@@ -5,20 +5,28 @@ import timers from "node:timers/promises";
 import { cancelRequest, threadReply, unsupportedFile, type Route } from "./conversation.js";
 import { gmailProof } from "./gmail.js";
 import type { FamilyAgents } from "./family.js";
+import { notice } from "./reply.js";
 import { RoutingDenied, type Gateway } from "./gateway.js";
 import type { Agent, Transport } from "./store.js";
 import type { ScheduledDelivery } from "./task-actor.js";
 import { AppError, image, required, unsupportedAudio, validateMessageMedia } from "./validation.js";
 
 type Status = { event: "status"; agent_id: string; status: string; error?: string };
-type Message = {
-  event?: "message"; agent_id: string; sender: string; room_id: string; event_id: string;
-  body: string; is_direct: boolean; members: string[]; thread_root_id?: string; thread_root_body?: string;
+type Incoming = {
+  agent_id: string; sender: string; room_id: string; event_id: string;
+  is_direct: boolean; members: string[]; thread_root_id?: string;
+};
+type Ring = Incoming & { event: "call"; call_id: string; timestamp: number; offer: string };
+type Hangup = { event: "call_ended"; agent_id: string; call_id: string; room_id: string; event_id: string; failed: boolean };
+type Live = { id: string; room: string; event: string; controller: AbortController; failure?: boolean };
+type Message = Incoming & {
+  event?: "message"; body: string; thread_root_body?: string;
   rejected?: string; media?: unknown; document?: unknown;
 };
 
 /** One gateway, independent delivery and connection state for each Matrix account. */
 export class MatrixActor {
+  private readonly calls = new Map<string, Live>();
   private readonly transport = new Map<string, Transport>();
   private readonly deliveryErrors = new Map<string, string>();
   private readonly connecting = new Map<string, Promise<boolean>>();
@@ -30,14 +38,25 @@ export class MatrixActor {
 
   constructor(private gateway: Gateway, private family: FamilyAgents) {
     this.store.observeMatrix(this.transport, this.deliveryErrors);
-    gateway.on("event", (event: Status | Message) => {
+    gateway.on("event", (event: Status | Message | Ring | Hangup) => {
       if (family.closing || !event.agent_id) return;
       if (event.event === "status") this.status(event);
+      else if (event.event === "call_ended") {
+        const live = this.calls.get(event.agent_id);
+        if (live && live.id === event.call_id && live.room === event.room_id && live.event === event.event_id) {
+          live.failure = event.failed;
+          live.controller.abort();
+        }
+      }
+      else if (event.event === "call") void this.store.host.track(this.ring(event)).catch(() => {
+        this.reportFailure(event.agent_id, new Error("Could not handle the incoming voice call."));
+      });
       else if (event.event === "message") void this.receive(event).catch((error) => {
         this.reportFailure(event.agent_id, error);
       });
     });
     gateway.on("crash", () => {
+      this.endCalls();
       for (const [id, account] of this.transport) if (account.state === "running")
         this.transport.set(id, { state: "reconnecting", error: "Matrix Gateway disconnected. Reconnecting." });
       if (this.retry && !family.closing && !this.recovering)
@@ -86,7 +105,12 @@ export class MatrixActor {
     }
   }
 
+  endCalls() {
+    for (const call of this.calls.values()) call.controller.abort();
+  }
+
   async close() {
+    this.endCalls();
     this.shutdown.abort();
     clearInterval(this.retry);
     await this.recovering;
@@ -126,6 +150,7 @@ export class MatrixActor {
   }
 
   async disconnect(id: string) {
+    this.calls.get(id)?.controller.abort();
     this.disconnecting.add(id);
     try {
       await Promise.allSettled([this.connecting.get(id), this.sending.get(id)]);
@@ -152,6 +177,7 @@ export class MatrixActor {
     if (this.disconnecting.has(id) || event.status === "starting") return;
     if (!this.store.db.prepare("SELECT 1 FROM agents WHERE id=? AND desired=1").get(id)) return;
     const state = event.status.toLowerCase();
+    if (state !== "running") this.calls.get(id)?.controller.abort();
     const previous = this.transport.get(id);
     if (previous?.state === "error") return;
     const error = event.error ? this.family.error(event.error) : null;
@@ -164,9 +190,8 @@ export class MatrixActor {
     return this.store.host.track(this.admit(event));
   }
 
-  private async admit(e: Message) {
-    const { family, store } = this;
-    if (family.closing) return;
+  private owner(e: Incoming) {
+    const { store } = this;
     const a = store.agent(e.agent_id), route = store.scope(a.id, e.room_id);
     if (!a.desired || e.sender !== route.owner_matrix_id || e.sender === a.matrix_id || e.is_direct !== true ||
         !Array.isArray(e.members) || e.members.length !== 2 || !e.members.includes(e.sender) || !e.members.includes(a.matrix_id) ||
@@ -174,6 +199,80 @@ export class MatrixActor {
         (e.thread_root_id !== undefined && (typeof e.thread_root_id !== "string" ||
           !e.thread_root_id.startsWith("$") || e.thread_root_id === e.event_id))) return;
 
+    return { a, route };
+  }
+
+  private async ring(e: Ring) {
+    const { store, family } = this;
+    const id = e.agent_id;
+    if (typeof e.call_id !== "string" || !e.call_id || typeof e.room_id !== "string") return;
+    const active = this.calls.get(id);
+    if (active?.id === e.call_id) return;
+    const args = { agent_id: id, room_id: e.room_id, call_id: e.call_id };
+    const end = (decline = false) => this.gateway.request("call_end", { ...args, decline }, 5000).catch(() => {});
+    const owner = this.owner(e);
+    const age = store.now() - e.timestamp;
+    if (!owner || family.paused || !this.connected(id) || active || e.thread_root_id !== undefined ||
+        !Number.isSafeInteger(e.timestamp) || age < -30_000 || age >= 90_000 ||
+        !e.event_id.startsWith("$") || typeof e.offer !== "string" || !e.offer || Buffer.byteLength(e.offer) > 65536 ||
+        !store.enqueue(id, e.event_id, e.room_id, { call: true }, "done")) {
+      await end();
+      return;
+    }
+    const { a, route } = owner;
+    const controller = new AbortController();
+    const live: Live = { id: e.call_id, room: e.room_id, event: e.event_id, controller };
+    this.calls.set(id, live);
+    let ending: Promise<unknown> | undefined;
+    const hangup = () => { if (live.failure === undefined) ending ??= end(); };
+    controller.signal.addEventListener("abort", hangup, { once: true });
+    const check = () => {
+      controller.signal.throwIfAborted();
+      if (family.paused || this.calls.get(id) !== live || !this.connected(id) || !store.current(route))
+        throw new Error("The voice call has ended.");
+      store.checkVersion(id, a.version);
+    };
+    let error: string | undefined;
+    try {
+      const accepted = await family.send(id, {
+        type: "call", route, event: e.event_id, controller,
+        call: {
+          id: e.call_id, name: a.display_name, offer: e.offer, signal: controller.signal,
+          answer: async (sdp) => {
+            check();
+            await this.validate(route);
+            check();
+            await this.gateway.request("call_answer", { ...args, sdp }, 5000);
+            check();
+          },
+        },
+      });
+      if (accepted === false) error = "I'm busy with another request. Please call again in a moment.";
+    } catch (cause) {
+      if (cause instanceof AppError && cause.status === 408) error = "The voice call reached its ten-minute limit.";
+      else error = family.codex.nativeLoginAvailable()
+        ? "I couldn't connect to Codex Realtime voice. Please check Native Login and try a new call."
+        : "Voice calls require Codex Native Login. Select it and sign in under Settings.";
+    } finally {
+      this.calls.delete(id);
+      controller.signal.removeEventListener("abort", hangup);
+      if (live.failure === undefined) ending ??= end(!!error && !controller.signal.aborted);
+      await ending;
+    }
+    if (live.failure) error = "The voice connection failed. Check MatrixRTC and LiveKit, then call again.";
+    else if (controller.signal.aborted) return;
+    if (error && !family.paused && store.current(route) && this.connected(id)) {
+      notice(store, id, e.room_id, e.event_id + ":voice", error);
+      await this.flush(id);
+    }
+  }
+
+  private async admit(e: Message) {
+    const { family, store } = this;
+    if (family.closing) return;
+    const owner = this.owner(e);
+    if (!owner) return;
+    const { a, route } = owner;
     let rejection: string | undefined;
     try {
       if (e.rejected === "m.audio") throw new AppError(400, unsupportedAudio);

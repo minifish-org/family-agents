@@ -1,4 +1,5 @@
 #![recursion_limit = "512"]
+mod calls;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use matrix_sdk::{
@@ -108,6 +109,7 @@ struct Account {
     config: Option<Start>,
     client: Option<Client>,
     task: Option<JoinHandle<()>>,
+    calls: calls::Calls,
     pending: Arc<Mutex<BTreeMap<String, Value>>>,
 }
 
@@ -117,6 +119,7 @@ impl Account {
             config: None,
             client: None,
             task: None,
+            calls: calls::Calls::default(),
             pending: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -125,6 +128,7 @@ impl Account {
             task.abort();
             let _ = task.await;
         }
+        self.calls.stop().await;
         self.client = None;
     }
 }
@@ -977,6 +981,8 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
             }
         }
     });
+    account.calls = calls::Calls::listen(&client, config.clone(), out.clone());
+    let task_calls = account.calls.clone();
     let task_client = client.clone();
     let task_config = config.clone();
     let task_out = out.clone();
@@ -1037,6 +1043,7 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
                     emit_status(&task_out, &task_config, "running", None);
                 }
                 Err(error) => {
+                    task_calls.stop().await;
                     let text = diagnostic(&error);
                     let Some(delay) = sync_retry_delay(&text, &mut sync_failures)
                         .filter(|_| !error.is::<std::io::Error>())
@@ -1054,6 +1061,7 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
                 }
             }
         }
+        task_calls.stop().await;
     });
     let device = client.device_id().map(|device| device.to_string());
     account.client = Some(client);
@@ -1226,6 +1234,7 @@ async fn command_inner(request: &Value, accounts: &Accounts, out: &Output) -> Re
         "status" => Ok(
             json!({"status":if account.task.as_ref().is_some_and(|task| !task.is_finished()) { "running" } else if account.client.is_some() { "error" } else { "stopped" },"device_id":account.client.as_ref().and_then(Client::device_id).map(ToString::to_string)}),
         ),
+        "call_answer" | "call_end" => account.calls.command(request).await,
         "ack_event" => {
             account.client.as_ref().context("Agent is stopped")?;
             let config = account
@@ -1341,6 +1350,7 @@ async fn command_inner(request: &Value, accounts: &Accounts, out: &Output) -> Re
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // SDK traces can include remote response bodies. Use the bounded IPC diagnostics instead.
     let (out, mut receiver) = mpsc::channel::<Value>(128);
     let writer = tokio::spawn(async move {
@@ -2078,6 +2088,8 @@ mod tests {
             "set_typing",
             "send_message",
             "send_file",
+            "call_answer",
+            "call_end",
             "stop",
         ] {
             let result = command(

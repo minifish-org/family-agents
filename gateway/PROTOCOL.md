@@ -19,6 +19,8 @@ Managed requests report errors on their correlated responses. A verified room po
 - `validate_room`: `room_id`; returns `{is_direct,members,encrypted}`. Rejects if room is not an encrypted owner/agent-only DM.
 - `status`: returns account status and device identity. Without `agent_id`, returns `{ready:true,agents:[...]}`.
 - `ack_event`: `event_id`; acknowledges durable Node inbox storage. Unacknowledged messages replay on startup, in durable gateway arrival order.
+- `call_answer` accepts `room_id`, `call_id` and a single WebRTC `sdp` answer for this live connection.
+- `call_end` accepts `room_id` and `call_id`. With `decline:true` before answering, the Gateway sends an encrypted MatrixRTC decline for the original ring after revalidating the room.
 - `shutdown`: stops all clients and exits after acknowledging.
 
 `send_message`, `send_media`, and `send_file` accept `thread_root_id` and `reply_to_event_id` together. The caller uses the verified incoming thread root and owner message ID captured in the same room. The gateway requires distinct Matrix event IDs and sends an `m.thread` relation with an explicit reply target in the validated encrypted room. Outbound retries reuse the same relation and transaction ID.
@@ -34,6 +36,14 @@ For `m.file`, the Gateway emits `rejected: "m.file"` with an empty `body` and th
 Only owner messages in encrypted, currently joined one-to-one rooms recorded in Matrix `m.direct` are emitted. Invite handling requires the owner to invite the agent to a private room containing only these two identities. The gateway marks validated invitations as direct. Membership and direct state are rechecked before inbound delivery and every outbound request. Application-level event deduplication, durable inbox/outbox and per-agent serialization remain Node responsibilities.
 
 The SDK SQLite state, authentication session, pending event spool and committed sync cursor all live under the supplied private `store_path`. Session/spool/cursor files use atomic writes and mode 0600; the directory is mode 0700. The gateway commits its own sync cursor after event handlers finish durably spooling, and explicitly restores that cursor rather than trusting a cursor advanced inside the SDK before IPC delivery. Local SQLite corruption has one automatic reset attempt; original files are archived and a persistent marker prevents restart loops. A homeserver or Matrix account identity change requires the backend to archive the old store and supply a fresh directory.
+
+## Live voice calls
+
+A decrypted owner ring referencing a matching, unexpired MatrixRTC audio membership can produce one unsolicited `call` event. It carries `v`, `connection_id`, `agent_id`, `room_id`, the ring's `event_id`, `timestamp`, `sender`, `is_direct:true`, `members`, a fresh Gateway `call_id` and an SDP `offer`. Only the active room, call and connection can accept commands. Each description is limited to 64 KiB. Neither may be logged or saved.
+
+`call_ended` carries the same connection, Agent, room, event and call identifiers plus a boolean `failed`. The Host stops the matching native session. Both ends cancel on connection loss. Live events bypass spooling and `ack_event`. The Host records only a completed deduplication receipt. A restart cannot resume or replay a call.
+
+Audio stays in the Gateway between the MatrixRTC and Realtime WebRTC connections. The Gateway binds its LiveKit authorization request to the configured homeserver's HTTPS discovery document and exchanges media keys with the verified originating device over Olm. No audio, OpenID tokens, LiveKit tokens or media keys cross this IPC.
 
 ## Disposable live probe
 

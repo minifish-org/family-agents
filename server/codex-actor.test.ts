@@ -188,8 +188,8 @@ async function waitFor(condition: () => boolean) {
   assert.fail("Expected protocol request did not arrive.");
 }
 
-async function nativeAgents(t: test.TestContext) {
-  const f = fixture();
+async function nativeAgents(t: test.TestContext, options: Parameters<typeof fixture>[0] = {}) {
+  const f = fixture(options);
   t.after(() => f.close());
   writeFileSync(join(f.client.homeDir, "auth.json"), JSON.stringify({
     auth_mode: "chatgpt", tokens: { access_token: f.client.token, refresh_token: "owner-only-refresh" },
@@ -1682,4 +1682,151 @@ test("inactive credential snapshots remain redacted and cannot be exchanged betw
     assert.throws(() => f.store.codex.credential("codex"), /Cannot decrypt/);
     assert.equal(f.runtime.sanitizeError("fixture-original-key"), "[redacted]");
   } finally { await f.close(); }
+});
+
+test("a Native Login call uses the main thread, accepts one matching SDP answer and releases the slot on close", async (t) => {
+  const { client, runtime, store, a, b } = await nativeAgents(t);
+  client.onTurn = (params, id) => client.complete(params.threadId, id, "ok");
+  await runtime.run({ id: "a" }, defaults, "hello");
+  const threadId = store.codex.thread({ id: "a" })!.threadId;
+  const controller = new AbortController(), answers: string[] = [];
+  const call = runtime.call({ id: "a", instructions: "Use short sentences." }, defaults, {
+    id: "live-1", offer: "private-offer", name: "Test Assistant", signal: controller.signal,
+    answer: async (sdp) => { answers.push(sdp); },
+  });
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/start"));
+  const request = client.calls.find((c) => c.method === "thread/realtime/start")!.params;
+  assert.equal(request.threadId, threadId);
+  assert.equal(request.outputModality, "audio");
+  assert.equal(request.version, "v3");
+  assert.equal(request.includeStartupContext, false);
+  assert.deepEqual(request.transport, { type: "webrtc", sdp: "private-offer" });
+  assert.match(request.prompt, /Test Assistant/);
+  assert.match(request.prompt, /Use short sentences/);
+  const resume = client.calls.findLast((c) => c.method === "thread/resume")!.params;
+  assert.equal(resume.config.mcp_servers.family_app.enabled, false);
+  assert.equal(resume.config.features.image_generation, false);
+  assert.equal(resume.permissions, "family_agent");
+  assert.deepEqual(resume.runtimeWorkspaceRoots, []);
+  a.emit("notification", "thread/realtime/started", { threadId, version: "v3", realtimeSessionId: "live-1" });
+  a.emit("notification", "thread/realtime/sdp", { threadId: "another", sdp: "unrelated" });
+  b.emit("notification", "thread/realtime/sdp", { threadId, sdp: "wrong worker" });
+  a.emit("notification", "thread/realtime/sdp", { threadId, sdp: "answer" });
+  a.emit("notification", "thread/realtime/sdp", { threadId, sdp: "duplicate" });
+  await waitFor(() => answers.length === 1);
+  assert.deepEqual(answers, ["answer"]);
+  const message = runtime.run({ id: "a" }, defaults, "afterwards");
+  await delay(5);
+  assert.equal(client.turnCounter, 1);
+  controller.abort();
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/stop"));
+  a.emit("notification", "thread/realtime/closed", { threadId, reason: null });
+  await call;
+  assert.equal((await message).text, "ok");
+  assert.equal(client.turnCounter, 2);
+  assert.equal(store.codex.thread({ id: "a" })?.threadId, threadId);
+  assert.equal(a.closed, false);
+  assert.equal(b.closed, false);
+});
+
+test("voice errors stay private and never retry, even when SDP events arrive late", async (t) => {
+  const { client, runtime, a } = await nativeAgents(t);
+  const controller = new AbortController();
+  let answers = 0;
+  const result = runtime.call({ id: "a" }, defaults, {
+    id: "failing-call", offer: "secret-offer", name: "Assistant", signal: controller.signal,
+    answer: async () => { answers++; },
+  });
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/start"));
+  const { threadId } = client.calls.find((c) => c.method === "thread/realtime/start")!.params;
+  a.emit("notification", "thread/realtime/started", { threadId, realtimeSessionId: "failing-call", version: "v3" });
+  a.emit("notification", "thread/realtime/error", { threadId, message: "secret-provider-body" });
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/stop"));
+  a.emit("notification", "thread/realtime/sdp", { threadId, sdp: "stale answer" });
+  a.emit("notification", "thread/realtime/closed", { threadId, reason: "secret" });
+  await assert.rejects(result, (e: Error) => e.message.includes("Realtime") && !e.message.includes("secret"));
+  assert.equal(answers, 0);
+  assert.equal(client.calls.filter((c) => c.method === "thread/realtime/start").length, 1);
+  assert.equal(client.turnCounter, 0);
+});
+
+test("voice refuses SIWC, API keys, tools and thread roots before negotiating", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  const call = { id: "call", offer: "offer", name: "Test", signal: new AbortController().signal, answer: async () => {} };
+  await assert.rejects(f.runtime.call({ id: "a" }, defaults, call), /Native Login/);
+  await f.runtime.selectAuthMethod({ method: "apiKey", version: (await f.runtime.account()).version });
+  await assert.rejects(f.runtime.call({ id: "a" }, defaults, call), /Native Login/);
+  const { runtime, client } = await nativeAgents(t);
+  await assert.rejects(runtime.call({ id: "a", conversationId: "x" }, defaults, call), /main conversation/);
+  await assert.rejects(runtime.call({ id: "a", tools: { definitions: [], execute: async () => ({ text: "" }) } }, defaults, call), /main conversation/);
+  assert.ok(![...f.client.calls, ...client.calls].some((c) => c.method === "thread/realtime/start"));
+});
+
+test("a disconnected voice worker receives no stop RPC and only its own call is retired", async (t) => {
+  const { client, runtime, a, b } = await nativeAgents(t);
+  const call = runtime.call({ id: "a" }, defaults, {
+    id: "lost", name: "Test", signal: new AbortController().signal, offer: "offer",
+    answer: async () => assert.fail("Unexpected answer"),
+  });
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/start"));
+  a.emit("disconnect");
+  await assert.rejects(call, /Realtime/);
+  assert.equal(client.calls.some((c) => c.method === "thread/realtime/stop"), false);
+  assert.ok(a.closed);
+  assert.ok(!b.closed);
+});
+
+test("hangup before SDP retires a worker that cannot confirm shutdown", async (t) => {
+  const { client, runtime, a, b, store } = await nativeAgents(t, { interruptTimeoutMs: 10 });
+  const controller = new AbortController();
+  const call = runtime.call({ id: "a" }, defaults, {
+    id: "early", name: "Test", signal: controller.signal, offer: "offer",
+    answer: async () => assert.fail("Unexpected answer"),
+  });
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/start"));
+  controller.abort();
+  await call;
+  assert.equal(client.calls.filter((c) => c.method === "thread/realtime/stop").length, 1);
+  assert.equal(store.codex.thread({ id: "a" })?.submitted, false);
+  assert.ok(a.closed);
+  assert.ok(!b.closed);
+});
+
+test("a first-call native handoff preserves its mapping and retires its helpers at hangup", async (t) => {
+  const { client, runtime, a, b, store } = await nativeAgents(t);
+  const controller = new AbortController();
+  let connected = false;
+  const call = runtime.call({ id: "a" }, defaults, {
+    id: "first", name: "Test", signal: controller.signal, offer: "offer",
+    answer: async () => { connected = true; },
+  });
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/start"));
+  const { threadId } = client.calls.find((c) => c.method === "thread/realtime/start")!.params;
+  a.emit("notification", "thread/realtime/started", { threadId, realtimeSessionId: "first", version: "v3" });
+  a.emit("notification", "thread/realtime/sdp", { threadId, sdp: "answer" });
+  await waitFor(() => connected);
+  a.emit("notification", "turn/started", { threadId, turn: { id: "delegation" } });
+  assert.equal(store.codex.thread({ id: "a" })?.submitted, true);
+  controller.abort();
+  await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/stop"));
+  a.emit("notification", "thread/realtime/closed", { threadId, reason: null });
+  await call;
+  assert.ok(a.closed);
+  assert.ok(!b.closed);
+  assert.equal(store.codex.thread({ id: "a" })?.threadId, threadId);
+  assert.equal(client.calls.some((c) => c.method === "turn/start"), false);
+});
+
+test("a voice deadline stops the native session and releases the Agent slot", async (t) => {
+  const { runtime, client, a } = await nativeAgents(t, { turnTimeoutMs: 20, interruptTimeoutMs: 10 });
+  const call = runtime.call({ id: "a" }, defaults, {
+    id: "deadline", name: "Test", signal: new AbortController().signal, offer: "offer",
+    answer: async () => assert.fail("Unexpected answer"),
+  });
+  await assert.rejects(call, /ten-minute limit/);
+  assert.equal(client.calls.filter((c) => c.method === "thread/realtime/stop").length, 1);
+  assert.ok(a.closed);
+  client.onTurn = (params, id) => client.complete(params.threadId, id, "available");
+  assert.equal((await runtime.run({ id: "a" }, defaults, "afterwards")).text, "available");
 });

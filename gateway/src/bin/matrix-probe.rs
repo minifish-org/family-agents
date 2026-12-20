@@ -183,6 +183,7 @@ async fn command(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let path = std::env::args()
         .nth(1)
         .context("Usage: matrix-probe PRIVATE_CONFIG_FILE")?;

@@ -2,6 +2,30 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Agent wake timing and native memory
+
+On 20 December 2026 UTC, 329 Node tests and 36 Rust tests passed with the release Gateway and Codex CLI 0.177.3. TypeScript checks and the production build passed. A disposable installation returned `ready` on two starts. SQLite quick checks and foreign key checks passed both times.
+
+[Schedule tests](server/schedules.test.ts) checked the 61-minute minimum, exact boundaries, millisecond rounding, midnight, daylight saving time and a 45-minute UTC offset. An 08:01 completion moved the same Agent’s 08:10 check to 09:10 and left another Agent’s 08:10 check untouched. The immediate review finished just after 08:09 and moved the next ordinary check to 09:20. [Actor tests](server/family-schedules.test.ts) verified separate review turns after downtime, recovery after short and long interruptions, and stable deadlines across repeated restarts.
+
+The [native memory test](server/codex-native-work.test.ts) used synthetic threads idle for 70, 61 and 59 minutes. The first two reached extraction and consolidation. The [native tool test](server/runtime-tools-native.test.ts) checked the saved time returned for a short request, immediate review of one mail task and the later continuation of another. Both used local scripted responses.
+
+## Panel-only Instructions and native memory
+
+On 20 December 2026 UTC, 325 Node tests and 36 Rust tests passed with the release Gateway and Codex CLI 0.177.3. The TypeScript checks and production build passed. [Native tool tests](server/runtime-tools-native.test.ts) checked the tools exposed in a resumed conversation, including voice messages and Gmail access. [Actor tests](server/family-schedules.test.ts) rejected obsolete instruction edits and confirmations. A panel edit or clear reached messages, checks and completion reviews without a Matrix reconnect.
+
+Chromium opened the built panel on loopback with a disposable database and a stopped Agent. It saved multiline instructions at 1280 pixels and cleared them at 375 pixels. The form fit both widths and the cleared value and version persisted after reopening the database.
+
+[Native memory tests](server/codex-native-work.test.ts) used a real Codex process, synthetic histories and scripted local model responses. A direct note was searchable across threads without changing panel Instructions. For a separate startup probe, the idle times of four synthetic threads were set to 425, 370, 335 and 10 minutes. Only the first two reached extraction and both summaries reached one consolidation pass. These tests verify selection, isolation and data flow. They do not measure how well a live model learns or applies preferences.
+
+## Task completion review
+
+On 20 December 2026 UTC the Linux Codex 0.177.3 binary used a local scripted Responses endpoint. The owner turn supplied completion criteria through `task_create`. Two aligned mail tasks shared a lookup. Only the task proposing completion entered the next turn, with the same native thread ID, a new turn ID and the same two read-only tools. Only the revised final message reached the simulated Matrix thread. The other task kept its chosen deadline.
+
+SQLite and actor tests cover the version 10 upgrade, restart between proposal and review, rejected proposals, fresh reviews after corrections, silent approval, questions, blockers, invalid replies, cancellation, grant changes, transaction rollback and interrupted review. The tests exercise the protocol and persistence. They do not evaluate a live model's judgment.
+
+TypeScript checks, the production build, 330 Node tests and 36 Rust tests passed. A disposable data directory started with the release Gateway and returned `ready` from `/api/health`. SQLite reported version 11, a successful quick check and no foreign key violations.
+
 ## Element X voice calls
 
 On 19 December 2026 UTC a disposable encrypted owner DM used Tuwunel, MatrixRTC authorization and LiveKit. A Chromium client ran Element Web with the Element Call widget and the same `start_call_dm_voice` intent used for a new voice call in Element X. These tests used synthetic microphone input. No physical phone was tested.

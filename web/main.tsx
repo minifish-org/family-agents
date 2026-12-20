@@ -236,7 +236,7 @@ function AgentEditor({
     setDraft((edit) => edit?.value === current.instructions ? undefined : edit);
     setConflict(false);
   }
-  // A Matrix preference can change while the editor is open. Keep local edits separate.
+  // Another panel can save instructions while this draft is open.
   useEffect(() => {
     if (!busy && agent && initialAgent && initialAgent.version > agent.version &&
         initialAgent.instructions !== agent.instructions && initialAgent.matrix_id === agent.matrix_id &&
@@ -477,7 +477,7 @@ function AgentEditor({
             placeholder="You are a helpful assistant…"
           />
         </label>
-        <p className="hint">Applies to all conversations and task checks from the next turn. This Agent also has its own Codex memory across conversations. Keep private details out of this shared panel.</p>
+        <p className="hint">Only this panel can change Instructions. Changes apply from the next message or task check. Codex manages this Agent’s memory separately. Keep private details out of this shared panel.</p>
         {review && (
           <Alert>
             Instructions changed while you were editing. Your draft is above.

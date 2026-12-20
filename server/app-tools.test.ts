@@ -46,24 +46,30 @@ test("only task tools are available by default and reject extra fields", () => {
   }
 });
 
-test("Codex can delegate work now without asking the owner for a schedule", async () => {
+test("Codex can delegate work without asking the owner for a schedule", async () => {
   const f = fixture();
   try {
     const tools = f.make();
     const schema = familyToolDefinitions[0].inputSchema;
-    assert.deepEqual(schema.required, ["text"]);
+    assert.deepEqual(schema.required, ["text", "completion_criteria"]);
+    assert.match(familyToolInstructions, /Derive completion_criteria/);
+    for (const completion_criteria of [undefined, null, "  ", "x".repeat(1025)]) {
+      await assert.rejects(tools.execute("task_create", { text: "Review the plan", completion_criteria }, f.context()), /Completion criteria/);
+    }
+    assert.deepEqual(f.schedules.due(), []);
     assert.match(familyToolInstructions, /Choose when to check each task/);
     for (const [key, value] of Object.entries({ action: "message", schedule: "daily", interval_minutes: 10, time: "10:30", gmail_query: "in:inbox", gmail_empty_delay_seconds: 60 })) {
       assert.ok(!Object.hasOwn(schema.properties as object, key));
       await assert.rejects(tools.execute("task_create", { text: "Do not save", [key]: value }, f.context()), /unsupported/);
     }
     await assert.rejects(tools.execute("task_create", { text: "Do not save", source: "gmail" }, f.context()), /web or owner/);
-    const task = decode(await tools.execute("task_create", { text: "Review the plan" }, f.context()));
-    assert.equal(Date.parse(task.agent_wake), f.now.value);
+    const task = decode(await tools.execute("task_create", { text: "Review the plan", completion_criteria: "All plan items have been checked." }, f.context()));
+    assert.equal(task.completion_criteria, "All plan items have been checked.");
+    assert.equal(Date.parse(task.agent_wake), f.now.value + 70 * 60_000);
     assert.equal(task.source, "owner");
     assert.equal(Object.hasOwn(task, "action"), false);
     assert.equal(Object.hasOwn(task, "schedule"), false);
-    assert.equal(f.schedules.due().length, 1);
+    assert.deepEqual(f.schedules.due(), []);
   } finally { f.close(); }
 });
 
@@ -76,7 +82,7 @@ test("Codex can set a wake beyond one year at creation, on edit and after a turn
     }
     const tools = f.make();
     const delay = 366 * 86400;
-    const task = decode(await tools.execute("task_create", { text: "Review the next renewal", delay_seconds: delay }, f.context()));
+    const task = decode(await tools.execute("task_create", { text: "Review the next renewal", completion_criteria: "The next renewal date has been confirmed.", delay_seconds: delay }, f.context()));
     assert.equal(Date.parse(task.agent_wake), f.now.value + delay * 1000);
     const at = "2030-11-07T19:00:00Z";
     const updated = decode(await tools.execute("task_update", { id: task.id, version: task.version, at }, f.context("edit")));
@@ -98,14 +104,14 @@ test("a new task can copy a compatible check from task_list without moving earli
   try {
     const tools = f.make();
     f.now.value += 137;
-    const first = decode(await tools.execute("task_create", { text: "Watch receipts", delay_seconds: 600 }, f.context()));
-    const earlier = decode(await tools.execute("task_create", { text: "Review notes", delay_seconds: 60 }, f.context("notes")));
+    const first = decode(await tools.execute("task_create", { text: "Watch receipts", completion_criteria: "Until the owner stops receipt monitoring.", delay_seconds: 7200 }, f.context()));
+    const earlier = decode(await tools.execute("task_create", { text: "Review notes", completion_criteria: "The notes have been reviewed.", delay_seconds: 60 }, f.context("notes")));
     f.now.value += 5103;
     const tasks = decode(await tools.execute("task_list", {}, f.context("list")));
     const match = tasks.find((task: any) => task.id === first.id);
     assert.equal(match.next_check, first.next_check);
     assert.equal(match.agent_wake, earlier.next_check);
-    const second = decode(await tools.execute("task_create", { text: "Watch bookings", at: match.next_check }, f.context("second")));
+    const second = decode(await tools.execute("task_create", { text: "Watch bookings", completion_criteria: "Until the owner stops booking monitoring.", at: match.next_check }, f.context("second")));
     assert.equal(second.next_check, first.next_check);
     assert.equal(second.agent_wake, earlier.next_check);
     await tools.execute("task_cancel", { id: earlier.id, version: earlier.version }, f.context("cancel"));
@@ -120,23 +126,25 @@ test("one owner task API creates, lists, edits and cancels offline and web tasks
   const f = fixture();
   try {
     const tools = f.make();
-    const input = { text: "Review the packing list", delay_seconds: 60, time_zone: "Asia/Singapore" };
+    const input = { text: "Review the packing list", completion_criteria: "All packing list items have been checked.", delay_seconds: 60, time_zone: "Asia/Singapore" };
     const created = decode(await tools.execute("task_create", input, f.context()));
     assert.equal(created.saved, true);
-    assert.equal(created.local_time, "2026-11-06 12:01 Asia/Singapore");
+    assert.equal(created.local_time, "2026-11-06 13:10 Asia/Singapore");
     assert.ok(created.id && !created.room_id && !created.owner_matrix_id);
     f.now.value += 120_000;
     const duplicate = decode(await tools.execute("task_create", input, f.context()));
     assert.deepEqual(duplicate, created);
     await assert.rejects(tools.execute("task_create", { ...input, text: "Different" }, f.context()), /different details/);
     const briefing = decode(await tools.execute("task_create", {
-      source: "web", text: "Singapore weather and current news at 7 each morning", at: "2026-11-07T07:00:00+08:00",
+      source: "web", text: "Singapore weather and current news at 7 each morning", completion_criteria: "Until the owner ends the daily briefing.", at: "2026-11-07T07:00:00+08:00",
     }, f.context("briefing")));
     assert.equal(briefing.source, "web");
     const listed = decode(await tools.execute("task_list", {}, f.context("list")));
     assert.deepEqual(listed.map((item: any) => item.id), [created.id, briefing.id]);
     const ref = { id: created.id, version: created.version };
+    await assert.rejects(tools.execute("task_update", { ...ref, text: "Review the itinerary" }, f.context("goal")), /Completion criteria/);
     const changed = decode(await tools.execute("task_update", { ...ref, at: "2026-11-07T09:00:00+08:00" }, f.context("edit")));
+    assert.equal(changed.completion_criteria, input.completion_criteria);
     assert.equal(changed.id, created.id);
     assert.equal(changed.next_check, "2026-11-07T01:00:00.000Z");
     assert.equal(changed.local_time, "2026-11-07 09:00 Asia/Singapore");
@@ -162,8 +170,9 @@ test("the owner can answer a paused task or confirm completion without providing
   const f = fixture();
   try {
     const tools = f.make();
-    const saved = decode(await tools.execute("task_create", { text: "Help me plan the trip" }, f.context()));
+    const saved = decode(await tools.execute("task_create", { text: "Help me plan the trip", completion_criteria: "The owner confirms the trip plan." }, f.context()));
     const pause = () => {
+      f.now.value = f.schedules.nextWake("a")!;
       const [wake] = f.schedules.due(), claims = f.schedules.claim(wake, f.schedules.pending(wake));
       f.schedules.complete(claims, () => {}, {
         tasks: [{ id: saved.id, status: "ask", message: "Which city?", progress: null, next_check: null }],
@@ -175,7 +184,6 @@ test("the owner can answer a paused task or confirm completion without providing
     }, f.context("reply")));
     assert.match(resumed.progress, /Singapore/);
     assert.equal(resumed.state, "pending");
-    f.now.value++;
     pause();
     const completed = decode(await tools.execute("task_update", {
       id: saved.id, version: resumed.version, complete: true,
@@ -189,7 +197,7 @@ test("the web search gate applies when creating or editing a web task and leaves
   const f = fixture();
   try {
     const tools = f.make({ requireWeb: () => { throw new Error("Native Login required"); } });
-    const input = { text: "Review the notes" };
+    const input = { text: "Review the notes", completion_criteria: "The notes have been checked." };
     await assert.rejects(tools.execute("task_create", { ...input, source: "web" }, f.context()), /Native Login/);
     const task = decode(await tools.execute("task_create", input, f.context("owner")));
     await assert.rejects(tools.execute("task_update", { id: task.id, version: task.version, source: "web" }, f.context("edit")), /Native Login/);
@@ -201,7 +209,7 @@ test("task lookup and mutations cannot cross owner, room, homeserver or Agent bo
   const f = fixture();
   try {
     const { id, version } = decode(await f.make().execute("task_create", {
-      text: "Review private notes", delay_seconds: 60,
+      text: "Review private notes", completion_criteria: "All private notes have been checked.", delay_seconds: 60,
     }, f.context()));
     for (const wrongScope of [foreign, { ...scope, room_id: "!elsewhere:example.org" }, { ...scope, homeserver: "https://other.example.org" },
       { ...scope, owner_matrix_id: "@intruder:example.org" }, { ...scope, agent_matrix_id: "@different-bot:example.org" }]) {
@@ -219,7 +227,7 @@ test("untrusted scheduled content cannot create, edit, complete or cancel tasks"
   const f = fixture();
   try {
     const tools = f.make({ origin: "wake", source_event_id: "scheduled:run-1" });
-    const input = { text: "Keep this task", delay_seconds: 60 };
+    const input = { text: "Keep this task", completion_criteria: "The owner closes the task.", delay_seconds: 60 };
     const { id, version } = decode(await f.make().execute("task_create", input, f.context()));
     for (const [name, args] of [
       ["task_create", input], ["task_update", { id, version, text: "Changed" }],

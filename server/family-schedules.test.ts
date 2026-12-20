@@ -74,15 +74,21 @@ function fixture(existing?: { dir: string; now: { value: number } }) {
   };
   const request = (index: number) => ({ source_event_id: `$owner-${index}`, call_id: `call-${index}` });
   const check = (index = 1, selectedScope = scope) => store.schedules.create(selectedScope,
-    { source: "web", text: `Check the report ${index}`, delay_seconds: 1 }, request(index));
+    { source: "web", text: `Check the report ${index}`, completion_criteria: "The report has been checked.", delay_seconds: 1 }, request(index));
   const briefing = (index = 2) => store.schedules.create(scope,
-    { source: "web", text: "Singapore weather and today's headlines", delay_seconds: 60 }, request(index));
+    { source: "web", text: "Singapore weather and today's headlines", completion_criteria: "Weather and headlines are both covered.", delay_seconds: 60 }, request(index));
   return {
     dir, now, store, runtime, gateway, family, scope, request, check, briefing,
     async close(remove = true) { await family.close(); if (remove) rmSync(dir, { recursive: true, force: true }); },
   };
 }
 
+async function pollReview(f: ReturnType<typeof fixture>, agentId = "a") {
+  const check = f.store.schedules.nextWake(agentId);
+  assert.ok(check !== null && check <= f.now.value + 1, "Verification is due on the next poll.");
+  f.now.value++;
+  await f.family.pollScheduled();
+}
 test("briefings finish typing cleanup before publishing a result or failure", async () => {
   for (const fail of [false, true]) {
     const f = fixture();
@@ -97,7 +103,7 @@ test("briefings finish typing cleanup before publishing a result or failure", as
     };
     if (fail) f.runtime.onRun = async () => { throw new Error("The briefing provider failed."); };
     const schedule = f.briefing();
-    f.now.value += 60_000;
+    f.now.value = schedule.next_run;
     const polling = f.family.pollScheduled().then(() => { completed = true; });
     try {
       for (let index = 0; index < 150 && !stopping; index++) await delay(2);
@@ -108,6 +114,11 @@ test("briefings finish typing cleanup before publishing a result or failure", as
       finishStop();
       await polling;
       assert.deepEqual(f.gateway.calls.filter((call) => call.op === "set_typing").map((call) => call.args.typing), [true, false]);
+      if (!fail) {
+        assert.equal(f.gateway.sent().length, 0);
+        await pollReview(f);
+        assert.deepEqual(f.gateway.calls.filter((call) => call.op === "set_typing").map((call) => call.args.typing), [true, false, true, false]);
+      }
       assert.equal(f.gateway.sent().length, 1);
       assert.match(f.gateway.sent()[0].args.text, fail ? /briefing provider failed/ : /Verified news/);
       assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, fail ? "needs_attention" : "done");
@@ -119,11 +130,14 @@ test("completed Agent work retries delivery with the same transaction after rest
   let f = fixture();
   try {
     const schedule = f.check();
-    f.now.value += 2000;
+    f.now.value = schedule.next_run;
     f.gateway.failSend = true;
     await f.family.pollScheduled();
     assert.equal(f.runtime.runs.length, 1);
     assert.equal(f.gateway.calls.filter((call) => call.op === "set_typing").length, 2);
+    assert.equal(f.gateway.sent().length, 0);
+    await pollReview(f);
+    assert.equal(f.runtime.runs.length, 2);
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "done");
     const first = f.gateway.sent()[0];
     assert.match(first.args.text, /Verified news/);
@@ -152,8 +166,8 @@ test("multiple tasks created in one thread return there after restart", async ()
     f.runtime.onRun = async (agent) => {
       conversationId = agent.conversationId;
       const signal = new AbortController().signal;
-      await agent.tools!.execute("task_create", { source: "web", text: "Singapore weather", delay_seconds: 30 }, { callId: "weather", signal });
-      await agent.tools!.execute("task_create", { source: "web", text: "Singapore news", delay_seconds: 60 }, { callId: "news", signal });
+      await agent.tools!.execute("task_create", { source: "web", text: "Singapore weather", completion_criteria: "Current weather is confirmed.", delay_seconds: 30 }, { callId: "weather", signal });
+      await agent.tools!.execute("task_create", { source: "web", text: "Singapore news", completion_criteria: "Recent news has been checked.", delay_seconds: 60 }, { callId: "news", signal });
       return { text: "Schedules saved" };
     };
     await f.family.matrix.receive({
@@ -166,11 +180,16 @@ test("multiple tasks created in one thread return there after restart", async ()
     await f.close(false);
     f = fixture(previous);
     await f.family.restore();
-    f.now.value += 60_000;
+    f.now.value = f.store.schedules.nextWake("a")!;
     await f.family.pollScheduled();
     assert.equal(f.runtime.runs.length, 1);
     assert.equal(f.runtime.runs[0].agent.conversationId, conversationId);
     assert.equal(JSON.parse(f.runtime.runs[0].text).tasks.length, 2);
+    assert.equal(f.gateway.sent().length, 0);
+    await pollReview(f);
+    assert.equal(f.runtime.runs.length, 2);
+    assert.equal(f.runtime.runs[1].agent.conversationId, conversationId);
+    assert.ok(JSON.parse(f.runtime.runs[1].text).tasks.every((task: any) => task.completion_review));
     const sent = f.gateway.sent();
     assert.equal(sent.length, 2);
     assert.notEqual(sent[0].args.txn_id, sent[1].args.txn_id);
@@ -179,7 +198,7 @@ test("multiple tasks created in one thread return there after restart", async ()
   } finally { await f.close(); }
 });
 
-test("stopped Agents leave due work pending and process one wake after downtime", async () => {
+test("stopped Agents leave due work pending and process one overdue check and its review after downtime", async () => {
   const f = fixture();
   try {
     const schedule = f.check();
@@ -190,12 +209,14 @@ test("stopped Agents leave due work pending and process one wake after downtime"
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "pending");
     await f.family.lifecycle("a", "start", f.store.agent("a").version);
     await f.family.pollScheduled();
+    const resumedAt = f.now.value;
+    await pollReview(f);
     assert.equal(f.gateway.sent().length, 1);
     assert.match(f.gateway.sent()[0].args.text, /Verified news/);
-    assert.equal(f.runtime.runs.length, 1);
+    assert.equal(f.runtime.runs.length, 2);
     const context = JSON.parse(f.runtime.runs[0].text);
     assert.equal(Date.parse(context.tasks[0].scheduled_for), schedule.next_run);
-    assert.equal(Date.parse(context.now), f.now.value);
+    assert.equal(Date.parse(context.now), resumedAt);
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "done");
   } finally { await f.close(); }
 });
@@ -204,16 +225,18 @@ test("room failures do not block another task and captured routing prevents old-
   const f = fixture();
   try {
     const blocked = f.check(1), otherScope = { ...f.scope, room_id: "!second-dm:example.org" }, valid = f.check(2, otherScope);
-    f.now.value += 1000;
+    f.now.value = valid.next_run;
     f.gateway.validRooms.delete(f.scope.room_id);
     await f.family.pollScheduled();
+    await pollReview(f);
     assert.equal(f.store.schedules.get(f.scope, blocked.id)!.state, "needs_attention");
     assert.equal(f.store.schedules.get(otherScope, valid.id)!.state, "done");
     assert.deepEqual(f.gateway.sent().map((call) => call.args.room_id), [otherScope.room_id]);
     f.gateway.failSend = true;
     const pending = f.check(3, otherScope);
-    f.now.value += 1000;
+    f.now.value = pending.next_run;
     await f.family.pollScheduled();
+    await pollReview(f);
     assert.equal(f.store.schedules.get(otherScope, pending.id)!.state, "done");
     assert.equal(f.store.outbox("a").length, 1);
     const attempts = f.gateway.sent().length;
@@ -230,7 +253,7 @@ test("a transition before claiming the wake keeps it available for a later poll"
   const f = fixture();
   try {
     const schedule = f.check();
-    f.now.value += 1000;
+    f.now.value = schedule.next_run;
     f.gateway.afterValidate = () => { if (f.gateway.validations === 1) f.family.transitioning = true; };
     await f.family.pollScheduled();
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "pending");
@@ -238,9 +261,10 @@ test("a transition before claiming the wake keeps it available for a later poll"
     f.family.transitioning = false;
     f.gateway.afterValidate = undefined;
     await f.family.pollScheduled();
+    await pollReview(f);
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "done");
     assert.equal(f.gateway.sent().length, 1);
-    assert.equal(f.runtime.runs.length, 1);
+    assert.equal(f.runtime.runs.length, 2);
   } finally { f.family.transitioning = false; await f.close(); }
 });
 
@@ -248,7 +272,7 @@ test("a web wake uses the captured owner context and has no task tools", async (
   const f = fixture();
   try {
     const schedule = f.briefing();
-    f.now.value += 60_000;
+    f.now.value = schedule.next_run;
     f.runtime.onRun = async (agent, text) => {
       assert.match(text, /Singapore weather/);
       assert.deepEqual(Object.keys(JSON.parse(text)), ["now", "tasks"]);
@@ -258,13 +282,14 @@ test("a web wake uses the captured owner context and has no task tools", async (
     };
     await f.family.pollScheduled();
     assert.equal(f.runtime.runs.length, 1);
+    await pollReview(f);
     assert.equal(f.gateway.sent().length, 1);
     assert.match(f.gateway.sent()[0].args.text, /Verified current news/);
     assert.equal(f.gateway.sent()[0].args.markdown, true);
     assert.deepEqual(f.store.schedules.list(f.scope), []);
     assert.equal(f.store.schedules.get(f.scope, schedule.id)!.state, "done");
     await f.family.pollScheduled();
-    assert.equal(f.runtime.runs.length, 1);
+    assert.equal(f.runtime.runs.length, 2);
   } finally { await f.close(); }
 });
 
@@ -273,15 +298,15 @@ test("a missing web connection or malformed task reply pauses the wake until the
   try {
     const unavailable = f.briefing(1);
     f.runtime.nativeSearch = false;
-    f.now.value += 60_000;
+    f.now.value = unavailable.next_run;
     await f.family.pollScheduled();
     assert.equal(f.runtime.runs.length, 0);
     assert.equal(f.store.schedules.get(f.scope, unavailable.id)!.state, "needs_attention");
     assert.match(f.gateway.sent()[0].args.text, /Native Login/);
     f.runtime.nativeSearch = true;
-    const malformed = f.store.schedules.create(f.scope, { source: "web", text: "Current news", delay_seconds: 60 }, f.request(2));
+    const malformed = f.store.schedules.create(f.scope, { source: "web", text: "Current news", completion_criteria: "Current headlines are verified.", delay_seconds: 60 }, f.request(2));
     f.runtime.onRun = async () => ({ text: "Malformed plain text" });
-    f.now.value += 60_000;
+    f.now.value = malformed.next_run;
     await f.family.pollScheduled();
     assert.equal(f.runtime.runs.length, 1);
     assert.equal(f.store.schedules.get(f.scope, malformed.id)!.state, "needs_attention");
@@ -291,11 +316,11 @@ test("a missing web connection or malformed task reply pauses the wake until the
     f.runtime.onRun = async (agent) => {
       const saved = await taskTool(agent, "task_update", { id: malformed.id, version: malformed.version });
       assert.equal(saved.state, "pending");
-      assert.equal(Date.parse(saved.agent_wake), f.now.value + 1);
-      return { text: "Your news check will resume now." };
+      assert.equal(Date.parse(saved.agent_wake), f.now.value + 70 * 60_000);
+      return { text: "Your news check is scheduled again." };
     };
     await f.family.matrix.receive(ownerMessage(f, 3, "Resume my news check."));
-    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 1);
+    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 70 * 60_000);
   } finally { await f.close(); }
 });
 
@@ -303,7 +328,7 @@ test("interrupted briefing execution is not automatically resumed after restarti
   let f = fixture();
   try {
     const schedule = f.briefing();
-    f.now.value += 60_000;
+    f.now.value = schedule.next_run;
     const [wake] = f.store.schedules.due();
     assert.equal(f.store.schedules.claim(wake, f.store.schedules.pending(wake)).length, 1);
     const previous = { dir: f.dir, now: f.now };
@@ -317,12 +342,59 @@ test("interrupted briefing execution is not automatically resumed after restarti
   } finally { await f.close(); }
 });
 
+test("restart measures the wait from the interrupted check and leaves overdue work ready", async () => {
+  for (const downtime of [5, 120]) {
+    let f = fixture();
+    try {
+      const first = f.check();
+      const other = f.store.schedules.create(f.scope, {
+        text: "Check the order", completion_criteria: "The order has shipped.", delay_seconds: 80 * 60,
+      }, f.request(2));
+      f.now.value = first.next_run;
+      const [wake] = f.store.schedules.due();
+      const [active] = f.store.schedules.claim(wake, f.store.schedules.pending(wake));
+      assert.equal(active.schedule.id, first.id);
+      const expected = downtime === 5 ? first.next_run + 70 * 60_000 : other.next_run;
+      f.now.value += downtime * 60_000;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await f.close(false);
+        f = fixture(f);
+        assert.equal(f.store.schedules.get(f.scope, first.id)?.state, "needs_attention");
+        assert.equal(f.store.schedules.get(f.scope, other.id)?.next_run, expected);
+        assert.equal(f.store.schedules.nextWake("a"), expected);
+        assert.equal(f.store.schedules.due().length, downtime === 5 ? 0 : 1);
+        f.now.value += 60_000;
+      }
+    } finally { await f.close(); }
+  }
+});
+
+test("overdue completion reviews and ordinary work in the same conversation use separate turns", async () => {
+  const f = fixture();
+  try {
+    const first = f.check();
+    const later = f.store.schedules.create(f.scope, {
+      source: "web", text: "Check the weather", completion_criteria: "The forecast is available.", delay_seconds: 3 * 3600,
+    }, f.request(2));
+    f.now.value = first.next_run;
+    await f.family.pollScheduled();
+    assert.equal(f.store.schedules.nextWake("a"), first.next_run + 1);
+    f.now.value = later.next_run;
+    await f.family.pollScheduled();
+    const turns = f.runtime.runs.map(({ text }) => JSON.parse(text).tasks.map((task: any) => [task.id, !!task.completion_review]));
+    assert.deepEqual(turns, [[[first.id, false]], [[first.id, true]], [[later.id, false]]]);
+    await pollReview(f);
+    assert.equal(f.store.schedules.nextWake("a"), null);
+    assert.equal(f.gateway.sent().length, 2);
+  } finally { await f.close(); }
+});
+
 test("a wake created during an owner turn waits for the Agent slot and executes exactly once", { timeout: 5000 }, async () => {
   const f = fixture();
   const entered = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
   f.runtime.onRun = async (agent, text) => {
     if (agent.taskSource) return taskReply(text, { status: "done", message: "The review is ready." });
-    await taskTool(agent, "task_create", { text: "Review the plan" });
+    await taskTool(agent, "task_create", { text: "Review the plan", completion_criteria: "The plan has been checked." });
     entered.resolve();
     await gate.promise;
     return { text: "I will review the plan." };
@@ -331,6 +403,7 @@ test("a wake created during an owner turn waits for the Agent slot and executes 
   try {
     await entered.promise;
     const [pending] = f.store.schedules.list(f.scope);
+    f.now.value = pending.next_run;
     const polls = Promise.all([f.family.pollScheduled(), f.family.pollScheduled(), f.family.pollScheduled()]);
     await delay(5);
     assert.equal(f.runtime.runs.length, 1);
@@ -338,8 +411,11 @@ test("a wake created during an owner turn waits for the Agent slot and executes 
     assert.equal(f.store.schedules.get(f.scope, pending.id)!.state, "pending");
     gate.resolve();
     await Promise.all([polls, owner]);
-    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["I will review the plan.", "The review is ready."]);
     assert.equal(f.runtime.runs.length, 2);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["I will review the plan."]);
+    await pollReview(f);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["I will review the plan.", "The review is ready."]);
+    assert.equal(f.runtime.runs.length, 3);
     assert.equal(f.store.schedules.get(f.scope, pending.id)!.state, "done");
   } finally { gate.resolve(); await owner; await f.close(); }
 });
@@ -348,7 +424,7 @@ test("startup restores Matrix but a failed task cannot send its instructions or 
   const f = fixture();
   try {
     const job = f.check();
-    f.now.value += 1000;
+    f.now.value = job.next_run;
     f.gateway.emit("event", { event: "status", agent_id: "a", status: "stopped" });
     f.runtime.initializeAgent = async () => { throw new Error("Selected model authorization expired."); };
     f.runtime.onRun = async () => { throw new Error("Selected model authorization expired."); };
@@ -392,57 +468,37 @@ function taskReply(text: string, result: Record<string, unknown>): RuntimeReply 
   return { text: JSON.stringify({ tasks }) };
 }
 
-test("Agent instructions move between main, threads and wakes without restarting Matrix or changing history", async () => {
+test("panel instructions reach main, thread, check and review turns without reconnecting Matrix", async () => {
   const f = fixture();
   try {
-    const edit = (instructions: string, version = f.store.agent("a").version) => f.family.edit("a", {
+    const edit = (instructions: unknown, version = f.store.agent("a").version) => f.family.edit("a", {
       matrix_id: f.scope.agent_matrix_id, display_name: "Assistant", instructions, version,
     });
-    const original = "Prefer short answers.";
-    await edit(original);
+    await assert.rejects(edit(null), /Instructions must be text/);
+    await assert.rejects(edit("x".repeat(65537)), /too long/);
+    await edit("Prefer short answers.");
     const task = f.check();
-    const preference = "Use metric units.";
-    const message = ownerMessage(f, 1, "From now on, " + preference, "$plans");
-    f.runtime.onRun = async (agent) => {
-      const receipt = await taskTool(agent, "instructions_update", { action: "save", instruction: preference });
-      assert.deepEqual(receipt, { staged: true, action: "save" });
-      assert.equal(f.store.agent("a").instructions, original);
-      await assert.rejects(taskTool(agent, "instructions_update", { action: "save", instruction: preference }), /already staged/);
-      return { text: "Saved " + preference };
-    };
-    await f.family.matrix.receive(message);
-    await f.family.matrix.receive(message);
-    assert.equal(f.runtime.runs.length, 1);
-    assert.equal(f.runtime.runs[0].agent.instructions, original);
-    const combined = original + "\n" + preference;
-    assert.equal(f.family.public(f.store.agent("a")).instructions, combined);
-    assert.equal(f.store.agent("a").version, 3);
-    assert.equal(f.gateway.sent()[0].args.thread_root_id, "$plans");
+    await f.family.matrix.receive(ownerMessage(f, 1, "What about my plans?", "$plans"));
+    const first = f.runtime.runs[0].agent;
+    assert.equal(first.instructions, "Prefer short answers.");
+    const updated = "Use metric units.\nGive the summary first.";
+    await edit(updated);
     await assert.rejects(edit("Outdated draft", 2), { status: 409 });
-    await assert.rejects(taskTool(f.runtime.runs[0].agent, "instructions_update", { action: "save", instruction: preference }), /no longer active/);
-    f.runtime.onRun = undefined;
+    assert.equal(f.family.public(f.store.agent("a")).instructions, updated);
+    await f.family.matrix.receive(ownerMessage(f, 2, "What about the weather?"));
+    assert.equal(f.runtime.runs.at(-1)!.agent.instructions, updated);
     f.now.value = task.next_run;
     await f.family.pollScheduled();
-    assert.equal(f.runtime.runs.at(-1)!.agent.instructions, combined);
+    assert.equal(f.runtime.runs.at(-1)!.agent.instructions, updated);
     assert.equal(f.runtime.runs.at(-1)!.agent.tools, undefined);
-    const change = async (index: number, previous: string, instruction: string) => {
-      f.runtime.onRun = async (agent) => {
-        await taskTool(agent, "instructions_update", { action: "save", previous, instruction });
-        return { text: "Changed that preference." };
-      };
-      await f.family.matrix.receive(ownerMessage(f, index, instruction ? "Replace " + previous + " with " + instruction : "Remove " + previous));
-    };
-    await change(2, preference, "Use SI units.");
-    assert.equal(f.runtime.runs.at(-1)!.agent.instructions, combined);
-    assert.equal(f.store.agent("a").instructions, original + "\nUse SI units.");
-    await change(3, "Use SI units.", "");
-    assert.equal(f.store.agent("a").instructions, original);
     await edit("");
-    f.runtime.onRun = undefined;
-    await f.family.matrix.receive(ownerMessage(f, 4, "What about now?", "$plans"));
+    await pollReview(f);
+    assert.equal(f.runtime.runs.at(-1)!.agent.instructions, "");
+    assert.equal(f.store.schedules.get(f.scope, task.id)?.state, "done");
+    await f.family.matrix.receive(ownerMessage(f, 3, "What about now?", "$plans"));
     const latest = f.runtime.runs.at(-1)!.agent;
     assert.equal(latest.instructions, "");
-    assert.equal(latest.conversationId, f.runtime.runs[0].agent.conversationId);
+    assert.equal(latest.conversationId, first.conversationId);
     assert.ok(!f.gateway.calls.some(({ op }) => op === "stop" || op === "start"));
   } finally { await f.close(); }
 });
@@ -471,148 +527,43 @@ test("a queued panel edit applies between turns and leaves the active instructio
   } finally { finish.resolve(); await f.close(); }
 });
 
-test("a spoken preference waits for a matching typed approval in the original conversation across restart", async () => {
-  let f = fixture();
-  const instruction = "Put the conclusion first.", confirmation = "Save this preference";
-  try {
-    const proposal = ownerMessage(f, 1, "", "$reports");
-    f.runtime.onRun = async (agent) => {
-      await assert.rejects(taskTool(agent, "instructions_update", { action: "save", instruction }), /confirm in text/);
-      await taskTool(agent, "instructions_update", { action: "propose", instruction, confirmation });
-      return { text: `Apply this to future replies? "${instruction}" Reply "${confirmation}".` };
-    };
-    await f.family.matrix.receive({ ...proposal, media: { mime_type: "audio/ogg", data: "T2dnUw==", voice: true } });
-    assert.equal(f.store.agent("a").instructions, "");
-    assert.equal(f.store.agent("a").version, 1);
-    assert.equal(f.gateway.sent()[0].args.markdown, false);
-    assert.equal(f.gateway.sent()[0].args.instruction_proposal, undefined);
-    await f.close(false);
-    f = fixture(f);
-    f.runtime.onRun = async (agent) => {
-      await assert.rejects(taskTool(agent, "instructions_update", { action: "confirm" }), /No current instruction proposal/);
-      return { text: "Please specify the change." };
-    };
-    await f.family.matrix.receive(ownerMessage(f, 2, confirmation, "$different"));
-    await f.family.matrix.receive({ ...ownerMessage(f, 3, confirmation, "$reports"), room_id: "!second-dm:example.org" });
-    assert.ok(f.gateway.sent().every((call) => call.args.text === "Please specify the change."));
-    f.runtime.onRun = async (agent) => {
-      await assert.rejects(taskTool(agent, "instructions_update", { action: "confirm", instruction: "A different edit" }), /without any changes/);
-      await taskTool(agent, "instructions_update", { action: "confirm" });
-      return { text: "Saved." };
-    };
-    const approved = ownerMessage(f, 4, confirmation, "$reports");
-    await f.family.matrix.receive(approved);
-    await f.family.matrix.receive(approved);
-    assert.equal(f.store.agent("a").instructions, instruction);
-    assert.equal(f.store.agent("a").version, 2);
-    assert.equal(f.gateway.sent().at(-1)!.args.text, "Saved.");
-  } finally { await f.close(); }
-});
-
-test("an unshown, undelivered, superseded or declined suggestion cannot become an Agent instruction", async () => {
-  for (const mode of ["omitted", "queued", "stale", "declined", "intervening"]) {
-    const f = fixture();
-    try {
-      const instruction = "List prices in SGD.", confirmation = "Yes, save it";
-      f.gateway.failSend = mode === "queued";
-      f.runtime.onRun = async (agent) => {
-        await taskTool(agent, "instructions_update", { action: "propose", instruction, confirmation });
-        return { text: mode === "omitted" ? "I have a suggestion." : instruction + " Confirm with " + confirmation };
-      };
-      await f.family.matrix.receive(ownerMessage(f, 1, "The currency was confusing."));
-      if (mode === "stale") await f.family.edit("a", {
-        matrix_id: f.scope.agent_matrix_id, display_name: "Assistant", instructions: "Newer instructions.", version: 1,
-      });
-      if (mode === "intervening") {
-        f.runtime.onRun = undefined;
-        await f.family.matrix.receive(ownerMessage(f, 2, "Another question"));
-      }
-      f.gateway.failSend = false;
-      f.runtime.onRun = async (agent) => {
-        await assert.rejects(taskTool(agent, "instructions_update", { action: "confirm" }),
-          mode === "declined" ? /did not confirm/ : /No current instruction proposal/);
-        return { text: "No change." };
-      };
-      await f.family.matrix.receive(ownerMessage(f, 3, mode === "declined" ? "No" : confirmation));
-      assert.equal(f.store.agent("a").instructions, mode === "stale" ? "Newer instructions." : "", mode);
-      assert.equal(f.gateway.sent().at(-1)!.args.text, "No change.", mode);
-    } finally { await f.close(); }
-  }
-});
-
-test("only current, trusted owner wording can change one visible preference", async () => {
+test("Matrix text, voice and old confirmation phrases cannot edit panel instructions", async () => {
   const f = fixture();
   try {
-    const instruction = "Copy from the thread starter.";
-    const save = { action: "save", instruction };
+    const instructions = "Use metric units.";
+    await f.family.edit("a", {
+      version: 1, matrix_id: f.scope.agent_matrix_id, display_name: "Assistant", instructions,
+    });
+    const voice = { mime_type: "audio/ogg", data: "T2dnUw==", voice: true };
+    const attempts = [
+      { action: "save", instruction: "Always use miles." },
+      { action: "propose", instruction: "Always use miles.", confirmation: "Save it" },
+      { action: "confirm" },
+    ];
     f.runtime.onRun = async (agent) => {
-      await assert.rejects(taskTool(agent, "instructions_update", save), /exact words/);
-      await assert.rejects(taskTool(agent, "instructions_update", { ...save, instruction: "A\nB" }), /single line/);
-      await assert.rejects(taskTool(agent, "instructions_update", { ...save, agent_id: "other" }), /unsupported/);
-      agent.tools!.onRetrieval!();
-      await assert.rejects(taskTool(agent, "instructions_update", { ...save, instruction: "Current question" }), /cannot change instructions/);
-      return { text: "No change." };
+      assert.equal(agent.instructions, instructions);
+      assert.deepEqual(agent.tools!.definitions.map(({ name }) => name), ["task_create", "task_list", "task_update", "task_cancel"]);
+      await assert.rejects(taskTool(agent, "instructions_update", attempts[f.runtime.runs.length - 1]), /unavailable/);
+      return { text: "Use the family panel to edit Agent Instructions." };
     };
-    await f.family.matrix.receive({ ...ownerMessage(f, 1, "Current question", "$parent"), thread_root_body: instruction });
-    f.runtime.onRun = async (agent) => {
-      await assert.rejects(taskTool(agent, "instructions_update", save), /unavailable/);
-      return { text: "No change." };
-    };
-    await f.family.matrix.receive({ ...ownerMessage(f, 2, instruction), media: { mime_type: "image/png", data: "aGVsbG8=" } });
-    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["No change.", "No change."]);
-    assert.equal(f.store.agent("a").version, 1);
+    await f.family.matrix.receive(ownerMessage(f, 1, "Always use miles.", "$trip"));
+    await f.family.matrix.receive({ ...ownerMessage(f, 2, "", "$trip"), media: voice });
+    await f.family.matrix.receive(ownerMessage(f, 3, "Save it", "$trip"));
+    assert.deepEqual(f.runtime.runs.map(({ agent }) => agent.ownerInput), ["text", "voice", "text"]);
+    assert.equal(f.store.agent("a").version, 2);
+    assert.equal(f.store.agent("a").instructions, instructions);
+    assert.equal(f.gateway.sent().length, 3);
+    assert.ok(f.gateway.sent().every(({ args }) => args.text.includes("family panel") && args.thread_root_id === "$trip"));
+    assert.doesNotMatch(JSON.stringify(f.store.db.prepare("SELECT payload FROM outbox").all()), /instruction_proposal/);
   } finally { await f.close(); }
 });
 
-test("a staged instruction rolls back on lost access, retrieval, failed inference or failed reply persistence", async () => {
-  for (const fault of ["route", "lookup", "runtime", "outbox"]) {
-    const f = fixture();
-    try {
-      const instruction = "Use the local date.";
-      f.runtime.onRun = async (agent) => {
-        await taskTool(agent, "instructions_update", { action: "save", instruction });
-        if (fault === "route") f.gateway.validRooms.clear();
-        if (fault === "lookup") agent.tools!.onRetrieval!();
-        if (fault === "runtime") throw new Error("Unavailable");
-        if (fault === "outbox") f.store.db.exec(`CREATE TRIGGER fail_reply BEFORE INSERT ON outbox
-          WHEN json_extract(NEW.payload,'$.text')='Saved.' BEGIN SELECT RAISE(ABORT,'test fault'); END`);
-        return { text: "Saved." };
-      };
-      await f.family.matrix.receive(ownerMessage(f, 1, instruction));
-      assert.equal(f.store.agent("a").version, 1, fault);
-      assert.equal(f.store.agent("a").instructions, "", fault);
-      assert.equal(f.store.db.prepare("SELECT state FROM inbox").get()!.state, "failed", fault);
-      assert.ok(!f.gateway.sent().some(({ args }) => args.text === "Saved."), fault);
-    } finally { await f.close(); }
-  }
-});
-
-test("owner cancellation discards an instruction edit even when the model returns a late success", { timeout: 5000 }, async () => {
-  const f = fixture(), staged = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
-  try {
-    const instruction = "Give times in UTC.";
-    f.runtime.stopAgent = async () => finish.resolve();
-    f.runtime.onRun = async (agent) => {
-      await taskTool(agent, "instructions_update", { action: "save", instruction });
-      staged.resolve();
-      await finish.promise;
-      return { text: "Saved." };
-    };
-    const first = f.family.matrix.receive(ownerMessage(f, 1, instruction, "$times"));
-    await staged.promise;
-    await f.family.matrix.receive(ownerMessage(f, 2, "Cancel", "$times"));
-    await first;
-    assert.equal(f.store.agent("a").version, 1);
-    assert.equal(f.store.agent("a").instructions, "");
-    assert.match(f.gateway.sent().at(-1)!.args.text, /Reply cancelled/);
-  } finally { finish.resolve(); await f.close(); }
-});
-
-test("a threaded task corrects its approach across two restarts without changing the goal or replaying earlier summaries", async () => {
+test("a threaded task corrects its approach across restarts and a final review without changing the goal or replaying earlier summaries", async () => {
   let f = fixture();
   try {
     const progress = [null, "The news feed incorrectly labeled a preview as stable. Verify the release page.",
-      "The official release page lists only a preview. Check it again for a stable version."];
+      "The official release page lists only a preview. Check it again for a stable version.",
+      "Stable release published " + releaseUrl];
     let id = "", conversationId: string | undefined;
     f.runtime.onRun = async (agent) => {
       conversationId = agent.conversationId;
@@ -622,7 +573,7 @@ test("a threaded task corrects its approach across two restarts without changing
     };
     await f.family.matrix.receive(ownerMessage(f, 1, "Keep checking until the stable version ships.", "$release-thread"));
     assert.ok(id && conversationId);
-    for (let check = 1; check <= 3; check++) {
+    for (let check = 1; check <= 4; check++) {
       f.now.value = f.store.schedules.nextWake("a")!;
       const next = f.now.value + check * 86400_000;
       f.runtime.onRun = async (agent, text) => {
@@ -633,18 +584,23 @@ test("a threaded task corrects its approach across two restarts without changing
         assert.equal(context.goal, release.text);
         assert.equal(context.completion_criteria, release.completion_criteria);
         assert.equal(context.previous_progress, progress[check - 1]);
-        if (check === 3) assert.doesNotMatch(text, /news feed/);
+        if (check >= 3) assert.doesNotMatch(text, /news feed/);
+        if (check === 4) {
+          assert.deepEqual(context.completion_review, { proposed_message: "Draft release notice" });
+          return taskReply(text, { status: "done", message: "The [stable release](" + releaseUrl + ") is available." });
+        }
+        assert.equal(context.completion_review, undefined);
         if (check === 3) return taskReply(text, {
           status: "done", progress: "Stable release published " + releaseUrl,
-          message: "The [stable release](" + releaseUrl + ") is available.",
+          message: "Draft release notice",
         });
         return taskReply(text, { status: "continue", progress: progress[check], next_check: new Date(next).toISOString() });
       };
       await Promise.all([f.family.pollScheduled(), f.family.pollScheduled()]);
       const updated = f.store.schedules.get(f.scope, id)!;
-      if (check < 3) {
+      if (check < 4) {
         assert.equal(updated.state, "pending");
-        assert.equal(f.store.schedules.nextWake("a"), next);
+        assert.equal(f.store.schedules.nextWake("a"), check === 3 ? f.now.value + 1 : next);
         assert.equal(f.gateway.sent().length, check === 1 ? 1 : 0);
         assert.equal(f.store.outbox("a").length, 0);
         const previous = { dir: f.dir, now: f.now };
@@ -658,7 +614,7 @@ test("a threaded task corrects its approach across two restarts without changing
     assert.equal(result.state, "done");
     assert.equal(result.progress, "Stable release published " + releaseUrl);
     const history = f.store.db.prepare("SELECT decision,observation FROM schedule_runs WHERE schedule_id=? AND state='done' ORDER BY occurrence_at").all(id);
-    assert.deepEqual(history.map((row) => Object.values(row)), [["continue", progress[1]], ["continue", progress[2]], ["done", result.progress]]);
+    assert.deepEqual(history.map((row) => Object.values(row)), [["continue", progress[1]], ["continue", progress[2]], ["done", result.progress], ["done", null]]);
     assert.equal(f.store.schedules.list(f.scope).length, 0);
     f.now.value += 365 * 86400_000;
     await f.family.pollScheduled();
@@ -762,8 +718,9 @@ test("Codex can pause silently on a blocker and resume from saved progress on re
       return taskReply(text, { status: "done" });
     };
     await f.family.matrix.receive(ownerMessage(f, 2, "Resume the release check."));
-    f.now.value++;
+    f.now.value = f.store.schedules.nextWake("a")!;
     await f.family.pollScheduled();
+    await pollReview(f);
     assert.equal(f.store.schedules.get(f.scope, task.id)!.state, "done");
     assert.deepEqual(f.gateway.sent().map((call) => call.args.text), ["Resumed."]);
   } finally { await f.close(); }
@@ -864,14 +821,93 @@ test("Codex decides when a public or private task meets the supplied criteria", 
         return taskReply(text, { status: "done", progress: "Finished", message: "Ready" });
       };
       await f.family.pollScheduled();
+      await pollReview(f);
       const current = f.store.schedules.get(f.scope, job.id)!;
       assert.equal(current.state, "done");
       assert.equal(current.progress, "Finished");
       assert.equal(f.gateway.sent().at(-1)!.args.text, "Ready");
     }
     assert.deepEqual(f.store.host.ready("task"), []);
-    assert.equal(f.runtime.runs.length, 2);
+    assert.equal(f.runtime.runs.length, 4);
   } finally { await f.close(); }
+});
+
+test("a rejected completion returns to work and its replacement needs a new review", async () => {
+  const f = fixture();
+  try {
+    const task = f.store.schedules.create(f.scope, release, f.request(1));
+    const current = () => f.store.schedules.get(f.scope, task.id)!;
+    const check = async (decision: Record<string, unknown>) => {
+      f.now.value = f.store.schedules.nextWake("a")!;
+      f.runtime.onRun = async (_, text) => taskReply(text, decision);
+      await Promise.all([f.family.pollScheduled(), f.family.pollScheduled()]);
+      assert.equal(current().state, "pending");
+      assert.deepEqual(f.gateway.sent(), []);
+      assert.deepEqual(f.store.outbox("a"), []);
+      const [context] = JSON.parse(f.runtime.runs.at(-1)!.text).tasks;
+      assert.equal(context.goal, release.text);
+      assert.equal(context.completion_criteria, release.completion_criteria);
+      return context;
+    };
+    const first = await check({ status: "done", progress: "Found v2 RC", message: "v2 is out" });
+    assert.equal(first.completion_review, undefined);
+    const candidate = current().verification_run_id;
+    assert.ok(candidate);
+    const review = await check({ status: "continue", progress: "Only a preview. Check the stable channel.", next_check: 81 });
+    assert.deepEqual(review.completion_review, { proposed_message: "v2 is out" });
+    assert.equal(review.previous_progress, "Found v2 RC");
+    assert.equal(current().verification_run_id, null);
+    assert.equal(current().verification_message, null);
+    assert.equal(f.store.schedules.nextWake("a"), task.next_run + 70 * 60_000);
+    const next = await check({ status: "done", progress: "v2 stable published", message: "Stable draft" });
+    assert.equal(next.completion_review, undefined);
+    assert.equal(next.previous_progress, "Only a preview. Check the stable channel.");
+    const replacement = current().verification_run_id;
+    assert.ok(replacement && replacement !== candidate);
+    f.runtime.onRun = async (_, text) => {
+      const [context] = JSON.parse(text).tasks;
+      assert.equal(context.completion_review.proposed_message, "Stable draft");
+      return taskReply(text, { status: "done", message: "The official stable release is available." });
+    };
+    await pollReview(f);
+    assert.equal(current().state, "done");
+    assert.equal(current().verification_run_id, null);
+    assert.equal(current().verification_message, null);
+    assert.equal(f.store.schedules.nextWake("a"), null);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["The official stable release is available."]);
+    const history = f.store.db.prepare("SELECT decision,review_of FROM schedule_runs ORDER BY occurrence_at").all();
+    assert.deepEqual(history.map((run) => Object.values(run)), [
+      ["done", null], ["continue", candidate], ["done", null], ["done", replacement],
+    ]);
+  } finally { await f.close(); }
+});
+
+test("a review can ask, pause, fail validation or approve silently without publishing the draft", async () => {
+  for (const status of ["ask", "blocked", "invalid", "done"]) {
+    const f = fixture();
+    try {
+      const task = f.check();
+      f.now.value = task.next_run;
+      f.runtime.onRun = async (_, text) => taskReply(text, { status: "done", message: "Unchecked result" });
+      await f.family.pollScheduled();
+      assert.equal(f.gateway.sent().length, 0);
+      f.runtime.onRun = async (_, text) => taskReply(text, {
+        status, message: status === "ask" ? "Which report did you mean?" : null,
+      });
+      await pollReview(f);
+      const saved = f.store.schedules.get(f.scope, task.id)!;
+      assert.equal(saved.state, status === "done" ? "done" : "needs_attention");
+      assert.equal(saved.verification_run_id, null);
+      assert.equal(saved.verification_message, null);
+      assert.equal(f.store.schedules.nextWake("a"), null);
+      const sent = f.gateway.sent().map(({ args }) => args.text);
+      if (status === "invalid") {
+        assert.equal(sent.length, 1);
+        assert.match(sent[0], /invalid wake result/);
+        assert.doesNotMatch(sent[0], /Unchecked result/);
+      } else assert.deepEqual(sent, status === "ask" ? ["Which report did you mean?"] : []);
+    } finally { await f.close(); }
+  }
 });
 
 test("unchanged progress, short delays and more than 30 wakes do not override a continuation", async () => {
@@ -881,14 +917,14 @@ test("unchanged progress, short delays and more than 30 wakes do not override a 
     const current = () => f.store.schedules.get(f.scope, job.id)!;
     for (let i = 0; i < 32; i++) {
       f.now.value = f.store.schedules.nextWake("a")!;
-      const next = i % 2 ? f.now.value + 17_000 : f.now.value + 1;
+      const next = f.now.value + 17_000;
       f.runtime.onRun = async (_agent, text) => {
         assert.equal(JSON.parse(text).tasks[0].previous_progress, i ? "Waiting" : null);
         return taskReply(text, { status: "continue", progress: i % 2 ? null : "Waiting", next_check: i % 2 ? new Date(next).toISOString() : 0 });
       };
       await Promise.all([f.family.pollScheduled(), f.family.pollScheduled()]);
       assert.equal(current().state, "pending");
-      assert.equal(f.store.schedules.nextWake("a")!, next);
+      assert.equal(f.store.schedules.nextWake("a")!, f.now.value + 70 * 60_000);
       assert.equal(current().progress, "Waiting");
       assert.equal(f.store.db.prepare("SELECT count(*) n FROM actor_messages WHERE actor='task'").get()!.n, 1);
       assert.equal(f.gateway.sent().length, 0);
@@ -902,10 +938,11 @@ test("unchanged progress, short delays and more than 30 wakes do not override a 
     f.now.value = f.store.schedules.nextWake("a")!;
     f.runtime.onRun = async (_agent, text) => taskReply(text, { status: "done" });
     await f.family.pollScheduled();
+    await pollReview(f);
     assert.equal(current().state, "done");
     assert.equal(current().progress, "Waiting");
     assert.equal(f.gateway.sent().length, 0);
-    assert.equal(f.store.db.prepare("SELECT count(DISTINCT txn_id) n FROM schedule_runs WHERE schedule_id=?").get(job.id)!.n, 33);
+    assert.equal(f.store.db.prepare("SELECT count(DISTINCT txn_id) n FROM schedule_runs WHERE schedule_id=?").get(job.id)!.n, 34);
     assert.equal(f.store.db.prepare("SELECT count(observation) n FROM schedule_runs WHERE decision='continue'").get()!.n, 1);
     assert.deepEqual(f.store.host.ready("task"), []);
   } finally { await f.close(); }
@@ -926,7 +963,7 @@ test("an edit or cancellation invalidates unsent task messages, including during
       const { schedule_scope } = JSON.parse(f.store.outbox("a")[0].payload);
       assert.deepEqual(schedule_scope, { ...f.scope, id: job.id, version: job.version });
       f.gateway.failSend = false;
-      if (edit) f.store.schedules.update(f.scope, job.id, job.version, { text: "Wait for the next major release." });
+      if (edit) f.store.schedules.update(f.scope, job.id, job.version, { text: "Wait for the next major release.", completion_criteria: "A new major version is published." });
       else f.gateway.afterValidate = () => { f.store.schedules.cancel(f.scope, job.id); };
       await f.family.refreshRuntimeAgents();
       assert.equal(f.store.outbox("a").length, 0);
@@ -940,9 +977,9 @@ test("a later goal stays out of the prompt until its first check and can then ch
   const f = fixture();
   try {
     f.runtime.nativeSearch = false;
-    const draft = f.store.schedules.create(f.scope, { text: "Write a short poem" }, f.request(1));
-    const review = f.store.schedules.create(f.scope, { text: "Review my notes in stages", delay_seconds: 21 }, f.request(2));
-    const first = f.now.value, target = first + 235_000;
+    const draft = f.store.schedules.create(f.scope, { text: "Write a short poem", completion_criteria: "A short poem is ready." }, f.request(1));
+    const review = f.store.schedules.create(f.scope, { text: "Review my notes in stages", completion_criteria: "Every section has been checked.", delay_seconds: 14_400 }, f.request(2));
+    const target = review.next_run + 2 * 3_600_000;
     f.runtime.onRun = async (agent, text) => {
       assert.equal(agent.taskSource, "owner");
       assert.equal(agent.tools, undefined);
@@ -961,23 +998,26 @@ test("a later goal stays out of the prompt until its first check and can then ch
       });
       return taskReply(text, { status: "done", message: "Here is the final review" });
     };
+    f.now.value = draft.next_run;
     await f.family.pollScheduled();
+    await pollReview(f);
     const current = () => f.store.schedules.get(f.scope, review.id)!;
     assert.equal(f.store.schedules.get(f.scope, draft.id)!.state, "done");
-    assert.equal(f.store.schedules.nextWake("a")!, first + 21_000);
+    assert.equal(f.store.schedules.nextWake("a")!, review.next_run);
     assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["A new poem"]);
-    f.now.value += 20_999;
+    f.now.value = review.next_run - 1;
     await f.family.pollScheduled();
-    assert.equal(f.runtime.runs.length, 1);
+    assert.equal(f.runtime.runs.length, 2);
     f.now.value++;
     await f.family.pollScheduled();
     assert.equal(f.store.schedules.nextWake("a")!, target);
     assert.equal(f.gateway.sent().at(-1)!.args.text, "Here is the draft");
     f.now.value = target;
     await f.family.pollScheduled();
+    await pollReview(f);
     assert.equal(current().state, "done");
     assert.equal(f.gateway.sent().at(-1)!.args.text, "Here is the final review");
-    assert.equal(f.runtime.runs.length, 3);
+    assert.equal(f.runtime.runs.length, 5);
     assert.deepEqual(f.store.schedules.list(f.scope), []);
     assert.equal(f.store.db.prepare("SELECT count(*) n FROM actor_messages WHERE actor='task'").get()!.n, 0);
   } finally { await f.close(); }
@@ -987,7 +1027,7 @@ test("a shared wake isolates threads and web access, retaining each original eve
   const f = fixture();
   try {
     f.runtime.onRun = async (agent, text) => {
-      await taskTool(agent, "task_create", { text, source: text === "Public news" ? "web" : "owner" });
+      await taskTool(agent, "task_create", { text, completion_criteria: "The check is complete.", source: text === "Public news" ? "web" : "owner" });
       return { text: "Delegated" };
     };
     const goals = ["Prepare notes", "Review notes", "Another topic", "Public news"];
@@ -1003,12 +1043,13 @@ test("a shared wake isolates threads and web access, retaining each original eve
       calls.push(names);
       assert.equal(agent.conversationId, names[0] === goals[2] ? other : main);
       assert.equal(agent.taskSource, names[0] === goals[3] ? "web" : "owner");
-      const next_check = names[0] === goals[2] ? 41 : 300;
+      const next_check = names[0] === goals[2] ? 7200 : 10_800;
       return { text: JSON.stringify({ tasks: tasks.map((task: any) => ({
         id: task.id, status: "continue", message: task.goal + " ready", progress: "Checked", next_check,
       })).reverse() }) };
     };
     const start = f.gateway.sent().length;
+    f.now.value = f.store.schedules.nextWake("a")!;
     assert.equal(f.store.schedules.due().length, 1);
     await f.family.pollScheduled();
     assert.deepEqual(calls, [goals.slice(0, 2), [goals[2]], [goals[3]]]);
@@ -1016,7 +1057,7 @@ test("a shared wake isolates threads and web access, retaining each original eve
     assert.deepEqual(deliveries.map((item) => [item.text, item.thread_root_id, item.reply_to_event_id]),
       goals.map((name, i) => [name + " ready", i === 2 ? "$other" : "$same", f.request(i).source_event_id]));
     assert.equal(new Set(deliveries.map((item) => item.txn_id)).size, 4);
-    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 41_000);
+    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 7_200_000);
     assert.equal(f.store.db.prepare("SELECT count(*) n FROM actor_messages WHERE actor='task'").get()!.n, 1);
   } finally { await f.close(); }
 });
@@ -1024,18 +1065,18 @@ test("a shared wake isolates threads and web access, retaining each original eve
 test("owner changes admitted during a shared wake invalidate only the affected result and retain an earlier request", async () => {
   const f = fixture(), started = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   const stop = f.check(1), keep = f.check(2);
-  f.now.value += 1000;
+  f.now.value = stop.next_run;
   f.runtime.onRun = async (agent) => {
     if (agent.taskSource) {
       started.resolve();
       await resume.promise;
       return { text: JSON.stringify({ tasks: [
         { id: stop.id, status: "done", message: "Do not deliver", progress: "Obsolete", next_check: null },
-        { id: keep.id, status: "continue", message: "Second report", progress: "In progress", next_check: 600 },
+        { id: keep.id, status: "continue", message: "Second report", progress: "In progress", next_check: 7200 },
       ] }) };
     }
     await taskTool(agent, "task_cancel", { id: stop.id, version: stop.version });
-    await taskTool(agent, "task_create", { text: "A new request", delay_seconds: 60 });
+    await taskTool(agent, "task_create", { text: "A new request", completion_criteria: "The request is fulfilled.", delay_seconds: 60 });
     return { text: "First stopped and new request saved" };
   };
   const poll = f.family.pollScheduled();
@@ -1049,7 +1090,7 @@ test("owner changes admitted during a shared wake invalidate only the affected r
     assert.equal(f.store.schedules.get(f.scope, stop.id)?.progress, null);
     assert.equal(f.store.schedules.get(f.scope, keep.id)?.progress, "In progress");
     assert.equal(f.store.schedules.list(f.scope).length, 2);
-    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 60_000);
+    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 70 * 60_000);
     assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["First stopped and new request saved", "Second report"]);
   } finally { resume.resolve(); await poll; await f.close(); }
 });
@@ -1059,7 +1100,7 @@ test("missing, repeated, unknown or invalid decisions cannot partially publish a
     const f = fixture();
     try {
       const one = f.check(1), two = f.check(2);
-      f.now.value += 1000;
+      f.now.value = one.next_run;
       const first = { id: one.id, progress: "Partial", message: "Do not deliver", status: "done", next_check: null };
       const next_check = fault === "no-wake" ? null : fault === "invalid-time" ? "tomorrow" : 15;
       const second = { ...first, id: two.id, status: fault === "extra-wake" ? "done" : "continue", next_check };
@@ -1090,7 +1131,7 @@ test("a connected Agent without a model leaves all wakes pending until setup", a
     f.store.saveSettings({ ...f.store.settings(), model: "" });
     await f.family.restore();
     assert.match(f.store.agent("a").error!, /default model/);
-    const offline = f.store.schedules.create(f.scope, { text: "Review my notes" }, f.request(1));
+    const offline = f.store.schedules.create(f.scope, { text: "Review my notes", completion_criteria: "All notes have been checked." }, f.request(1));
     const web = f.briefing();
     f.now.value = web.next_run;
     await f.family.pollScheduled();
@@ -1109,6 +1150,8 @@ test("a connected Agent without a model leaves all wakes pending until setup", a
     f.runtime.onRun = async (_agent, text) => taskReply(text, { status: "done" });
     await f.family.pollScheduled();
     assert.deepEqual(f.runtime.runs.map(({ agent }) => agent.taskSource), ["owner", "web"]);
+    await pollReview(f);
+    assert.deepEqual(f.runtime.runs.slice(2).map(({ agent }) => agent.taskSource), ["owner", "web"]);
     assert.equal(f.gateway.calls.filter(({ op }) => op === "start").length, 1);
     assert.deepEqual(f.store.schedules.list(f.scope), []);
   } finally { await f.close(); }
@@ -1127,7 +1170,7 @@ test("inbox recovery preserves voice access to task changes and keeps unmarked a
     await f.close(false);
     f = fixture(f);
     f.runtime.onRun = async (agent) => {
-      const create = () => taskTool(agent, "task_create", { text: "Review plans", delay_seconds: 60 });
+      const create = () => taskTool(agent, "task_create", { text: "Review plans", completion_criteria: "All plans have been reviewed.", delay_seconds: 60 });
       if (f.runtime.runs.length === 1) {
         await assert.rejects(create(), /cannot change tasks/);
         return { text: "Upload" };
@@ -1141,14 +1184,14 @@ test("inbox recovery preserves voice access to task changes and keeps unmarked a
       [["Upload", "$owner-1"], ["Saved", "$owner-2"]]);
     const [saved] = f.store.schedules.list(f.scope);
     assert.equal(f.store.schedules.list(f.scope).length, 1);
-    assert.equal(saved.next_run, f.now.value + 60_000);
+    assert.equal(saved.next_run, f.now.value + 70 * 60_000);
     f.runtime.onRun = async (agent) => {
       const [{ id, version }] = await taskTool(agent, "task_list", {});
-      await taskTool(agent, "task_update", { id, version, delay_seconds: 120 });
+      await taskTool(agent, "task_update", { id, version, delay_seconds: 7200 });
       return { text: "Moved" };
     };
     await f.family.matrix.receive(voice(3));
-    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 120_000);
+    assert.equal(f.store.schedules.nextWake("a"), f.now.value + 7_200_000);
     f.runtime.onRun = async (agent) => {
       const [{ id, version }] = await taskTool(agent, "task_list", {});
       await taskTool(agent, "task_cancel", { id, version });
@@ -1195,7 +1238,7 @@ test("a continuation rejects duplicate results and stale validations for the pre
     const first = f.family.tasks.receive({ type: "claim", wake: old, group })!;
     assert.equal(f.family.tasks.receive({ type: "completed", task: first,
       result: { tasks: [{ id: task.id, status: "continue", progress: "Reviewing", message: null, next_check: 0 }] } }), true);
-    f.now.value++;
+    f.now.value = f.store.schedules.nextWake("a")!;
     const [current] = f.store.schedules.due();
     assert.equal(current.target, old.target);
     assert.notEqual(old.seq, current.seq);
@@ -1210,7 +1253,16 @@ test("a continuation rejects duplicate results and stale validations for the pre
     assert.equal(f.family.tasks.receive({ type: "completed", task: first, result }), false);
     assert.equal(f.family.tasks.receive({ type: "completed", task: next, result }), true);
     assert.equal(f.family.tasks.receive({ type: "completed", task: next, result }), false);
-    assert.deepEqual(f.store.outbox("a").map(({ id }) => id), [next.claims[0].txn_id + "-0"]);
+    assert.deepEqual(f.store.outbox("a"), []);
+    f.now.value++;
+    const [reviewWake] = f.store.schedules.due();
+    const [reviewGroup] = f.family.tasks.receive({ type: "pending", wake: reviewWake });
+    const review = f.family.tasks.receive({ type: "claim", wake: reviewWake, group: reviewGroup })!;
+    assert.equal(review.claims[0].schedule.verification_run_id, next.claims[0].run_id);
+    assert.equal(f.family.tasks.receive({ type: "completed", task: next, result }), false);
+    assert.equal(f.family.tasks.receive({ type: "completed", task: review, result }), true);
+    assert.equal(f.family.tasks.receive({ type: "completed", task: review, result }), false);
+    assert.deepEqual(f.store.outbox("a").map(({ id }) => id), [review.claims[0].txn_id + "-0"]);
   } finally { await f.close(); }
 });
 
@@ -1239,13 +1291,17 @@ test("a busy Agent does not block independent Agents or duplicate a wake across 
     const other = f.check(3, route);
     f.now.value = other.next_run;
     await Promise.all(Array.from({ length: 12 }, () => f.family.pollScheduled()));
+    assert.equal(f.runtime.runs.length, 2);
+    assert.equal(f.gateway.sent().length, 0);
+    await pollReview(f, "b");
     assert.equal(f.gateway.sent().length, 1);
     assert.equal(f.gateway.sent()[0].args.agent_id, "b");
-    assert.equal(f.runtime.runs.length, 2);
+    assert.equal(f.runtime.runs.length, 3);
     assert.equal(f.store.schedules.get(f.scope, job.id)!.state, "running");
     assert.equal(f.store.schedules.get(route, other.id)!.state, "done");
     gate.resolve();
     await first;
+    await pollReview(f);
     assert.equal(f.gateway.sent().length, 2);
   } finally { gate.resolve(); await first; await f.close(); }
 });
@@ -1267,6 +1323,7 @@ test("startup waits for the Agent session before processing due work", { timeout
     await polling;
     await f.store.host.drain();
     assert.equal(f.runtime.runs.length, 1);
+    await pollReview(f);
     assert.equal(f.gateway.sent().length, 1);
     assert.equal(f.store.schedules.get(f.scope, job.id)!.state, "done");
   } finally { gate.resolve(); await f.close(); }
@@ -1362,6 +1419,7 @@ test("Gateway recovery after a failed restart leaves a busy Agent and its runtim
     f.runtime.onRun = async (_agent, text) => taskReply(text, { status: "done", message: "Checked" });
     finish.resolve();
     await Promise.all([active, polling]);
+    await pollReview(f);
     assert.equal(f.store.schedules.get(f.scope, job.id)?.state, "done");
     assert.equal(f.gateway.sent().length, 2);
   } finally { finish.resolve(); await active; await f.close(); }
@@ -1389,6 +1447,7 @@ test("Gateway loss before a check preserves its wake, while loss after inference
       await f.family.matrix.flush("a");
       await f.family.pollScheduled();
       assert.equal(f.runtime.runs.length, 1);
+      if (beforeClaim) await pollReview(f);
       assert.equal(f.gateway.sent().length, 1);
       assert.match(f.gateway.sent()[0].args.text, beforeClaim ? /Verified news/ : /paused.*Gateway/);
     } finally { await f.close(); }
@@ -1431,10 +1490,13 @@ test("a check finishing with Stop queued cannot run owner input admitted after S
     await Promise.all([check, stop, later]);
     assert.equal(f.runtime.runs.length, 1);
     assert.deepEqual(f.store.pending("a").map((item) => item.event_id), ["$owner-3"]);
-    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["Checked"]);
+    assert.equal(f.gateway.sent().length, 0);
+    assert.ok(f.store.schedules.get(f.scope, task.id)?.verification_run_id);
     await f.family.lifecycle("a", "start", 2);
     await f.store.host.drain();
     assert.equal(f.runtime.runs[1].text, "After Stop");
+    await pollReview(f);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["Owner reply", "Checked"]);
   } finally { finish.resolve(); await check; await f.close(); }
 });
 

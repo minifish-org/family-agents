@@ -723,7 +723,7 @@ test("a failed identity change rolls back credentials, tasks and mailbox state a
   const f = fixture();
   try {
     const scope = f.store.scope("a", f.event.room_id);
-    const task = f.store.schedules.create(scope, { text: "Original", delay_seconds: 5 },
+    const task = f.store.schedules.create(scope, { text: "Original", completion_criteria: "The original goal is met.", delay_seconds: 5 },
       { source_event_id: f.event.event_id, call_id: "original" });
     f.store.db.exec(`CREATE TRIGGER fail_reset BEFORE INSERT ON matrix_resets BEGIN SELECT RAISE(ABORT, 'reset failure'); END`);
     await assert.rejects(f.family.edit("a", {
@@ -748,7 +748,7 @@ test("a reset committed just before termination archives the old Matrix device b
   let restored: FamilyAgents | undefined;
   try {
     const scope = f.store.scope("a", f.event.room_id);
-    const task = f.store.schedules.create(scope, { text: "Old", delay_seconds: 1 },
+    const task = f.store.schedules.create(scope, { text: "Old", completion_criteria: "The previous goal is met.", delay_seconds: 1 },
       { source_event_id: f.event.event_id, call_id: "old" });
     f.store.enqueue("a", "$old", f.event.room_id, f.event);
     f.store.addOutbox("a", f.event.room_id, { text: "Old reply" });

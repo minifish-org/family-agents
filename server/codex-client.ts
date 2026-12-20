@@ -144,6 +144,7 @@ export class CodexClient extends EventEmitter implements CodexConnection {
       "-c", `memories.generate_memories=${agent}`,
       "-c", `memories.use_memories=${agent}`,
       "-c", `memories.dedicated_tools=${agent}`,
+      ...(agent ? ["-c", "memories.min_rollout_idle_hours=1"] : []),
       // Native image generation remains subject to the SDK's account/model gates.
       // The new ChatGPT plan flow does not authorize that native endpoint.
       "-c", `features.image_generation=${!this.accessToken}`,

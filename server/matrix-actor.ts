@@ -390,7 +390,7 @@ export class MatrixActor {
           thread_root_id: p.thread_root_id, reply_to_event_id: p.reply_to_event_id,
           ...(p.media ?? p.file ?? { text: p.text, markdown: p.markdown }),
         });
-        this.store.sent(out.mail, !!p.instruction_proposal);
+        this.store.sent(out.mail);
       } catch (error) {
         if (!this.store.current(route) || this.disconnecting.has(id)) return false;
         this.deliveryErrors.set(id, this.family.error(error));

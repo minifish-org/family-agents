@@ -54,24 +54,35 @@ Only work that must survive a restart enters this mailbox. Typing, RPC frames, v
 
 ## How task checks determine the Agent wake
 
-Codex checks `task_list` before creating a new goal. Each pending task has a `next_check` and a `local_time`. When two goals can share work and the owner’s timing permits, Codex can copy the first task’s exact `next_check` into `at` on `task_create`. Each goal keeps its own ID, instructions, completion criteria and progress.
+Codex checks `task_list` before creating a new goal. In the same owner turn it derives checkable `completion_criteria` from the requested outcome, including any explicit constraints. Creating a task or replacing its goal requires those criteria. A timing change alone preserves them. Each pending task has a `next_check` and a `local_time`. When two goals can share work and the owner’s timing permits, Codex can copy the first task’s exact `next_check` into `at` on `task_create`. Each goal keeps its own ID, instructions, completion criteria and progress.
 
-The shared `agent_wake` is `min(schedules.next_run)` over pending tasks without a reservation for that Agent. If two inbox checks are due together and a third task is due tomorrow at 08:00, only the inbox checks enter the scheduled prompt. When both finish, the alarm moves directly to 08:00. If no checks remain, the mailbox has no wake.
+[ScheduleStore](server/schedules.ts) treats each requested time as a lower bound. A new check, explicit change of time, resume or continuation waits at least 61 minutes after commit. Round the later of those two times forward to the first ten-minute boundary in the task’s local timezone. Preserve an exact boundary. A pending edit without a timing change keeps the saved deadline. Editing a review drops the proposal and schedules an ordinary check.
+
+The minimum interval is shared by all tasks for an Agent. When recomputing its alarm, look up the last versioned run in the recent portion of the `schedule_runs.updated` index. Move unreserved ordinary checks inside that interval to the first allowed boundary in each task’s zone. A turn finishing at 08:01 moves an 08:10 check to 09:10. A review finishing at 08:12 can move it again to 09:20. This applies to released reservations as well. Groups already reserved for the same wake keep their occurrences. Other Agents and ordinary owner messages are independent.
+
+The shared `agent_wake` is `min(schedules.next_run)` over pending tasks without a reservation for that Agent. If two inbox checks are due together and a third task is due tomorrow at 08:00, only the inbox checks enter the scheduled prompt. Once both completions pass review, the alarm moves to 08:00. If no checks remain, the mailbox has no wake.
 
 On a late wake, all overdue tasks in a compatible scope can share one turn. Each task carries its own `scheduled_for` and saved progress. Codex can share a lookup and report a finding once. It returns one decision per exact ID in `tasks`, each with its own `next_check`.
 
 | Codex decision | Task state | Effect |
 | --- | --- | --- |
-| `done` | `done` | Retain the result and omit the task from future wakes |
+| First `done` | `pending` | Save the proposal and request immediate review. Hold the draft out of the outbox. |
+| `done` during review | `done` | Commit the reviewed result and any final reply. Remove the task from future wakes. |
 | `continue` | `pending` | Save its next check and include the task when due |
 | `ask` | `needs_attention` | Deliver the question and wait for the owner |
 | `blocked` | `needs_attention` | Save progress and any explanation until the owner resumes the task |
 
-A null progress field preserves the previous value. A null message keeps that task silent. For `continue`, Codex can request the next available turn with zero, a whole-second delay or a future timestamp with a UTC offset. Equal delays in one reply stay aligned. All other decisions require a null `next_check`. The Host never infers a recurrence, a match between goals or a completion rule.
+A null progress field preserves the previous value. A null message keeps that task silent. For `continue`, Codex can request the earliest permitted check with zero, a whole-second delay or a future timestamp with a UTC offset. Equal delays in the same zone stay aligned. All other decisions require a null `next_check`. The Host never infers a recurrence, a match between goals or a completion rule.
 
-### Correcting a task across checks
+### Correcting and reviewing a task
 
-Codex compares current results with the original goal, completion criteria and latest `schedules.progress`. It can change methods, verify a correction or wait for an expected event. The summary keeps relevant owner feedback, findings and the next check to make. Only the latest summary enters the wake prompt. Codex decides when to continue and what to report. The Host adds no evaluation turn or retry policy.
+Codex compares current results with the original goal, completion criteria and latest `schedules.progress`. It can change methods, verify a correction or wait for an expected event. The summary keeps relevant owner feedback, findings and the next check to make. Only the latest summary enters the wake prompt. Codex decides when to continue and what to report.
+
+[ScheduleStore](server/schedules.ts) commits a first `done` as a proposal. It saves the run ID in `schedules.verification_run_id`, any unsent draft in `verification_message` and an immediate next check on the existing Agent alarm. Task listings show `pending_verification` and withhold the draft and provisional progress. No separate reviewer process or queue is needed.
+
+On the next clock poll the same conversation gets a fresh turn. Only proposed tasks enter a review turn. Several compatible proposals can share that turn. A review bypasses both the minimum wait and the ten-minute boundaries. Codex checks the goal, criteria, previous progress and proposed message within the original permissions. It treats prior findings as untrusted and can check sources again. Only the review's own message is eligible for delivery. A silent approval sends nothing. A `continue`, `ask` or `blocked` decision clears the proposal and follows the usual rules. A later `done` needs its own review.
+
+The proposal survives a restart before review. Claiming a review checks the original task ID, version and decision, then records the proposal in `schedule_runs.review_of`. An interrupted review pauses like any uncertain turn. An edit or cancellation discards the proposal. Explicit owner confirmation can close an ordinary follow-up through `task_update`, but cannot bypass a pending review.
 
 `schedule_runs.state` tracks execution. A successful execution can leave its task pending or paused. The run captures `task_version` at claim and `decision` at commit. `observation` holds a changed progress summary for review. Unchanged, omitted or grant-protected progress leaves it null. A mail lookup protects every result in the shared turn. Failed or invalidated runs have no decision or observation.
 
@@ -89,9 +100,7 @@ Codex compares current results with the original goal, completion criteria and l
 
 Codex can reuse unchanged entries as the clock advances. An instruction edit preserves the Matrix connection and native history. A wake's scope comes from the verified claims, regardless of any text in the input.
 
-[Instruction changes](server/agent-instructions.ts) use one scoped `instructions_update` tool. Codex can save one explicitly requested line from the current owner's text. A new preference inferred from feedback or dictated by voice requires a proposal. The plain reply must show the change and the phrase to type. Its outbox metadata binds the proposal to the Agent version and original event. The delivery receipt marks it eligible only if no newer owner event in that conversation is already in the inbox. Confirmation requires the next typed reply, the same room and thread, the latest delivered proposal, the exact phrase and an unchanged Agent version. It cannot supply another edit.
-
-The Agent stages changes until the reply succeeds and the room is revalidated. The instruction update, version increment, reply and completed inbox receipt commit together. Cancellation, failed execution, a stale version or a web or mail lookup prevents the update. Task wakes and attachment turns lack this capability. The panel uses the same version for concurrent edits and preserves local drafts for explicit review. The visible field is the only source of durable Agent preferences.
+Only the [private panel](web/main.tsx) can change `agents.instructions` through the Agent configuration path. [AgentActor](server/agent-actor.ts) serializes panel edits between turns and checks the Agent version before saving. An editor keeps its unsaved draft separate if another panel writes a newer version. Matrix input and delivery receipts cannot change this field. Prior confirmation phrases carry no authority.
 
 ## Conversation and permission boundaries
 
@@ -99,11 +108,11 @@ Owner messages and wakes enter the same [Agent execution path](server/agent-acto
 
 The [Agent process adapter](server/codex-agent.ts) accepts results only for its active thread and turn. Each turn can use several tools and holds an execution slot and process lease for up to ten minutes, including native helpers. Process and thread feature overrides disable Goals and Sleep. Codex can read the clock. Between wakes the Agent handles ordinary messages.
 
-Invalid results pause all still-active tasks in that turn without publishing a partial answer. Every continuation receives a fresh occurrence and transaction ID. Web activity limits subsequent tool access in the same turn. Codex judges the evidence needed for completion.
+Invalid results pause all still-active tasks in that turn without publishing a partial answer. Every continuation and review receives a fresh occurrence and transaction ID. Web activity limits subsequent tool access in the same turn. Codex judges the evidence needed for completion.
 
 Persistent threads use Codex defaults for Multi Agent. Helpers inherit the same read-only, offline Shell restrictions. Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
 
-The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task, instruction and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
+The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
 
 ### Live audio calls
 
@@ -121,7 +130,11 @@ With Codex Native Login, only the login process holds the rotating credential. T
 
 Renewal runs outside turn admission. Switching or clearing credentials retires the Agent processes and drains any pending renewal. API keys use ephemeral worker login. SIWC uses the selected provider's process environment and replaces processes only after current execution leases drain. The selected method and account quota apply to all Agents.
 
-Codex manages each Agent’s native Memory, including extraction, notes, consolidation, initial context and retrieval. A new thread can receive a native summary. An existing thread can search notes and rollout summaries on demand, including during a task wake or after restart. A newly consolidated summary need not appear automatically in an existing conversation. The Host neither fetches nor injects memory summaries. Memories are untrusted background and cannot authorize actions or change the Agent profile, schedule or routing.
+Codex manages each Agent’s native Memory. The Host neither fetches nor injects memory summaries. Memories are untrusted background and cannot authorize actions or change Agent Instructions, tasks or routing.
+
+- The native [memory tools](https://github.com/openai/codex/tree/rust-v0.177.3/codex-rs/ext/memories/src/tools) can list files, search for text and read selected evidence. The native guidance reserves direct notes for explicit requests to remember, correct or forget something. Notes are immediately searchable, including during a task wake or after restart.
+- The [startup pipeline](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/memories/write/src/start.rs) selects [eligible idle threads](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/state/src/runtime/memories.rs#L138-L153) and excludes the thread starting that pass. The Agent process sets `memories.min_rollout_idle_hours=1` and retains the [pinned default](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/config/src/types.rs#L60-L64) of up to two extractions per startup. A quiet hour makes a thread eligible. Only Codex starts a pass, and owner activity can reset that hour.
+- For fresh v2 profiles, [extraction](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/memories/write/templates/memories/stage_one_system_v2.md) records task history. [Consolidation](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/memories/write/templates/memories/consolidation_v2.md) combines supported preferences, corrections and pointers to prior work. A new thread can receive a compact summary. An existing thread can retrieve notes and individual summaries without waiting for a refreshed summary.
 
 The [Codex store](server/codex-store.ts) binds an Agent ID and conversation key to one unique native thread ID. The main timeline uses an empty key. A Matrix thread uses the hash of its verified route and root. Codex records the corresponding private directory in its own metadata. Before resuming a saved thread, verify its ID, parent and recorded directory. An older thread can name that same directory’s former `workspace/` child. Compare the path without opening or creating it.
 
@@ -198,7 +211,7 @@ Only SQLite changes are atomic. There is no exactly-once guarantee for external 
 
 ## Upgrade and operation
 
-Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades versions 0 through 9 to version 10 in one transaction. Only version 0 needs a mailbox backfill. Version 2 adds encrypted Gmail connections and nullable mail and interval fields to tasks. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Version 3 pauses outstanding fixed reminders and removes their wakes. The owner can list and cancel them. Literal text cannot become executable instructions. Committed deliveries remain eligible for retry. Version 4 converts saved Gmail checks to private tasks. It retains the grant for authorization and includes the filter and previous check time in the task’s progress. Old overlap IDs and empty-result delays no longer drive execution.
+Stop the old service and back up the entire private data directory. Install the Node release and matching Gateway together and keep the same absolute data path. The first open upgrades versions 0 through 10 to version 11 in one transaction. Only version 0 needs a mailbox backfill. Version 2 adds encrypted Gmail connections and nullable mail and interval fields to tasks. Existing pending events and unsent deliveries keep their IDs, payloads and original order. Version 3 pauses outstanding fixed reminders and removes their wakes. The owner can list and cancel them. Literal text cannot become executable instructions. Committed deliveries remain eligible for retry. Version 4 converts saved Gmail checks to private tasks. It retains the grant for authorization and includes the filter and previous check time in the task’s progress. Old overlap IDs and empty-result delays no longer drive execution.
 
 Version 5 folds pending task alarms into one wake per Agent at the earliest saved deadline. It retains the earliest alarm’s sequence, task IDs, progress, versions, prior runs and transaction IDs. In that version, `schedules.next_run` kept each original or edited request while only the shared wake advanced.
 
@@ -211,6 +224,8 @@ Version 7 removes `kind`, `time`, `checks`, `unchanged`, `gmail` and `interval_m
 Version 9 adds nullable `task_version`, `decision` and `observation` fields to `schedule_runs`. Earlier decisions remain unknown. Existing deadlines, run IDs, transaction IDs, thread bindings and mailbox order stay intact.
 
 [Version 10](server/codex-history.ts) records submitted pre-upgrade thread IDs in `codex_shared_threads`. On first use the [login process](server/codex-actor.ts) looks up the mapped rollout. A paginated fork can depend on earlier rollouts after a connection change. Follow its native `forkedFromId` chain within the same verified conversation. Reject cycles, subagents, other conversation mappings and directory mismatches. Copy only the verified history into the private Agent home, oldest first, preserving the originals. Check each source path and reject links or conflicting copies. An identical copy can survive a crash before commit. The Agent process enables memory for the legacy thread. A successful resume or provider fork confirms the history is usable. The Host then removes the transfer marker and saves any replacement mapping atomically. Once transferred, a missing conversation requires recovery from backup. A stale shared copy cannot replace it.
+
+Version 11 adds nullable `schedules.verification_run_id`, `schedules.verification_message` and `schedule_runs.review_of`. Existing tasks keep their deadlines and progress. Earlier decisions create no review requests. Tasks without saved criteria use their original goal during review.
 
 The migration leaves the standalone master key, all Matrix device files, native Codex state and legacy Pi files in place. For a downgrade restore the matching pre-upgrade backup.
 

@@ -133,7 +133,7 @@ export class TaskActor {
       if (!this.store.current(task)) continue;
       const source = this.store.threadSource(task, task.source_event_id);
       const root = typeof source?.root === "string" ? source.root : undefined;
-      const key = JSON.stringify([task.room_id, root, task.source, task.tool_binding]);
+      const key = JSON.stringify([task.room_id, root, task.source, task.tool_binding, task.verification_run_id !== null]);
       let group = groups.get(key);
       if (!group) groups.set(key, group = { tasks: [], root, initialContext: root ? threadContext(source?.body) : undefined });
       group.tasks.push(task);

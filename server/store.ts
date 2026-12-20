@@ -15,7 +15,7 @@ import { ScheduleStore, familyTimeZone } from "./schedules.js";
 import { CodexStore } from "./codex-store.js";
 import { prepareCodexMigration, finishCodexMigration } from "./codex-migration.js";
 
-const schemaVersion = 10;
+const schemaVersion = 11;
 
 export interface Person {
   id: string;
@@ -362,15 +362,9 @@ export class Store {
     });
   }
 
-  sent(mail: Delivery<FamilyMail, "matrix">, proposal = false) {
+  sent(mail: Delivery<FamilyMail, "matrix">) {
     this.host.receive(mail, () => {
       this.db.prepare("UPDATE outbox SET sent=1 WHERE agent_id=? AND id=?").run(mail.target, mail.key);
-      // A message already in the inbox when the proposal was delivered cannot approve it.
-      if (proposal) this.db.prepare(`UPDATE outbox SET payload=json_set(payload,'$.instruction_proposal.delivered',1)
-        WHERE agent_id=? AND id=? AND json_extract(payload,'$.instruction_proposal.event')=(
-          SELECT i.event_id FROM inbox i WHERE i.agent_id=outbox.agent_id AND i.room_id=outbox.room_id
-            AND json_extract(i.payload,'$.thread_root_id') IS json_extract(outbox.payload,'$.thread_root_id')
-          ORDER BY i.rowid DESC LIMIT 1)`).run(mail.target, mail.key);
     });
   }
   close() {

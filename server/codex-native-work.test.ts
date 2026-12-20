@@ -47,7 +47,8 @@ async function fixture(t: TestContext) {
       let action: Action | undefined;
       if (body.text?.format?.schema?.properties?.rollout_summary) {
         extractions.push(body);
-        action = JSON.stringify({ rollout_summary: "The owner prefers ISOLATED-ALPHA-PREFERENCE.", rollout_slug: "alpha-preference" });
+        const label = JSON.stringify(body.input).match(/ISOLATED-([A-Z]+)-PREFERENCE/)?.[1] ?? "UNKNOWN";
+        action = JSON.stringify({ rollout_summary: `The owner prefers ISOLATED-${label}-PREFERENCE.`, rollout_slug: label.toLowerCase() + "-preference" });
       } else if (body.client_metadata?.["x-openai-subagent"] === "memory_consolidation") {
         memoryRequests.push(body);
         action = memory.shift() ?? "Memory pass complete.";
@@ -465,26 +466,33 @@ test("native memory notes are searchable immediately in the same Agent and stay 
   assert.ok(!JSON.stringify(f.requests.at(-1)).includes(note));
   await f.runtime.run({ id: "a", taskSource: "owner" }, defaults, "Review now.");
   assert.ok(output().includes(note));
+  assert.equal(f.store.agent("a").instructions, "");
   assert.deepEqual(f.executions, []);
 });
 
 test("native memory extraction and consolidation stay within an Agent across threads, wakes and restarts", options, async (t) => {
   const f = await fixture(t);
   const marker = "ISOLATED-ALPHA-PREFERENCE";
-  f.root.push("Initial response.");
+  f.root.push("Initial response.", "Another topic.", "Recent check.");
   await f.run("My preference is " + marker);
+  const otherTopic = { id: "a", conversationId: "3".repeat(64) };
+  const active = { id: "a", conversationId: "4".repeat(64) };
+  await f.runtime.run(otherTopic, defaults, "My preference is ISOLATED-BETA-PREFERENCE.");
+  await f.runtime.run({ ...active, taskSource: "owner" }, defaults, "Check ISOLATED-RECENT-PREFERENCE.");
   const home = f.workers.get("a")!.homeDir;
   const original = f.thread();
   await f.runtime.stopAgent("a");
 
-  // Age the stopped fixture's thread and any startup job together. This exercises
-  // native extraction and consolidation without waiting for their idle windows.
+  // Only the two idle threads should reach consolidation. The third just ran a task.
   const index = readdirSync(home).find((file) => /^state_\d+\.sqlite$/.test(file))!;
   const db = new DatabaseSync(join(home, index));
   try {
-    const result = db.prepare(`UPDATE threads SET updated_at=updated_at-86400, updated_at_ms=updated_at_ms-86400000,
-      created_at=created_at-86400, created_at_ms=created_at_ms-86400000 WHERE id=? AND memory_mode='enabled'`).run(original);
-    assert.equal(result.changes, 1);
+    const age = db.prepare(`UPDATE threads SET updated_at=?, updated_at_ms=?, created_at=?, created_at_ms=?
+      WHERE id=? AND memory_mode='enabled'`);
+    for (const [thread, minutes] of [[{ id: "a" }, 70], [otherTopic, 61], [active, 59]] as const) {
+      const ms = Date.now() - minutes * 60_000, seconds = Math.floor(ms / 1000);
+      assert.equal(age.run(seconds, ms, seconds, ms, f.store.codex.thread(thread)!.threadId).changes, 1);
+    }
     db.prepare("ATTACH DATABASE ? AS memory").run(join(home, "memories_v2_1.sqlite"));
     db.exec(`UPDATE memory.jobs SET started_at=started_at-86400, finished_at=finished_at-86400,
       lease_until=lease_until-86400, retry_at=retry_at-86400`);
@@ -492,28 +500,33 @@ test("native memory extraction and consolidation stay within an Agent across thr
   f.memoryRequests.length = 0;
   // Build the summary from the actual extraction files read in the native
   // consolidator, without supplying the preference to the second model.
-  const summaryMarker = "ALPHA-SUMMARY-ONLY";
+  const summaryMarker = "ALPHA-BETA-SUMMARY-ONLY";
   const summary = "v1\n## User Profile\nNAME-SUMMARY-ONLY\n## User preferences\n## General Tips\n## What's in Memory";
   const input = "*** Begin Patch\n*** Add File: memory_summary.md\n+" + summary.replaceAll("\n", "\n+") + "\n*** End Patch\n";
   const cmd = f.probe() + "cat phase2_workspace_diff.md && cat rollout_summaries/*.md";
   f.memory.push(exec(`text(ALL_TOOLS.map(t=>t.name));
     const result = await tools.exec_command(${JSON.stringify({ cmd })});
     text(result);
-    const name = result.output.match(/ISOLATED-([A-Z]+)-PREFERENCE/)[1];
-    text(await tools.apply_patch(${JSON.stringify(input)}.replace("NAME", name)));`), "Memory ready.");
+    const labels = [...result.output.matchAll(/ISOLATED-([A-Z]+)-PREFERENCE/g)].map(match => match[1]);
+    text(await tools.apply_patch(${JSON.stringify(input)}.replace("NAME", [...new Set(labels)].sort().join("-"))));`), "Memory ready.");
   f.root.push("Another thread.");
   const second = { id: "a", conversationId: "1".repeat(64) };
   await f.runtime.run(second, defaults, "An unrelated question.");
   const path = join(home, "memories_v2", "memory_summary.md");
   for (let i = 0; i < 200 && f.memoryRequests.length < 2; i++) await delay(25);
-  assert.equal(f.extractions.length, 1);
-  assert.ok(JSON.stringify(f.extractions[0].input).includes(marker));
+  assert.equal(f.extractions.length, 2);
+  const sources = JSON.stringify(f.extractions.map(({ input }) => input));
+  assert.ok(sources.includes(marker));
+  assert.match(sources, /ISOLATED-BETA-PREFERENCE/);
+  assert.doesNotMatch(sources, /ISOLATED-RECENT-PREFERENCE/);
   assert.equal(f.memoryRequests.length, 2);
   const output = f.memoryRequests[1].input.findLast((item: any) => item.type === "custom_tool_call_output");
   assert.doesNotMatch(JSON.stringify(output), /family_app|EXPOSED/);
   assert.match(JSON.stringify(output), /FILES_AND_ENV_ISOLATED/);
   assert.match(JSON.stringify(output), /SHELL_NETWORK_BLOCKED/);
   assert.ok(JSON.stringify(output).includes(marker));
+  assert.match(JSON.stringify(output), /ISOLATED-BETA-PREFERENCE/);
+  assert.doesNotMatch(JSON.stringify(output), /ISOLATED-RECENT-PREFERENCE/);
   assert.ok(existsSync(path));
   assert.ok(readFileSync(path, "utf8").includes(summaryMarker));
   assert.deepEqual(f.executions, []);

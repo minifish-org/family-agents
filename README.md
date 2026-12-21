@@ -171,7 +171,11 @@ If a saved preference changes while you have the editor open, an untouched field
 
 Each Agent has its own [Codex memory](https://learn.chatgpt.com/docs/customization/memories?surface=app) across its main chat, Matrix threads and task checks, even when Agents share a login. A new conversation can receive a short summary. Codex can search earlier notes and conversation summaries for relevant words and read selected details when needed.
 
-You can ask the Agent to remember, correct or forget something. For example, “Remember that for travel updates I prefer the local departure time first.” Codex can save a searchable note without changing the panel. A correction or request to forget something leaves the original conversation history intact.
+In **Agent Details → Memory**, expand the read-only view to see the profile, preferences and general tips in the Agent’s current Codex summary. **Refresh** reads it again. The session count shows the largest number of distinct sessions Codex has consolidated together in a single Memory v2 update. Repeated updates to the same sessions do not add to that number.
+
+**Anyone with panel access can read this summary.** It can contain personal details. The panel omits individual notes, the conversation index and raw history. Opening the view never starts an Agent or a model turn. The count needs a running Agent process and the summary needs a loaded conversation. If a value is unavailable, try again after the Agent’s next conversation.
+
+You can ask the Agent to remember, correct or forget something. For example, “Remember that for travel updates I prefer the local departure time first.” Codex can save a searchable note before it appears in a summary. A correction or request to forget something leaves the original conversation history intact.
 
 Codex can also summarize eligible idle conversations in the background. It can recognize preferences supported by several tasks and keep one-off requests with the relevant task. Background work uses model quota and can be delayed or skipped. An Agent conversation becomes eligible after an hour of inactivity. Codex checks other eligible conversations when a session starts. It excludes the conversation starting that pass. A new message can reset the idle time. Existing threads may continue without a refreshed summary. For a rule that must apply on the next turn, use **Instructions**.
 

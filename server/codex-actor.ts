@@ -682,6 +682,18 @@ export class CodexActor implements AgentRuntime {
     return this.withAgent(agent, defaults, (worker, dir) => worker.initialize(agent, dir, defaults));
   }
 
+  /** Inspect only an existing worker. Turn admission would start processes and refresh credentials. */
+  async memory(id: string) {
+    const worker = this.agents.get(id);
+    const current = () => !this.closed && !this.deactivating && !this.authChanging &&
+      !this.stoppingAgents.has(id) && this.agents.get(id) === worker && !worker?.retired;
+    const unavailable = () => new AppError(503, "Codex memory is unavailable for this Agent. Try again shortly.");
+    if (!worker || !current()) throw unavailable();
+    const result = await worker.memory(id).catch(() => { throw unavailable(); });
+    if (!current() || (result.consolidated_sessions === null && result.summary === null)) throw unavailable();
+    return result;
+  }
+
   run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, media: MediaInput[] = []): Promise<RuntimeReply> {
     return this.withAgent(agent, defaults, (worker, dir, model, check) =>
       worker.run(agent, dir, defaults, model, text, media, check));

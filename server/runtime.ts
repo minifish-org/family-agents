@@ -47,6 +47,11 @@ export interface RuntimeModel {
   input_modalities: readonly string[];
   available: boolean;
 }
+/** A live, read-only view. Missing values are distinct from zero and an empty summary. */
+export interface RuntimeMemory {
+  consolidated_sessions: number | null;
+  summary: { title: string; text: string }[] | null;
+}
 /** One live, audio-only WebRTC negotiation. Never persist either description. */
 export interface RuntimeCall {
   id: string;
@@ -64,6 +69,7 @@ export interface AgentRuntime {
     thinking_levels: readonly string[];
   }>;
   initializeAgent(agent: RuntimeAgent, defaults: RuntimeDefaults): Promise<void>;
+  memory(id: string): Promise<RuntimeMemory>;
   run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, media?: MediaInput[]): Promise<RuntimeReply>;
   call(agent: RuntimeAgent, defaults: RuntimeDefaults, call: RuntimeCall): Promise<void>;
   stopAgent(id: string): Promise<void>;

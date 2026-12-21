@@ -4,18 +4,22 @@ import { readOnlyToolDefinitions } from "./app-tools.js";
 import { familyTimeZone, scheduleLocalTime } from "./schedules.js";
 import { taskResultSchema } from "./task-execution.js";
 import { AppError } from "./validation.js";
-import { codexFeatures, type CodexConnection } from "./codex-client.js";
+import { codexFeatures, verifyAgentHome, type CodexConnection } from "./codex-client.js";
 import { realtime } from "./codex-realtime.js";
 import { verifyThread } from "./codex-history.js";
 import type { CodexTokens } from "./codex-tokens.js";
 import type { CodexAuthMethod } from "./codex-store.js";
 import { generatedImage, MAX_GENERATED_IMAGE_BYTES } from "./codex-image.js";
 import type { RuntimeToolServer, RuntimeToolLease } from "./runtime-tool-server.js";
-import type { MediaInput, RuntimeAgent, RuntimeAttachment, RuntimeCall, RuntimeDefaults, RuntimeReply } from "./runtime.js";
+import type { MediaInput, RuntimeAgent, RuntimeAttachment, RuntimeCall, RuntimeDefaults, RuntimeMemory, RuntimeReply } from "./runtime.js";
 import type { Model } from "./generated/codex/v2/Model.js";
 import type { LoginAccountResponse } from "./generated/codex/v2/LoginAccountResponse.js";
 import type { ThreadMemoryModeSetResponse } from "./generated/codex/v2/ThreadMemoryModeSetResponse.js";
 import type { ThreadMemoryModeSetParams } from "./generated/codex/v2/ThreadMemoryModeSetParams.js";
+import type { ThreadMemoryReadParams } from "./generated/codex/v2/ThreadMemoryReadParams.js";
+import type { ThreadMemoryReadResponse } from "./generated/codex/v2/ThreadMemoryReadResponse.js";
+import type { MemoryStatusParams } from "./generated/codex/v2/MemoryStatusParams.js";
+import type { MemoryStatusResponse } from "./generated/codex/v2/MemoryStatusResponse.js";
 import type { ThreadStartParams } from "./generated/codex/v2/ThreadStartParams.js";
 import type { ThreadStartResponse } from "./generated/codex/v2/ThreadStartResponse.js";
 import type { ThreadResumeParams } from "./generated/codex/v2/ThreadResumeParams.js";
@@ -89,6 +93,23 @@ type Environment = {
   privatePaths: RegExp;
   sanitizeError(error: unknown): string;
 };
+
+// The native topic index contains private task descriptions, filenames and thread IDs.
+// Only the human-readable profile sections belong on the shared panel.
+function memorySections(summary: string): RuntimeMemory["summary"] {
+  const sections: NonNullable<RuntimeMemory["summary"]> = [];
+  let recognized = false;
+  for (const part of summary.split(/^[ \t]*##[ \t]+/m).slice(1)) {
+    const [title, ...lines] = part.split(/\r?\n/);
+    if (!/^(User Profile|User preferences|General Tips)$/i.test(title.trim())) break;
+    recognized = true;
+    const text = lines
+      .filter((line) => !/rollout_summaries\/|thread_id\s*=|\b(?:password|api[_ -]?key|client[_ -]?secret|(?:access|refresh)[_ -]?token)["']?\s*[:=]/i.test(line))
+      .join("\n").trim();
+    if (text) sections.push({ title: title.trim(), text });
+  }
+  return recognized ? sections : null;
+}
 
 /** One Agent process owns its main timeline, Matrix threads, helpers and memory. */
 export class CodexAgent {
@@ -298,6 +319,36 @@ export class CodexAgent {
     // Empty threads have no persistent rollout until their first turn.
     if (this.store.codex.thread(agent)?.submitted)
       await this.loadSession(agent, dir, defaults);
+  }
+
+  async memory(id: string): Promise<RuntimeMemory> {
+    verifyAgentHome(this.client.homeDir);
+    // Memory is shared across this Agent's conversations. Prefer the main one,
+    // but a Matrix thread may be the only loaded session. Never resume one here.
+    const loaded = [...this.sessions.entries()].filter(([, s]) => s.submitted);
+    const [dir, session] = loaded.find(([, s]) => !s.conversationId) ?? loaded[0] ?? [];
+    const checkSession = () => {
+      if (!session) return;
+      const saved = this.store.codex.thread({ id, conversationId: session.conversationId });
+      if (this.sessions.get(dir) !== session || !saved?.submitted || saved.threadId !== session.threadId)
+        throw new Error("The memory session changed.");
+    };
+    checkSession();
+    const [status, read] = await Promise.all([
+      this.request<MemoryStatusResponse>("memory/status", {} satisfies MemoryStatusParams).catch(() => null),
+      session ? this.request<ThreadMemoryReadResponse>("thread/memory/read",
+        { threadId: session.threadId } satisfies ThreadMemoryReadParams).catch(() => null) : null,
+    ]);
+    this.checkConnection();
+    verifyAgentHome(this.client.homeDir);
+    checkSession();
+    const count = status?.v2ConsolidatedThreads;
+    const summary = read?.summary;
+    return {
+      consolidated_sessions: typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : null,
+      summary: typeof summary === "string" && Buffer.byteLength(summary) <= 65536
+        ? memorySections(this.env.sanitizeError(summary)) : null,
+    };
   }
 
   private async unloadSession(dir: string) {

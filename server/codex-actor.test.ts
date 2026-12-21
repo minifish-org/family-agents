@@ -534,6 +534,78 @@ test("private state directories and thread mappings cannot alias another owner",
   } finally { await f.close(); }
 });
 
+test("panel memory reads only the requested worker and its verified live session", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  await assert.rejects(f.runtime.memory("a"), /unavailable/);
+  assert.equal(f.client.workers.size, 0);
+  await f.runtime.initializeAgent({ id: "a" }, defaults);
+  const worker = f.client.workers.get("a")!;
+  const original = worker.request.bind(worker);
+  const reads: unknown[] = [];
+  let status: unknown = { v2ConsolidatedThreads: 0, v2Ready: true };
+  const template = "v1\n\n## User Profile\n\n## User preferences\n\n## General Tips\n\n## What's in Memory\n";
+  let summary: unknown = template;
+  worker.request = async <T>(method: string, params: unknown) => {
+    if (method === "memory/status") {
+      reads.push(params);
+      if (status instanceof Error) throw status;
+      return status as T;
+    }
+    if (method === "thread/memory/read") {
+      reads.push(params);
+      return { summary, private: "PRIVATE" } as T;
+    }
+    return original<T>(method, params);
+  };
+  assert.deepEqual(await f.runtime.memory("a"), { consolidated_sessions: 0, summary: null });
+  assert.deepEqual(reads.splice(0), [{}]);
+  assert.equal(f.store.codex.thread({ id: "a" }), undefined);
+  f.client.onTurn = (params, turnId) => f.client.complete(params.threadId, turnId, "OK");
+  for (const agent of [{ id: "a" }, { id: "a", conversationId: "f".repeat(64) }, { id: "b" }])
+    await f.runtime.run(agent, defaults, "Hello");
+  const main = f.store.codex.thread({ id: "a" })!;
+  const calls = f.client.calls.length;
+  assert.deepEqual(await f.runtime.memory("a"), { consolidated_sessions: 0, summary: [] });
+  assert.deepEqual(reads.splice(0), [{}, { threadId: main.threadId }]);
+  status = { v2ConsolidatedThreads: 7, v2Ready: false, private: "PRIVATE" };
+  summary = template.replace("## General Tips",
+    "Prefers metric units.\n- client_secret: PRIVATE\n- rollout_summaries/PRIVATE.md\n## General Tips\nfixture-original-key " + worker.homeDir)
+    + "### PRIVATE\n- rollout_summaries/PRIVATE.md — private task details; thread_id=PRIVATE\n## User Profile\nPRIVATE";
+  const visible = [{ title: "User preferences", text: "Prefers metric units." },
+    { title: "General Tips", text: "[redacted] [private path]" }];
+  assert.deepEqual(await f.runtime.memory("a"), { consolidated_sessions: 7, summary: visible });
+  status = new Error("PRIVATE");
+  assert.deepEqual(await f.runtime.memory("a"), { consolidated_sessions: null, summary: visible });
+  status = { v2ConsolidatedThreads: -2 };
+  summary = { arbitrary: "PRIVATE" };
+  await assert.rejects(f.runtime.memory("a"), /unavailable/);
+  assert.equal(f.client.calls.length, calls, "no login, turn, other worker or additional RPC");
+  assert.deepEqual(f.store.codex.thread({ id: "a" }), main);
+  assert.equal(f.store.agent("a").instructions, "");
+  status = { v2ConsolidatedThreads: 2 };
+  summary = "## User Profile\nPRIVATE";
+  const pending = f.runtime.memory("a");
+  f.store.codex.saveThread({ id: "a" }, "replacement", true);
+  await assert.rejects(pending, /unavailable/);
+});
+
+test("a stopped worker cannot return a late memory summary or restart itself", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  f.client.onTurn = (params, id) => f.client.complete(params.threadId, id, "OK");
+  await f.runtime.run({ id: "a" }, defaults, "Hello");
+  const worker = f.client.workers.get("a")!;
+  const delayed = Promise.withResolvers<{ summary: string }>();
+  worker.request = async <T>(method: string) => (method === "memory/status"
+    ? { v2ConsolidatedThreads: 1 } : await delayed.promise) as T;
+  const reading = assert.rejects(f.runtime.memory("a"), /unavailable/);
+  await f.runtime.stopAgent("a");
+  delayed.resolve({ summary: "## User Profile\nPRIVATE" });
+  await reading;
+  assert.equal(f.client.workers.size, 0);
+});
+
 test("an Agent never accepts another home, linked memory or a worker credential file", async (t) => {
   const f = fixture();
   t.after(() => f.close());
@@ -557,6 +629,8 @@ test("an Agent never accepts another home, linked memory or a worker credential 
     const path = join(memories, "memory_summary.md");
     link(foreign, path);
     await assert.rejects(run("a"), /unsafe/);
+    await assert.rejects(f.runtime.memory("a"), /unavailable/);
+    assert.ok(!f.client.calls.some(({ method }) => method === "memory/status"));
     unlinkSync(path);
   }
   writeFileSync(join(home, "auth.json"), "untrusted credential");

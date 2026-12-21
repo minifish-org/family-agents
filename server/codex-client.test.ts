@@ -118,6 +118,25 @@ test("Codex process crash rejects all work and a later request reconnects withou
   } finally { await f.close(); }
 });
 
+test("panel reads never start a Codex process or interrupt other requests on timeout", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  let disconnects = 0;
+  f.client.on("disconnect", () => disconnects++);
+  await assert.rejects(f.client.request("memory/status", {}), /unavailable/);
+  await f.client.start();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const status = assert.rejects(f.client.request("memory/status", {}), /timed out/);
+    const summary = assert.rejects(f.client.request("thread/memory/read", { threadId: "one" }), /timed out/);
+    const work = f.client.request("echo", { value: "still running" });
+    t.mock.timers.tick(5000);
+    await Promise.all([status, summary]);
+    assert.deepEqual(await work, { value: "still running" });
+    assert.equal(disconnects, 0);
+  } finally { t.mock.timers.reset(); }
+});
+
 test("Codex invalid framing and timeouts disconnect safely instead of replaying requests", async (t) => {
   const f = fixture();
   try {

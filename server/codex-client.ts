@@ -63,18 +63,26 @@ export function agentDirectory(dataDir: string, id: string) {
 export function agentHome(dataDir: string, id: string) {
   const root = agentDirectory(dataDir, id);
   const home = privateDirectory(root, "home");
+  verifyAgentHome(home, true);
+  return home;
+}
+
+/** Panel reads must not create directories or change their permissions. */
+export function verifyAgentHome(home: string, prepare = false) {
   const unsafe = () => new AppError(503, "The private Agent home is unsafe. Check its native files and remove links or credentials.");
-  if (lstatSync(join(home, "auth.json"), { throwIfNoEntry: false })) throw unsafe();
+  if (realpathSync(home) !== home || lstatSync(join(home, "auth.json"), { throwIfNoEntry: false })) throw unsafe();
   for (const name of ["sessions", "memories", "memories_v2"]) {
-    if (!lstatSync(join(home, name), { throwIfNoEntry: false })) continue;
-    const dir = privateDirectory(home, name);
+    const dir = join(home, name);
+    const entry = lstatSync(dir, { throwIfNoEntry: false });
+    if (!entry) continue;
+    if (prepare) privateDirectory(home, name);
+    else if (!entry.isDirectory() || (process.getuid && entry.uid !== process.getuid())) throw unsafe();
     if (name === "sessions") continue;
     for (const file of ["memory_summary.md", "MEMORY.md"]) {
       const info = lstatSync(join(dir, file), { throwIfNoEntry: false });
       if (info && (!info.isFile() || info.nlink !== 1 || (process.getuid && info.uid !== process.getuid()))) throw unsafe();
     }
   }
-  return home;
 }
 
 // A thread override replaces the features table. Reuse the safety settings
@@ -248,11 +256,13 @@ export class CodexClient extends EventEmitter implements CodexConnection {
   }
 
   async request<T = unknown>(method: string, params: unknown = null): Promise<T> {
-    await this.start();
-    return this.sendRequest<T>(method, params);
+    const inspect = method === "memory/status" || method === "thread/memory/read";
+    if (!inspect) await this.start();
+    else if (!this.initialized) throw new Error("Codex memory is unavailable.");
+    return this.sendRequest<T>(method, params, inspect);
   }
 
-  private sendRequest<T>(method: string, params: unknown): Promise<T> {
+  private sendRequest<T>(method: string, params: unknown, inspect = false): Promise<T> {
     const child = this.child;
     if (!child) return Promise.reject(new Error("Codex App Server is disconnected."));
     const id = this.nextId++;
@@ -261,9 +271,15 @@ export class CodexClient extends EventEmitter implements CodexConnection {
       ? params.modelProvider : undefined;
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
+        // A slow panel read must never terminate a conversation on the same connection.
+        if (inspect) {
+          this.pending.delete(id);
+          reject(new Error("Codex memory read timed out."));
+          return;
+        }
         // A timed-out request may already have executed. Tear down the connection; never replay it.
         this.fail(child, new Error("Codex App Server request timed out. The operation was not retried."));
-      }, this.options.requestTimeoutMs ?? 30_000);
+      }, this.options.requestTimeoutMs ?? (inspect ? 5000 : 30_000));
       timer.unref();
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject, timer, resumeProvider });
       try {

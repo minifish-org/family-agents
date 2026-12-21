@@ -168,6 +168,47 @@ function fixture(connected = true) {
   };
 }
 
+test("only an explicit memory read returns the selected Agent's summary and count", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  const app = createApp(f.family);
+  const view = { consolidated_sessions: 4, summary: [{ title: "User preferences", text: "Metric units" }] };
+  const reads: string[] = [];
+  f.family.codex.memory = async (id) => { reads.push(id); return view; };
+  const path = "/api/agents/a/memory";
+  const before = f.store.agent("a");
+  for (const route of ["/api/health", "/api/people", "/api/agents", "/api/agents/a"]) {
+    const response = await app.request(route);
+    assert.doesNotMatch(await response.text(), /Metric units|consolidated_sessions/);
+  }
+  for (const method of ["POST", "PUT", "DELETE"])
+    assert.equal((await app.request(path, { method })).status, 404);
+  assert.equal((await app.request(path, { headers: { "Sec-Fetch-Site": "cross-site" } })).status, 403);
+  assert.equal((await app.request("/api/agents/unknown/memory")).status, 404);
+  assert.deepEqual(reads, []);
+  const response = await app.request(path + "?threadId=other&agentId=b");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("cross-origin-resource-policy"), "same-origin");
+  assert.deepEqual(await response.json(), view);
+  assert.deepEqual(reads, ["a"]);
+  assert.deepEqual(f.store.agent("a"), before);
+  assert.equal(f.calls.runs + f.calls.initializations, 0);
+  assert.equal(f.gateway.calls.length, 0);
+
+  const started = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<typeof view>();
+  f.family.codex.memory = () => { started.resolve(); return ready.promise; };
+  const pending = app.request(path);
+  await started.promise;
+  f.store.db.prepare("UPDATE agents SET desired=0,version=version+1 WHERE id='a'").run();
+  ready.resolve(view);
+  const stale = await pending;
+  assert.equal(stale.status, 409);
+  assert.doesNotMatch(await stale.text(), /Metric units/);
+  assert.equal((await app.request(path)).status, 503);
+});
+
 test("runtime readiness alone cannot mark a Matrix account connected", async () => {
   const f = fixture(false);
   try {

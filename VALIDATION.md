@@ -2,6 +2,14 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Read-only Agent memory
+
+On 21 December 2026, all 335 Node tests passed with the release Gateway and Codex CLI 0.177.3. All 37 Rust tests passed. TypeScript checks and the production build passed. A disposable installation started on loopback and reported ready.
+
+The [native test](server/codex-native-work.test.ts) consolidated two synthetic conversations. The panel read the resulting summary and count from a loaded Matrix thread while the main conversation was unloaded. The loaded set and model request count stayed unchanged. A second Agent reported zero sessions and no profile. The [adapter tests](server/codex-actor.test.ts) covered redaction, empty templates, unavailable values, linked files, changed mappings and late responses. A [timed-out read](server/codex-client.test.ts) left the process connected.
+
+Chromium exercised the built panel with synthetic data at 1250, 375 and 320 pixels. Expanding and refreshing memory preserved an unsaved Instructions draft. A delayed response could not appear under a different Agent. The list refresh did not fetch summaries and a version change closed the view. HTML in a summary remained plain text. The [API tests](server/family.test.ts) verified read-only access and uncached responses.
+
 ## Tool visibility in saved conversations
 
 On 21 December 2026, a [native regression](server/runtime-tools-native.test.ts) with Codex CLI 0.177.3 checked the tool declaration sent to the model before its first call. With deferred discovery, a scripted call could list and use an authorized tool even when the declaration omitted it. Disabling deferral for the local bridge exposed the allowed names immediately. The test checks the latest declaration after a change of permissions, including a mail wake, a completion review and a disconnect.

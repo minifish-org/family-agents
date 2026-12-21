@@ -183,6 +183,12 @@ export function createApp(m: FamilyAgents) {
   app.get("/api/agents/:id", (c) =>
     c.json(m.public(m.store.agent(c.req.param("id")))),
   );
+  app.get("/api/agents/:id/memory", async (c) => {
+    c.header("Cross-Origin-Resource-Policy", "same-origin");
+    if (c.req.header("Sec-Fetch-Site") === "cross-site")
+      throw new AppError(403, "Open the control panel directly to view memory.");
+    return c.json(await m.memory(c.req.param("id")));
+  });
   app.post("/api/agents", async (c) =>
     c.json(await m.create(await c.req.json()), 201),
   );

@@ -531,6 +531,21 @@ test("native memory extraction and consolidation stay within an Agent across thr
   assert.ok(readFileSync(path, "utf8").includes(summaryMarker));
   assert.deepEqual(f.executions, []);
 
+  // The main conversation is unloaded. A panel read uses the existing Matrix
+  // thread and the native count, without starting a turn or loading history.
+  const before = await f.loaded();
+  const requests = f.requests.length;
+  // The native job commits the count after writing the new summary.
+  let view = await f.runtime.memory("a");
+  for (let i = 0; i < 100 && view.consolidated_sessions === 0; i++) {
+    await delay(50);
+    view = await f.runtime.memory("a");
+  }
+  assert.deepEqual(view.summary, [{ title: "User Profile", text: summaryMarker }]);
+  assert.equal(view.consolidated_sessions, 2);
+  assert.deepEqual(await f.loaded(), before);
+  assert.equal(f.requests.length, requests);
+
   const search = exec('text(await tools.memories__search({queries:["prefers"],path:"rollout_summaries"}));');
   const cited = `Follow-up.
 <oai-mem-citation>
@@ -559,6 +574,9 @@ ${original}
   assert.equal(summaryCount(), 0, "a wake must not push the combined summary to an existing thread");
   assert.match(JSON.stringify(f.requests.at(-1).input), /CURRENT-PROFILE/);
   await f.runtime.run({ id: "b" }, defaults, "Is anything remembered?");
+  const otherView = await f.runtime.memory("b");
+  assert.equal(otherView.consolidated_sessions, 0);
+  assert.ok(!otherView.summary?.length);
   assert.ok(!JSON.stringify(f.requests.at(-1)).includes(marker));
   assert.ok(!JSON.stringify(f.requests.at(-1)).includes(summaryMarker));
   const other = f.workers.get("b")!.homeDir;

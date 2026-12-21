@@ -99,6 +99,16 @@ export class FamilyAgents {
     return this.send(id, { type: "edit", body }) as Promise<Agent>;
   }
 
+  async memory(id: string) {
+    this.checkTransition();
+    const agent = this.store.agent(id);
+    if (!agent.desired) throw new AppError(503, "Start this Agent to view its memory.");
+    const memory = await this.store.host.track(this.codex.memory(id));
+    this.checkTransition();
+    this.store.checkVersion(id, agent.version);
+    return memory;
+  }
+
   async lifecycle(id: string, op: Lifecycle, version: unknown) {
     this.checkTransition();
     return this.send(id, { type: "lifecycle", op, version });

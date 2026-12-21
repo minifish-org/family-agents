@@ -5,6 +5,7 @@ import familyIcon from "./icon.svg";
 import { InstallApp } from "./install-app";
 import { api, ApiError, errorText } from "./api";
 import { GmailSettings } from "./gmail";
+import { AgentMemory } from "./memory";
 
 type Person = { id: string; matrix_id: string; display_name: string };
 type Agent = {
@@ -14,6 +15,7 @@ type Agent = {
   display_name: string;
   avatar: string | null;
   instructions: string;
+  desired: number;
   status: "Running" | "Stopped" | "Error";
   error?: string | null;
   version: number;
@@ -216,6 +218,7 @@ function AgentEditor({
   onChanged: () => void;
 }) {
   const [agent, setAgent] = useState(initialAgent);
+  const current = agent && initialAgent && (agent.version > initialAgent.version ? agent : initialAgent);
   const [matrixId, setMatrixId] = useState(initialAgent?.matrix_id ?? "");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState(
@@ -399,6 +402,9 @@ function AgentEditor({
         </div>
       )}
       {agent?.error && <Alert>{agent.error}</Alert>}
+      {current && current.matrix_id === agent?.matrix_id && (
+        <AgentMemory key={current.version} agentId={current.id} stopped={!current.desired} />
+      )}
       <form onSubmit={submit}>
         <label>
           Matrix ID
@@ -477,7 +483,7 @@ function AgentEditor({
             placeholder="You are a helpful assistant…"
           />
         </label>
-        <p className="hint">Only this panel can change Instructions. Changes apply from the next message or task check. Codex manages this Agent’s memory separately. Keep private details out of this shared panel.</p>
+        <p className="hint">Only this panel can change Instructions. Changes apply from the next message or task check. Keep private details out of this shared panel.</p>
         {review && (
           <Alert>
             Instructions changed while you were editing. Your draft is above.
@@ -1369,7 +1375,8 @@ function App() {
       )}
       {editor && (
         <AgentEditor
-          agent={editor === "new" ? null : agents.find((agent) => agent.id === editor.id) ?? editor}
+          key={editor === "new" ? "new" : editor.id}
+          agent={editor === "new" ? null : agents.find((agent) => agent.id === editor.id) ?? null}
           personId={personId}
           onClose={() => setEditor(null)}
           onChanged={() => void loadAgents()}

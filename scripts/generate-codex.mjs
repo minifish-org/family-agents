@@ -17,6 +17,7 @@ const roots = [
     "GetAccountParams", "GetAccountResponse", "LoginAccountParams", "LoginAccountResponse",
     "ChatgptAuthTokensRefreshParams", "ChatgptAuthTokensRefreshResponse",
     "ThreadMemoryModeSetParams", "ThreadMemoryModeSetResponse",
+    "ThreadMemoryReadParams", "ThreadMemoryReadResponse", "MemoryStatusParams", "MemoryStatusResponse",
     "LogoutAccountResponse", "CancelLoginAccountParams", "CancelLoginAccountResponse",
     "ItemCompletedNotification", "ItemStartedNotification", "AgentMessageDeltaNotification",
     "TurnCompletedNotification", "ErrorNotification",

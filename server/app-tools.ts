@@ -24,7 +24,7 @@ const taskRef = {
 };
 export const familyToolDefinitions: RuntimeToolDefinition[] = [
   {
-    name: taskNames.create, description: "Schedules an Agent wake for an explicit owner request. Returns the saved check time.",
+    name: taskNames.create, description: "Schedules the Agent to return to this conversation for owner-requested reminders, follow-ups or recurring checks. Returns the saved check time.",
     inputSchema: object(taskFields, ["text", "completion_criteria"]),
   },
   {

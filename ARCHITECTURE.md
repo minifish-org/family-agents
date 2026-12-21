@@ -98,7 +98,9 @@ The proposal survives a restart before review. Claiming a review checks the orig
 | `input` | The owner message and any supported media, or a wake's UTC time and due task records with their local times |
 | `outputSchema` | The [decision format](server/task-execution.ts) for a wake only |
 
-Codex can reuse unchanged entries as the clock advances. An instruction edit preserves the Matrix connection and native history. Tool discovery uses the scoped MCP catalog, with descriptions and parameter schemas. The bridge authorizes each invocation in code. A wake's scope comes from the verified claims, regardless of any text in the input.
+Codex can reuse unchanged entries as the clock advances. An instruction edit preserves the Matrix connection and native history. Resuming a thread can retain old developer messages. Native compaction rebuilds the active context using the thread's current configuration.
+
+The [loopback bridge](server/runtime-tool-server.ts) sets `omit_tools_from = ["deferred"]` so Codex includes the authorized tools and their schemas in its initial tool declarations. The model can see them before its first call and choose whether to use them. The bridge checks permissions on every invocation. A wake's scope comes from the verified claims.
 
 Only the [private panel](web/main.tsx) can change `agents.instructions` through the Agent configuration path. [AgentActor](server/agent-actor.ts) serializes panel edits between turns and checks the Agent version before saving. An editor keeps its unsaved draft separate if another panel writes a newer version. Matrix input and delivery receipts cannot change this field. Prior confirmation phrases carry no authority.
 

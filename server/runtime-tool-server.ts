@@ -124,6 +124,8 @@ export class RuntimeToolServer {
         mcp_servers: { family_app: {
           url: `http://127.0.0.1:${port}/mcp`, http_headers: { Authorization: `Bearer ${token}` },
           enabled: true, required: true, default_tools_approval_mode: "approve", tool_timeout_sec: 120,
+          // Include this turn's small catalog in Codex's initial tool declarations.
+          omit_tools_from: ["deferred"],
           enabled_tools: registration.tools.definitions.map((tool) => tool.name),
         } },
       },

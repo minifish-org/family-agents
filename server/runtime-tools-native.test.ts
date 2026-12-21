@@ -23,6 +23,15 @@ test("native application tools upgrade existing history, rotate run capabilities
   const taskNames = familyToolDefinitions.map((tool) => tool.name).sort();
   const mailNames = readOnlyToolDefinitions.map((tool) => tool.name).sort();
   const visibleTools = (output: string) => (output.match(/(?:task|gmail)_[a-z_]+|instructions_update|send_image|send_file/g) ?? []).sort();
+  // A resumed thread can contain earlier tool sets. Only the latest exec declaration applies.
+  const inlineTools = (body: any) => {
+    const updates = body.input.filter((item: any) => item.type === "additional_tools");
+    const executors = [body, ...updates].flatMap((item) => item.tools ?? [])
+      .filter((ns) => ns.name === "functions").flatMap((ns) => ns.tools);
+    const exec = executors.findLast((tool) => tool.name === "exec");
+    assert.ok(exec);
+    return [...new Set(Array.from(String(exec.description).matchAll(/mcp__family_app__(\w+)/g), (match) => match[1]))].sort();
+  };
   const developerMessages = (body: any): string[] => body.input
     .filter((item: any) => item.type === "message" && item.role === "developer")
     .flatMap((item: any) => item.content.map((part: any) => part.text));
@@ -166,6 +175,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.match(first.text, /task-A/);
     assert.equal(mapping().threadId, original, "application tool setup must preserve the original native thread");
     assert.equal(requests.length, 3, "upgrading tools must not replay a model turn");
+    assert.deepEqual(inlineTools(requests[1]), ["task_list"]);
     assert.match(latestInstructions(requests[1]), /Start with the date/);
     assert.doesNotMatch(latestInstructions(requests[1]), /task_list/);
     const retired = configurations.at(-1);
@@ -197,6 +207,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(JSON.parse(scheduled.text).tasks[0].status, "ask");
     assert.equal(configurations.length, 3, "an unconnected wake has no application tools");
     const offline = requests.at(-1);
+    assert.deepEqual(inlineTools(offline), []);
     assert.match(latestInstructions(offline), /Use short headings/);
     assert.deepEqual(offline.text.format.schema, taskResultSchema);
     const available = offline.input.find((item: any) => item.type === "custom_tool_call_output" && item.call_id === "offline-tools");
@@ -287,7 +298,9 @@ test("native application tools upgrade existing history, rotate run capabilities
     });
     let id: string | undefined;
     for (const [index, text] of [...taskPrograms.keys()].entries()) {
+      const firstRequest = requests.length;
       await send("$task-" + index, text);
+      assert.deepEqual(inlineTools(requests[firstRequest]), taskNames);
       id ??= store.schedules.list(scope)[0]?.id;
       assert.ok(id, "the native tool created a task");
       const saved = store.schedules.get(scope, id)!;
@@ -404,6 +417,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.ifError(fixtureError);
     assert.equal(requests.length, count + 2);
     const [wake, answerWithTools] = requests.slice(count);
+    assert.deepEqual(inlineTools(wake), mailNames);
     assert.equal(metadataOf(wake).thread_id, ownerTurn.thread_id);
     assert.notEqual(metadataOf(wake).turn_id, ownerTurn.turn_id);
     assert.equal(metadataOf(answerWithTools).turn_id, metadataOf(wake).turn_id);
@@ -429,6 +443,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.ifError(fixtureError);
     assert.equal(requests.length, count + 3);
     const review = requests.at(-1);
+    assert.deepEqual(inlineTools(review), mailNames);
     assert.equal(metadataOf(review).thread_id, ownerTurn.thread_id);
     assert.notEqual(metadataOf(review).turn_id, metadataOf(wake).turn_id);
     assert.deepEqual(review.text.format.schema, taskResultSchema);
@@ -454,7 +469,9 @@ test("native application tools upgrade existing history, rotate run capabilities
       assert.equal(metadataOf(request).thread_id, ownerTurn.thread_id);
       assert.equal(request.text?.format?.schema, undefined);
       const result = request.input.findLast((item: any) => item.type === "custom_tool_call_output");
-      return visibleTools(JSON.stringify(result.output));
+      const names = visibleTools(JSON.stringify(result.output));
+      assert.deepEqual(inlineTools(requests[index]), names, "tools visible before the first call must match ALL_TOOLS");
+      return names;
     };
     assert.deepEqual(await ownerTools("$follow", "What did you find?"), [...taskNames, ...mailNames].sort());
     assert.match(JSON.stringify(requests.at(-1).input), /Private receipt body/);
@@ -529,6 +546,7 @@ test("native application tools upgrade existing history, rotate run capabilities
       },
     };
     const renamedReply = await runtime.run({ id: "b", tools: renamed }, defaults, question);
+    assert.deepEqual(inlineTools(requests.at(-2)), ["find_letters", "open_letter"]);
     assert.ifError(fixtureError);
     assert.deepEqual(calls, [["find_letters", { query: "subject:parcel" }], ["open_letter", { message_id: "demo" }]]);
     assert.match(renamedReply.text, /Found the parcel$/);

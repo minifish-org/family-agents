@@ -30,6 +30,7 @@ test("application MCP capabilities isolate runs, retire old tokens, and deduplic
     const a = endpoint(first);
     assert.equal(a.server.default_tools_approval_mode, "approve");
     assert.equal(a.server.enabled, true);
+    assert.deepEqual(a.server.omit_tools_from, ["deferred"]);
     assert.deepEqual(a.server.enabled_tools, ["fixture_action"]);
     const child: any = await (await a.call(1, "fixture_action", {}, "child")).json();
     assert.equal(child.result.isError, true);

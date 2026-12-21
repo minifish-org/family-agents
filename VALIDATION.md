@@ -2,6 +2,12 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Tool visibility in saved conversations
+
+On 21 December 2026, a [native regression](server/runtime-tools-native.test.ts) with Codex CLI 0.177.3 checked the tool declaration sent to the model before its first call. With deferred discovery, a scripted call could list and use an authorized tool even when the declaration omitted it. Disabling deferral for the local bridge exposed the allowed names immediately. The test checks the latest declaration after a change of permissions, including a mail wake, a completion review and a disconnect.
+
+In a disposable thread, resuming without developer instructions left the previous developer message in the active context. One native `thread/compact/start` followed by a restart preserved the thread and earlier user input, with the obsolete developer message absent from the new context. The compaction endpoint and model replies were simulated.
+
 ## Agent wake timing and native memory
 
 On 20 December 2026 UTC, 329 Node tests and 36 Rust tests passed with the release Gateway and Codex CLI 0.177.3. TypeScript checks and the production build passed. A disposable installation returned `ready` on two starts. SQLite quick checks and foreign key checks passed both times.

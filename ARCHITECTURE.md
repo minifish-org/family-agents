@@ -54,13 +54,13 @@ Only work that must survive a restart enters this mailbox. Typing, RPC frames, v
 
 ## How task checks determine the Agent wake
 
-Codex checks `task_list` before creating a new goal. In the same owner turn it derives checkable `completion_criteria` from the requested outcome, including any explicit constraints. Creating a task or replacing its goal requires those criteria. A timing change alone preserves them. Each pending task has a `next_check` and a `local_time`. When two goals can share work and the owner’s timing permits, Codex can copy the first task’s exact `next_check` into `at` on `task_create`. Each goal keeps its own ID, instructions, completion criteria and progress.
+Creating a task or replacing its goal requires checkable `completion_criteria` derived from the owner's request. A timing change alone preserves them. Codex decides whether to look up existing tasks, share work or align checks. Each pending task has its own ID, goal, criteria, progress, `next_check` and `local_time`. A reminder uses the same Agent turn and completion review as any other goal. The clock cannot send a saved string directly to Matrix.
 
 [ScheduleStore](server/schedules.ts) treats each requested time as a lower bound. A new check, explicit change of time, resume or continuation waits at least 61 minutes after commit. Round the later of those two times forward to the first ten-minute boundary in the task’s local timezone. Preserve an exact boundary. A pending edit without a timing change keeps the saved deadline. Editing a review drops the proposal and schedules an ordinary check.
 
 The minimum interval is shared by all tasks for an Agent. When recomputing its alarm, look up the last versioned run in the recent portion of the `schedule_runs.updated` index. Move unreserved ordinary checks inside that interval to the first allowed boundary in each task’s zone. A turn finishing at 08:01 moves an 08:10 check to 09:10. A review finishing at 08:12 can move it again to 09:20. This applies to released reservations as well. Groups already reserved for the same wake keep their occurrences. Other Agents and ordinary owner messages are independent.
 
-The shared `agent_wake` is `min(schedules.next_run)` over pending tasks without a reservation for that Agent. If two inbox checks are due together and a third task is due tomorrow at 08:00, only the inbox checks enter the scheduled prompt. Once both completions pass review, the alarm moves to 08:00. If no checks remain, the mailbox has no wake.
+The shared `agent_wake` is `min(schedules.next_run)` over pending tasks without a reservation for that Agent. If two inbox checks are due together and a third task is due tomorrow at 08:00, only the inbox checks enter the wake input. Once both completions pass review, the alarm moves to 08:00. If no checks remain, the mailbox has no wake.
 
 On a late wake, all overdue tasks in a compatible scope can share one turn. Each task carries its own `scheduled_for` and saved progress. Codex can share a lookup and report a finding once. It returns one decision per exact ID in `tasks`, each with its own `next_check`.
 
@@ -76,7 +76,7 @@ A null progress field preserves the previous value. A null message keeps that ta
 
 ### Correcting and reviewing a task
 
-Codex compares current results with the original goal, completion criteria and latest `schedules.progress`. It can change methods, verify a correction or wait for an expected event. The summary keeps relevant owner feedback, findings and the next check to make. Only the latest summary enters the wake prompt. Codex decides when to continue and what to report.
+The wake input contains the original goal, completion criteria and latest `schedules.progress`. Codex can change methods, verify a correction or wait for an expected event. Codex decides when to continue and what to report.
 
 [ScheduleStore](server/schedules.ts) commits a first `done` as a proposal. It saves the run ID in `schedules.verification_run_id`, any unsent draft in `verification_message` and an immediate next check on the existing Agent alarm. Task listings show `pending_verification` and withhold the draft and provisional progress. No separate reviewer process or queue is needed.
 
@@ -88,17 +88,17 @@ The proposal survives a restart before review. Claiming a review checks the orig
 
 ### Agent instructions across conversations
 
-[AgentActor](server/agent-actor.ts) reads `agents.instructions` when it starts each owner message or task wake. The [Codex adapter](server/codex-agent.ts) passes the same `developerInstructions` on thread creation, resume and fork. These rules cover Matrix messages and scheduled checks. Codex may retain the original developer message in a resumed history, so each `turn/start` carries the current preferences and scope independently.
+[AgentActor](server/agent-actor.ts) reads `agents.instructions` when it starts each owner message or task wake. The [Codex adapter](server/codex-agent.ts) leaves `baseInstructions` and `developerInstructions` unset on start, resume and fork. The Host supplies no behavioral prompt, tool selection script or fallback request for media. Existing native history can retain developer messages from earlier releases. The Host preserves that history.
 
 | Turn field | Contents |
 | --- | --- |
-| `additionalContext.family_agent_instructions` | Complete current Instructions, including an explicit clear when empty |
-| `additionalContext.family_agents_current` | Owner text, voice, attachment, public wake or private wake and the current application tools |
+| `additionalContext.family_agent_instructions` | Verbatim panel Instructions, including an empty string on clear |
+| `additionalContext.matrix_thread_root` | Original thread starter as native untrusted context on the first turn when available |
 | `additionalContext.family_agent_clock` | Local time, timezone and UTC for owner messages |
 | `input` | The owner message and any supported media, or a wake's UTC time and due task records with their local times |
 | `outputSchema` | The [decision format](server/task-execution.ts) for a wake only |
 
-Codex can reuse unchanged entries as the clock advances. An instruction edit preserves the Matrix connection and native history. A wake's scope comes from the verified claims, regardless of any text in the input.
+Codex can reuse unchanged entries as the clock advances. An instruction edit preserves the Matrix connection and native history. Tool discovery uses the scoped MCP catalog, with descriptions and parameter schemas. The bridge authorizes each invocation in code. A wake's scope comes from the verified claims, regardless of any text in the input.
 
 Only the [private panel](web/main.tsx) can change `agents.instructions` through the Agent configuration path. [AgentActor](server/agent-actor.ts) serializes panel edits between turns and checks the Agent version before saving. An editor keeps its unsaved draft separate if another panel writes a newer version. Matrix input and delivery receipts cannot change this field. Prior confirmation phrases carry no authority.
 
@@ -118,7 +118,7 @@ The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes onl
 
 The [Gateway](gateway/src/calls/mod.rs) recognizes fresh encrypted MatrixRTC audio rings in the existing owner DM. It checks the exact referenced membership, device, intent and discovered LiveKit service. The [Matrix actor](server/matrix-actor.ts) commits a completed ring receipt, keeps the negotiation in memory and asks the Agent for immediate admission. A busy Agent declines. A fresh call holds the ordinary Agent slot and Codex execution lease until hangup or the ten-minute limit. A lifecycle stop, an identity change, a homeserver transition or a lost connection interrupts the call.
 
-Only the selected Codex Native Login can start [Realtime](server/codex-realtime.ts). The worker uses the persistent main thread under the same restricted profile, with the application bridge and image generation disabled. It supplies the clock, Agent preferences and voice guidance directly. Native startup context scanning is disabled. Codex owns any resulting transcript. The Host unloads the voice configuration before another operation and retires that worker if a stop is unconfirmed or native delegation occurred.
+Only the selected Codex Native Login can start [Realtime](server/codex-realtime.ts). The worker uses the persistent main thread under the same restricted profile, with the application bridge and image generation disabled. It supplies the display name and local time as structured data. Only nonempty panel Instructions populate the voice and backing model instruction fields. Native startup context scanning is disabled. Codex owns any resulting transcript. The Host unloads the voice configuration before another operation and retires that worker if a stop is unconfirmed or native delegation occurred.
 
 Each peer uses audio-only WebRTC. The [media bridge](gateway/src/calls/media.rs) exchanges in-memory mono audio between Realtime and the encrypted microphone tracks of the bound pair. The [Matrix SDK adapter](gateway/src/calls/backend.rs) uses the existing logged-in device, room-state membership with an expiring lifetime and encrypted to-device key exchange. The Gateway checks authoritative membership before joining, before sending keys and state, before bridging and throughout the call. A new participant or replacement caller membership ends the session. Losing sync stops media. Recovery waits for a new ring.
 

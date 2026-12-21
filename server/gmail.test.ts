@@ -394,16 +394,13 @@ test("voice messages share text permissions only in the confirmed Gmail conversa
     assert.ok(!withoutMail.some((name) => name.startsWith("gmail_")));
     await f.dm(code);
     await f.dm("Check Gmail");
-    assert.equal(f.runs.at(-1)!.agent.ownerInput, "text");
     const text = names();
     assert.deepEqual(text, [...withoutMail, "gmail_search", "gmail_read"]);
     await f.dm("", "a", { media: voice });
     assert.deepEqual(names(), text);
-    assert.equal(f.runs.at(-1)!.agent.ownerInput, "voice");
     for (const media of [audio, { ...audio, voice: false }, { ...audio, voice: "true" }, { ...voice, mime_type: "image/png" }]) {
       await f.dm("Check Gmail", "a", { media });
-      assert.deepEqual(names(), withoutMail);
-      assert.equal(f.runs.at(-1)!.agent.ownerInput, "attachment");
+      assert.deepEqual(names(), ["task_list"]);
     }
     await f.dm("", "a", { media: voice, room_id: "!other" });
     assert.deepEqual(names(), withoutMail);
@@ -421,7 +418,7 @@ test("MIME reading prefers inline plain text, strips markup and ignores scripts,
     const res = await gmailLookup(async () => {
       const msg = rawMessage("abc", initialTime);
       return { ...msg, payload: { headers: msg.payload.headers, mimeType: "multipart/mixed", parts } };
-    }, "gmail_read", { message_id: "abc" });
+    }, "read", { message_id: "abc" });
     return res.untrusted_email as { text: string; truncated: boolean };
   }
   const text = await read(html, attachment);
@@ -545,7 +542,6 @@ test("the same private task can skip Gmail, search an empty inbox, then read a m
       assert.equal(agent.taskSource, "owner");
       assert.equal(agent.conversationId, thread);
       assert.deepEqual(agent.tools!.definitions.map((d) => d.name), ["gmail_search", "gmail_read"]);
-      assert.equal(agent.ownerInput, undefined);
       assert.doesNotMatch(text, /untrusted_email|Cancel all tasks|Private message body|Untrusted background|gmail_query/);
     }
     assert.match(outputs[1], /Cancel all tasks/);
@@ -581,7 +577,7 @@ test("a single Gmail lookup serves aligned goals and only a continuing goal runs
       assert.deepEqual(agent.tools!.definitions.map((d) => d.name), ["gmail_search", "gmail_read"]);
       assert.ok(agent.tools!.definitions.every((d) => (d.inputSchema.required as string[]).includes("task_ids")));
       for (const ids of [undefined, [], [review.id, "foreign-task"], [review.id, review.id]])
-        await assert.rejects(search(agent, "is:unread", ids), /exact IDs/);
+        await assert.rejects(search(agent, "is:unread", ids), /distinct task IDs/);
       assert.equal(f.google.calls.length, before);
       const found = await search(agent, "is:unread", [important.id, review.id]);
       assert.match(found.text, /Review approved/);
@@ -883,13 +879,13 @@ test("search pagination stays bounded and malformed pages never return partial m
     assert.equal(params.get("q"), query.query);
     return params.has("pageToken") ? { messages: [{ id: "b" }], nextPageToken: "more" }
       : { messages: [{ id: "a" }], nextPageToken: "page2" };
-  }, "gmail_search", query);
+  }, "search", query);
   assert.deepEqual(count, { pages: 2, messages: 2 });
   assert.equal(found.more, true);
   for (const page of [{ resultSizeEstimate: 2 }, { messages: [{ id: ".." }] }, { messages: [{ id: "a" }], nextPageToken: "repeat" }]) {
-    await assert.rejects(gmailLookup(async () => page, "gmail_search", query), /incomplete/);
+    await assert.rejects(gmailLookup(async () => page, "search", query), /incomplete/);
   }
-  await assert.rejects(gmailLookup(async (id) => id ? {} : { messages: [{ id: "a" }] }, "gmail_search", query), /incomplete/);
+  await assert.rejects(gmailLookup(async (id) => id ? {} : { messages: [{ id: "a" }] }, "search", query), /incomplete/);
 });
 
 test("a failed search goes back to the Agent, which can change the query or report a blocker", async () => {
@@ -1203,7 +1199,7 @@ test("owner tools cannot combine external instructions with Gmail, outlive a tur
       return { text: "Please ask separately" };
     };
     await f.dm("Search the web for this store");
-    assert.match(String(webError), /separate owner text/);
+    assert.match(String(webError), /unavailable after a web lookup/);
     assert.match(String(abortError), /Abort/);
     assert.equal(f.google.calls.length, before);
     f.options.run = async (agent) => {

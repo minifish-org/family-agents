@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store } from "./store.js";
 import { TaskActor } from "./task-actor.js";
-import { applicationTools, familyToolDefinitions, familyToolInstructions } from "./app-tools.js";
+import { applicationTools, familyToolDefinitions, readOnlyToolDefinitions } from "./app-tools.js";
 import type { ScheduleScope } from "./schedules.js";
 import type { RuntimeToolResult } from "./runtime.js";
 
@@ -46,18 +46,23 @@ test("only task tools are available by default and reject extra fields", () => {
   }
 });
 
+test("tool contracts contain no references to tool names or scheduling policy", () => {
+  const tools = [...familyToolDefinitions, ...readOnlyToolDefinitions];
+  const metadata = JSON.stringify(tools.map(({ description, inputSchema }) => ({ description, inputSchema })));
+  for (const { name } of tools) assert.equal(metadata.includes(name), false);
+  assert.doesNotMatch(metadata, /fixed reminder|61 minutes|10-minute|functions\.exec|ALL_TOOLS/i);
+});
+
 test("Codex can delegate work without asking the owner for a schedule", async () => {
   const f = fixture();
   try {
     const tools = f.make();
     const schema = familyToolDefinitions[0].inputSchema;
     assert.deepEqual(schema.required, ["text", "completion_criteria"]);
-    assert.match(familyToolInstructions, /Derive completion_criteria/);
     for (const completion_criteria of [undefined, null, "  ", "x".repeat(1025)]) {
       await assert.rejects(tools.execute("task_create", { text: "Review the plan", completion_criteria }, f.context()), /Completion criteria/);
     }
     assert.deepEqual(f.schedules.due(), []);
-    assert.match(familyToolInstructions, /Choose when to check each task/);
     for (const [key, value] of Object.entries({ action: "message", schedule: "daily", interval_minutes: 10, time: "10:30", gmail_query: "in:inbox", gmail_empty_delay_seconds: 60 })) {
       assert.ok(!Object.hasOwn(schema.properties as object, key));
       await assert.rejects(tools.execute("task_create", { text: "Do not save", [key]: value }, f.context()), /unsupported/);
@@ -245,6 +250,7 @@ test("active owner checks and cancellation prevent scheduling and late mail resu
   const f = fixture();
   try {
     const missing = applicationTools(f.tasks);
+    assert.deepEqual(missing.definitions, []);
     await assert.rejects(missing.execute("task_list", {}, f.context()), /active owner message/);
     const inactive = f.make({ check: async () => { throw new Error("Owner room is no longer valid"); } });
     await assert.rejects(inactive.execute("task_create", { text: "Do not save", delay_seconds: 1 }, f.context()), /no longer valid/);

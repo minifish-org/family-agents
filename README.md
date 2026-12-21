@@ -203,6 +203,7 @@ Describe the goal in your encrypted direct message. You can include a deadline, 
 
 | Ask the Agent | What happens |
 | --- | --- |
+| “Remind me to do laundry this evening.” | An ordinary task wakes the Agent to prepare and review a reply. The Agent's other checks can delay delivery. |
 | “Watch for the stable release and let me know when it ships.” | The Agent chooses its first check, reviews live sources and decides when to look again. It can stay silent until it has evidence. |
 | “Prepare a transport briefing before I leave at 07:00. Only tell me about disruptions.” | The Agent uses your departure time to decide when to check and whether to send an update. |
 | “Watch for school mail that needs me to act.” | The Agent chooses when to check the connected Gmail inbox and filters new mail against your request. |
@@ -233,7 +234,7 @@ Each task belongs to the original homeserver, Agent account, owner and room. You
 
 ### Matrix attachments and application tools
 
-Paste text into the chat or send a photo or screenshot as an image. Add a question in the image caption. The Agent sends the image directly to Codex for models that support visual input. The typing indicator clears before the reply arrives.
+Paste text into the chat or send a photo or screenshot as an image. A caption is optional. The Host sends media without adding a request when the caption is empty. The Agent sends the image directly to Codex for models that support visual input. The typing indicator clears before the reply arrives.
 
 For voice messages, choose a model marked **Voice** under **Settings → Default Model**. This setting applies to every Agent. Use the microphone in your Matrix chat to ask questions, manage tasks or search and read Gmail in the conversation where you connected it. The Agent passes the recording directly to Codex and replies in the same conversation without local transcription or conversion.
 
@@ -290,7 +291,7 @@ Messages, task wakes and helpers can use restricted native Shell for calculation
 
 Set `CODEX_BIN` to the Linux distribution’s `bin/codex` or a symlink to that executable. Keep `DATA_DIR` outside system runtime directories. Each Agent starts inside its own filesystem and process namespaces. The login cache, application database, encryption key, Matrix devices and other Agents’ homes stay outside. If the sandbox cannot start, check the complete distribution, user namespaces and [container security profiles](#docker-deployment). There is no unrestricted fallback.
 
-The Host supplies fixed guidance through `developerInstructions`. Every owner message and scheduled check receives the latest Agent instructions, including clears, and current turn details through `turn/start.additionalContext`. It accepts text, images and audio according to the selected model and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
+The Host passes panel Instructions unchanged through `turn/start.additionalContext`, including an empty value when cleared. Codex discovers available tools through the per-turn catalog. The Host adds no behavioral prompt to the conversation. Existing conversations may retain earlier instructions in native history. It accepts text, images and audio according to the selected model and returns final assistant text, source links, and attached images through the existing Matrix delivery path. Internal reasoning and tool diagnostics are not sent to Matrix. Unsupported approvals are declined and the limitation is reported. Native web search uses live mode, subject to runtime/model/account support; there is no additional search service. See the [official App Server protocol](https://learn.chatgpt.com/docs/app-server).
 
 Native web search is a separate capability from model inference. The SIWC provider declares standalone search support, but the observed ChatGPT plan grant on 5 November 2026 was denied by `/v1/alpha/search` with HTTP 401, `hardened_oauth_rule_missing`. ChatGPT sign-in and ordinary conversation work with that grant; live news search remains unavailable until the provider authorizes that operation. Reconnecting or widening the local sandbox does not grant access to the search endpoint. The existing native ChatGPT connection was separately verified against its native search endpoint and returned HTTP 200 with search results. Choose **Codex Native Login**, then **Use Connection**, to use that connection. The app never automatically changes authentication after a search failure. Switching between the new and native providers continues from a native fork of the saved history, preserving the original thread without replaying previous messages. Account-specific search access can change.
 

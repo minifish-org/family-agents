@@ -12,7 +12,7 @@ import type { RuntimeAgent, RuntimeCall, RuntimeReply } from "./runtime.js";
 import type { AgentWake } from "./schedules.js";
 import type { Agent, Incoming, Settings } from "./store.js";
 import type { TaskRun } from "./task-actor.js";
-import { readTaskResult, taskPrompt } from "./task-execution.js";
+import { readTaskResult, taskInput } from "./task-execution.js";
 import { AppError, image, matrixId, password, required, type MessageMedia } from "./validation.js";
 
 export type Lifecycle = "start" | "stop" | "restart";
@@ -344,7 +344,7 @@ export class AgentActor {
         throw new Error("The conversation changed before execution.");
       const clear = family.matrix.typing(turn.route, signal);
       try {
-        const text = claims ? taskPrompt(claims, store.now()) : input!.body;
+        const text = claims ? taskInput(claims, store.now()) : input!.body;
         const media = input?.media ? [{ data: input.media.data, mimeType: input.media.mime_type }] : [];
         return await family.codex.run(this.runtimeAgent(store.agent(id), turn, input?.media), store.settings(), text, media);
       } finally { await clear(); }
@@ -409,12 +409,11 @@ export class AgentActor {
     ])).digest("hex") : undefined;
     const claims = turn.task?.claims, claim = claims?.[0];
     const voice = media?.voice === true && media.mime_type.startsWith("audio/");
+    const origin = claim ? "wake" : media && !voice ? "attachment" : "owner";
     const base: RuntimeAgent = {
       id: agent.id, conversationId, initialContext: turn.initialContext, instructions: agent.instructions,
-      ownerInput: claim ? undefined : voice ? "voice" : media ? "attachment" : "text",
       taskSource: claim?.schedule.source ?? undefined,
     };
-    const origin = claim ? "wake" : base.ownerInput === "attachment" ? "attachment" : "owner";
     const binding = origin !== "attachment" && this.store.gmailBinding(scope);
     if (claim && (!binding || claim.schedule.tool_binding !== binding || base.taskSource !== "owner")) {
       if (claims?.some((item) => item.schedule.tool_used || item.schedule.progress_private)) throw new AppError(403, "Access changed. Reconnect the original account before resuming.");
@@ -425,13 +424,13 @@ export class AgentActor {
     const tools = applicationTools(this.family.tasks, {
       scope, source_event_id: turn.event, origin,
       taskIds: claims?.map((item) => item.schedule.id),
-      gmail: binding ? async (name, args, signal, taskIds) => {
+      gmail: binding ? async (operation, args, signal, taskIds) => {
         if (claims) {
           const selected = taskIds ? claims.filter((item) => taskIds.includes(item.schedule.id)) : claims;
           if (!this.family.tasks.receive({ type: "useTool", claims: selected, binding }))
             throw new AppError(409, "This task or its access grant is no longer active.");
         }
-        const result = await gmailLookup(this.family.gmail.reader(scope, binding, signal), name, args);
+        const result = await gmailLookup(this.family.gmail.reader(scope, binding, signal), operation, args);
         if (this.store.gmailBinding(scope) !== binding) throw new AppError(403, "Gmail access changed during this request.");
         turn.gmailBinding = binding;
         return result;

@@ -121,9 +121,9 @@ async function summaries(read: GmailReader, ids: string[]) {
   return messages;
 }
 
-export async function gmailLookup(read: GmailReader, name: "gmail_search" | "gmail_read", args: Record<string, unknown>) {
-  if (name === "gmail_read") {
-    if (!validId(args.message_id)) throw new AppError(400, "Use a message ID from Gmail search.");
+export async function gmailLookup(read: GmailReader, operation: "search" | "read", args: Record<string, unknown>) {
+  if (operation === "read") {
+    if (!validId(args.message_id)) throw new AppError(400, "Invalid Gmail message ID.");
     return { untrusted_email: await message(read, args.message_id, true) };
   }
   const query = required(args.query, "Gmail query", 512);

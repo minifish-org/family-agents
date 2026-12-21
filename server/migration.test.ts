@@ -10,7 +10,7 @@ import { ChatGptAuth } from "./chatgpt-auth.js";
 import { CodexAuthState } from "./codex-auth-state.js";
 import { copySharedThread } from "./codex-history.js";
 import { prepareCodexMigration } from "./codex-migration.js";
-import { taskPrompt } from "./task-execution.js";
+import { taskInput } from "./task-execution.js";
 import { scheduleReceipt } from "./schedules.js";
 
 const pending = JSON.stringify({ body: "Check the budget", thread_root_id: "$root" });
@@ -425,9 +425,9 @@ test("version 6 removes obsolete task columns once without moving checks or revi
       if (pass === 2) {
         const claims = store.schedules.claim(wake, tasks);
         assert.equal(claims.length, 2);
-        const prompt = taskPrompt(claims, 5000);
-        assert.match(prompt, /Every 10 minutes/);
-        assert.doesNotMatch(prompt, /timing_hint|old-filter|grant|interval_minutes/);
+        const input = taskInput(claims, 5000);
+        assert.match(input, /Every 10 minutes/);
+        assert.doesNotMatch(input, /timing_hint|old-filter|grant|interval_minutes/);
       }
     } finally { store.close(); }
   }

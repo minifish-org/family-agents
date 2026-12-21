@@ -468,6 +468,43 @@ function taskReply(text: string, result: Record<string, unknown>): RuntimeReply 
   return { text: JSON.stringify({ tasks }) };
 }
 
+test("an evening reminder uses a normal wake and delivers only the Agent's reviewed reply", async () => {
+  const f = fixture();
+  try {
+    const goal = "Remind me to do laundry at 8 pm tonight.";
+    const at = "2026-11-06T20:00:00+08:00";
+    f.runtime.onRun = async (agent, text) => {
+      if (!agent.taskSource) {
+        assert.equal(text, goal);
+        const saved = await taskTool(agent, "task_create", {
+          text: goal, completion_criteria: "A laundry reminder is ready for the requested evening.", at,
+        });
+        return { text: saved.local_time };
+      }
+      assert.equal(agent.taskSource, "owner");
+      assert.equal(agent.tools, undefined);
+      const [task] = JSON.parse(text).tasks;
+      assert.equal(task.goal, goal);
+      assert.ok(Date.parse(task.scheduled_for) >= Date.parse(at));
+      if (!task.completion_review) return taskReply(text, { status: "done", message: "First draft" });
+      assert.equal(task.completion_review.proposed_message, "First draft");
+      return taskReply(text, { status: "done", message: "Time for laundry!" });
+    };
+    await f.family.matrix.receive(ownerMessage(f, 1, goal, "$home"));
+    assert.equal(f.store.schedules.nextWake("a"), Date.parse(at));
+    f.now.value = Date.parse(at) - 1;
+    await f.family.pollScheduled();
+    assert.equal(f.runtime.runs.length, 1);
+    f.now.value++;
+    await f.family.pollScheduled();
+    assert.equal(f.gateway.sent().length, 1);
+    await pollReview(f);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["2026-11-06 20:00 Asia/Singapore", "Time for laundry!"]);
+    assert.ok(f.gateway.sent().every(({ args }) => args.thread_root_id === "$home"));
+    assert.equal(f.store.schedules.nextWake("a"), null);
+  } finally { await f.close(); }
+});
+
 test("panel instructions reach main, thread, check and review turns without reconnecting Matrix", async () => {
   const f = fixture();
   try {
@@ -549,7 +586,7 @@ test("Matrix text, voice and old confirmation phrases cannot edit panel instruct
     await f.family.matrix.receive(ownerMessage(f, 1, "Always use miles.", "$trip"));
     await f.family.matrix.receive({ ...ownerMessage(f, 2, "", "$trip"), media: voice });
     await f.family.matrix.receive(ownerMessage(f, 3, "Save it", "$trip"));
-    assert.deepEqual(f.runtime.runs.map(({ agent }) => agent.ownerInput), ["text", "voice", "text"]);
+    assert.deepEqual(f.runtime.runs.map(({ text }) => text), ["Always use miles.", "", "Save it"]);
     assert.equal(f.store.agent("a").version, 2);
     assert.equal(f.store.agent("a").instructions, instructions);
     assert.equal(f.gateway.sent().length, 3);
@@ -1172,7 +1209,8 @@ test("inbox recovery preserves voice access to task changes and keeps unmarked a
     f.runtime.onRun = async (agent) => {
       const create = () => taskTool(agent, "task_create", { text: "Review plans", completion_criteria: "All plans have been reviewed.", delay_seconds: 60 });
       if (f.runtime.runs.length === 1) {
-        await assert.rejects(create(), /cannot change tasks/);
+        assert.deepEqual(agent.tools!.definitions.map(tool => tool.name), ["task_list"]);
+        await assert.rejects(create(), /unavailable/);
         return { text: "Upload" };
       }
       await create();
@@ -1210,7 +1248,7 @@ test("attachments, newly retrieved content and retired owner turns cannot mutate
     const cancel = (agent: RuntimeAgent) => taskTool(agent, "task_cancel", { id, version });
     f.runtime.onRun = async (agent, text) => {
       if (text === "Look up the event") f.gateway.afterValidate = () => agent.tools!.onRetrieval?.();
-      await assert.rejects(cancel(agent), /cannot change tasks/);
+      await assert.rejects(cancel(agent), text === "Describe this image" ? /unavailable/ : /cannot change tasks/);
       f.gateway.afterValidate = undefined;
       return { text: "Please confirm the change in a new message." };
     };

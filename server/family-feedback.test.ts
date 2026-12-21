@@ -87,7 +87,7 @@ test("threaded owner turns use stable, distinct conversation keys and return tex
     assert.match(agents[1].conversationId!, /^[0-9a-f]{64}$/);
     assert.notEqual(agents[2].conversationId, agents[1].conversationId);
     assert.equal(agents[3].conversationId, agents[1].conversationId);
-    assert.match(agents[1].initialContext!, /untrusted background.*\nThread starter: "Household budget"/);
+    assert.equal(agents[1].initialContext, "Household budget");
     assert.equal(agents[0].initialContext, undefined);
 
     const sent = f.gateway.calls.filter(({ op }) => ["send_message", "send_media", "send_file"].includes(op));
@@ -403,9 +403,9 @@ test("unmarked audio stays in its thread and its caption cannot cancel a reply o
   f.adapter.run = async (agent, _, text, media) => {
     attempts.push([text, media]);
     assert.ok(agent.conversationId);
-    assert.ok(!agent.tools!.definitions.some(({ name }) => name.startsWith("gmail_")));
+    assert.deepEqual(agent.tools!.definitions.map(({ name }) => name), ["task_list"]);
     await assert.rejects(agent.tools!.execute("task_create", { text: "Start a task" },
-      { callId: "voice", signal: new AbortController().signal }), /cannot change tasks/);
+      { callId: "voice", signal: new AbortController().signal }), /unavailable/);
     return { text: "Voice reply" };
   };
   try {

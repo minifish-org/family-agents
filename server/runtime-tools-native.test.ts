@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexClient } from "./codex-client.js";
 import { CodexActor, type ChatGptAuthentication } from "./codex-actor.js";
-import { taskResultInstructions, taskResultSchema } from "./task-execution.js";
-import { familyToolDefinitions, familyToolInstructions, readOnlyToolDefinitions } from "./app-tools.js";
+import { taskResultSchema } from "./task-execution.js";
+import { familyToolDefinitions, readOnlyToolDefinitions } from "./app-tools.js";
 import { FamilyAgents } from "./family.js";
 import { Store } from "./store.js";
 import type { RuntimeTools } from "./runtime.js";
@@ -27,7 +27,6 @@ test("native application tools upgrade existing history, rotate run capabilities
     .filter((item: any) => item.type === "message" && item.role === "developer")
     .flatMap((item: any) => item.content.map((part: any) => part.text));
   const latestInstructions = (body: any) => developerMessages(body).findLast((text) => text.includes("<family_agent_instructions>"))!;
-  const latestScope = (body: any) => developerMessages(body).findLast((text) => text.includes("<family_agents_current>"))!;
   const taskPrograms = new Map([
     ["Review the parcel details in an hour.", 'text(await tools.mcp__family_app__task_create({text:"Review the parcel details",completion_criteria:"The parcel details are verified.",delay_seconds:3600}));'],
     ["Move the parcel review to tomorrow.", 'const [{id,version}]=JSON.parse((await tools.mcp__family_app__task_list({})).content[0].text);text(await tools.mcp__family_app__task_update({id,version,delay_seconds:86400}));'],
@@ -49,7 +48,7 @@ test("native application tools upgrade existing history, rotate run capabilities
       }
       requests.push(body);
       const user = body.input.findLast((item: any) => item.type === "message" && item.role === "user");
-      const label = user.content.find((item: any) => item.type === "input_text").text;
+      const label = user.content.find((item: any) => item.type === "input_text")?.text ?? "";
       const id = `response-${requests.length}`;
       let item: any = { type: "message", id: `answer-${requests.length}`, role: "assistant", content: [{ type: "output_text", text: `Finished ${label}` }] };
       if (body.text?.format?.schema?.properties?.tasks) {
@@ -114,9 +113,16 @@ test("native application tools upgrade existing history, rotate run capabilities
     ];
     const requestNative = client.request.bind(client);
     client.request = async (method, params: any) => {
+      if (["thread/start", "thread/resume", "thread/fork"].includes(method)) {
+        assert.equal(params.developerInstructions, undefined);
+        assert.equal(params.baseInstructions, undefined);
+      }
+      if (method === "turn/start") {
+        assert.doesNotMatch(JSON.stringify(params.additionalContext), /family_app|task_create|task_list|gmail_search|gmail_read/);
+      }
       // Model a conversation started by an older Host with the preference baked into the thread.
       if (method === "thread/start" && requests.length === 0)
-        params = { ...params, developerInstructions: params.developerInstructions + "\n\nLegacy preference from thread creation." };
+        params = { ...params, developerInstructions: "Legacy preference from thread creation." };
       if (["thread/start", "thread/resume", "thread/fork"].includes(method) && params.config?.mcp_servers?.family_app?.enabled)
         configurations.push(params.config.mcp_servers.family_app);
       return requestNative(method, params);
@@ -161,7 +167,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(mapping().threadId, original, "application tool setup must preserve the original native thread");
     assert.equal(requests.length, 3, "upgrading tools must not replay a model turn");
     assert.match(latestInstructions(requests[1]), /Start with the date/);
-    assert.match(latestScope(requests[1]), /Direct owner text.*task_list/);
+    assert.doesNotMatch(latestInstructions(requests[1]), /task_list/);
     const retired = configurations.at(-1);
     const late = await fetch(retired.url, { method: "POST", headers: retired.http_headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: 99, method: "tools/call", params: { name: "task_list", arguments: {} } }) });
@@ -178,13 +184,11 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(mapping().threadId, original);
     const aRequest = requests.find((body) => JSON.stringify(body.input).includes("TOOL A2"));
     assert.match(JSON.stringify(aRequest.input), /ORIGINAL HISTORY PROOF/);
-    assert.match(latestInstructions(aRequest), /No custom Agent instructions/);
+    assert.match(latestInstructions(aRequest), /<family_agent_instructions><\/family_agent_instructions>/);
     const developer = developerMessages(aRequest);
-    assert.equal(developer.filter((text) => text.includes(familyToolInstructions)).length, 1);
-    assert.equal(developer.filter((text) => text.includes(taskResultInstructions)).length, 1);
+    assert.equal(developer.filter((text) => text.includes("Legacy preference from thread creation.")).length, 1);
+    assert.doesNotMatch(developer.join(" "), /fixed reminder text|family_agents_current/);
     assert.ok(developer.findLast((text) => text.includes("<family_agent_clock>"))?.includes(new Date(now).toISOString()));
-    assert.equal(developer.filter((text) => text.includes("<family_agents_current>") && text.includes("task_list")).length, 1,
-      "changing only the clock and preferences must not repeat tool guidance");
     const bRequest = requests.find((body) => JSON.stringify(body.input).includes("TOOL B1"));
     assert.doesNotMatch(JSON.stringify(bRequest.input), /ORIGINAL HISTORY PROOF|Start with the (date|summary)|Legacy preference/);
     assert.ok(requests.every((body) => !(body.tools ?? []).some((tool: any) => ["tool_search", "mcp"].includes(tool.type))),
@@ -194,7 +198,6 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(configurations.length, 3, "an unconnected wake has no application tools");
     const offline = requests.at(-1);
     assert.match(latestInstructions(offline), /Use short headings/);
-    assert.match(latestScope(offline), /Private task wake.*No family_app tools/);
     assert.deepEqual(offline.text.format.schema, taskResultSchema);
     const available = offline.input.find((item: any) => item.type === "custom_tool_call_output" && item.call_id === "offline-tools");
     const offlineOutput = JSON.stringify(available.output);
@@ -235,6 +238,9 @@ test("native application tools upgrade existing history, rotate run capabilities
     const budget = { id: "a", conversationId: "1".repeat(64), initialContext: "BUDGET ROOT" };
     const travel = { id: "a", conversationId: "2".repeat(64), initialContext: "TRAVEL ROOT" };
     await runtime.run(budget, defaults, "BUDGET FIRST QUESTION");
+    const firstInput = requests.at(-1).input;
+    assert.ok(firstInput.some((item: any) => item.type === "function_call_output" && JSON.stringify(item).includes("BUDGET ROOT")));
+    assert.equal(firstInput.findLast((item: any) => item.role === "user").content[0].text, "BUDGET FIRST QUESTION");
     await runtime.run(travel, defaults, "TRAVEL FIRST QUESTION");
     await runtime.deactivate();
     await runtime.run(budget, defaults, "BUDGET FOLLOWUP AFTER RESTART");
@@ -307,7 +313,6 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(mapping().threadId, original);
     assert.equal(store.agent("a").instructions, preference);
     assert.ok(latestInstructions(requests.at(-1)).includes(preference));
-    assert.doesNotMatch(latestScope(requests.at(-1)), /instructions_update/);
     const inventory = requests.at(-1).input.findLast((item: any) => item.type === "custom_tool_call_output");
     assert.deepEqual(visibleTools(JSON.stringify(inventory.output)), taskNames);
     const replies = deliveries.length;
@@ -341,8 +346,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     for (const wake of wakes) {
       assert.ok(latestInstructions(wake).includes(preference));
       assert.deepEqual(wake.text.format.schema, taskResultSchema);
-      assert.match(latestScope(wake), /Private task wake.*No family_app tools/);
-      assert.equal(developerMessages(wake).filter((text) => text.includes(taskResultInstructions)).length, 1);
+      assert.doesNotMatch(developerMessages(wake).join(" "), /family_agents_current|fixed reminder text/);
     }
     assert.equal(store.db.prepare("SELECT count(DISTINCT txn_id) n FROM schedule_runs WHERE schedule_id=?").get(task.id)!.n, 3);
     assert.equal(deliveries.length, replies + 1);
@@ -404,8 +408,6 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.notEqual(metadataOf(wake).turn_id, ownerTurn.turn_id);
     assert.equal(metadataOf(answerWithTools).turn_id, metadataOf(wake).turn_id);
     assert.deepEqual(wake.text.format.schema, taskResultSchema);
-    assert.match(latestScope(wake), /Private task wake.*gmail_search, gmail_read/);
-    assert.doesNotMatch(latestScope(wake), /task_create|instructions_update/);
     assert.match(JSON.stringify(wake.input), /Check my mail for new receipts/);
     assert.match(JSON.stringify(wake.input), /A new receipt arrived/);
     const userInput = wake.input.findLast((item: any) => item.role === "user").content[0].text;
@@ -430,7 +432,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(metadataOf(review).thread_id, ownerTurn.thread_id);
     assert.notEqual(metadataOf(review).turn_id, metadataOf(wake).turn_id);
     assert.deepEqual(review.text.format.schema, taskResultSchema);
-    assert.match(latestScope(review), /Private task wake.*gmail_search, gmail_read/);
+    assert.deepEqual([...configurations.at(-1).enabled_tools].sort(), mailNames);
     assert.deepEqual(queries, ["subject:Booking", "from:shop after:2026/11/06"]);
     assert.equal(deliveries.length, beforeCheck + 1);
     assert.equal(deliveries.at(-1).text, "New receipt");
@@ -458,9 +460,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.match(JSON.stringify(requests.at(-1).input), /Private receipt body/);
     const photo = { mime_type: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" };
     const prior = deliveries.length;
-    assert.deepEqual(await ownerTools("$photo", "Describe this photo.", photo), taskNames);
-    assert.match(latestScope(requests.at(-1)), /Untrusted attachment/);
-    assert.doesNotMatch(latestScope(requests.at(-1)), /gmail_search|instructions_update/);
+    assert.deepEqual(await ownerTools("$photo", "Describe this photo.", photo), ["task_list"]);
     const input = requests.at(-1).input.findLast((item: any) => item.role === "user");
     assert.ok(input.content.some((part: any) => part.type === "input_image" && part.image_url.startsWith("data:image/png")));
     assert.equal(deliveries.length, prior + 1);
@@ -478,15 +478,22 @@ test("native application tools upgrade existing history, rotate run capabilities
     const audioModel = (await runtime.models()).find((model) => model.input_modalities.includes("audio"));
     assert.ok(audioModel);
     store.saveSettings({ ...store.settings(), model: audioModel.id });
-    assert.deepEqual(await ownerTools("$audio", "Listen to this audio file.", voice), taskNames);
-    assert.match(latestScope(requests.at(-1)), /Untrusted attachment/);
+    assert.deepEqual(await ownerTools("$audio", "Listen to this audio file.", voice), ["task_list"]);
     assert.deepEqual(await ownerTools("$voice", "Listen to this voice message.", marked), [...taskNames, ...mailNames].sort());
-    assert.match(latestScope(requests.at(-1)), /Direct owner voice message.*gmail_search/);
     const voiceInput = requests[beforeVoice].input.findLast((item: any) => item.role === "user");
     assert.deepEqual(voiceInput.content.find((part: any) => part.type === "input_audio"),
       { type: "input_audio", audio_url: "data:audio/ogg;base64," + voice.data });
     assert.equal(deliveries.at(-1).reply_to_event_id, "$voice");
     assert.equal(deliveries.at(-1).thread_root_id, "$mail");
+    for (const [event, media, type] of [["$only-image", photo, "input_image"], ["$only-audio", marked, "input_audio"]] as const) {
+      const before = requests.length;
+      await send(event, "", "$mail", media);
+      assert.ifError(fixtureError);
+      assert.equal(requests.length, before + 1);
+      const content = requests[before].input.findLast((item: any) => item.role === "user").content;
+      assert.ok(content.some((part: any) => part.type === type));
+      assert.doesNotMatch(JSON.stringify(content), /Please describe this image|Listen to this audio and respond/);
+    }
     const spokenTask = "Review my travel plans later.";
     taskPrograms.set(spokenTask, 'text(await tools.mcp__family_app__task_create({text:"Review travel plans",completion_criteria:"The plans have been checked.",delay_seconds:3600}));');
     await send("$voice-task", spokenTask, "$mail", marked);
@@ -502,10 +509,29 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(deliveries.at(-1).reply_to_event_id, "$voice-read");
     await family.gmail.disconnect(owner.id, "grant");
     assert.deepEqual(await ownerTools("$voice-disconnected", "Check my mailbox again.", marked), taskNames);
-    assert.doesNotMatch(latestScope(requests.at(-1)), /gmail_search|gmail_read/);
     assert.deepEqual(await ownerTools("$disconnected", "Which tasks are pending?"), taskNames);
     assert.equal(mapping().threadId, original);
+    // The fake model looks up capabilities through the real Code Mode catalog, without knowing their names.
+    const question = "TOOL discovery after a rename";
+    taskPrograms.set(question, [
+      'const search = ALL_TOOLS.find(t => /searches .*Gmail/i.test(t.description));',
+      'const read = ALL_TOOLS.find(t => /reads .*Gmail/i.test(t.description));',
+      'const result = await tools[search.name]({query:"subject:parcel"});',
+      'const message_id = JSON.parse(result.content[0].text).id;',
+      'text((await tools[read.name]({message_id})).content[0].text);',
+    ].join("\n"));
+    const calls: unknown[] = [];
+    const renamed: RuntimeTools = {
+      definitions: readOnlyToolDefinitions.map((tool, i) => ({ ...tool, name: ["find_letters", "open_letter"][i] })),
+      async execute(name, args) {
+        calls.push([name, args]);
+        return { text: calls.length === 1 ? JSON.stringify({ id: "demo" }) : "Found the parcel" };
+      },
+    };
+    const renamedReply = await runtime.run({ id: "b", tools: renamed }, defaults, question);
     assert.ifError(fixtureError);
+    assert.deepEqual(calls, [["find_letters", { query: "subject:parcel" }], ["open_letter", { message_id: "demo" }]]);
+    assert.match(renamedReply.text, /Found the parcel$/);
   } finally {
     if (family) await family.close(); else { await runtime.close(); store.close(); }
     server.closeAllConnections();

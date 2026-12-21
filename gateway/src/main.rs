@@ -915,7 +915,8 @@ async fn start(account: &mut Account, config: Start, out: Output) -> Result<Valu
                         if image.info.as_ref().and_then(|info| info.size).is_some_and(|size| u64::from(size) > MAX_MEDIA as u64) { return Ok(()); }
                         let bytes = room.client().media().get_file(image, false).await?.context("Image has no media source")?;
                         if bytes.len() > MAX_MEDIA { return Ok(()); }
-                        message["media"] = json!({"data":BASE64.encode(&bytes),"mime_type":mime,"filename":image.body});
+                        message["body"] = json!(image.caption().unwrap_or(""));
+                        message["media"] = json!({"data":BASE64.encode(&bytes),"mime_type":mime,"filename":image.filename()});
                     },
                     MessageType::Audio(audio) => {
                         message["body"] = json!("");
@@ -1437,6 +1438,20 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn image_captions_are_separate_from_upload_filenames() {
+        let mut image: ImageMessageEventContent = serde_json::from_value(json!({
+            "body": "photo.png", "url": "mxc://example.org/photo"
+        }))
+        .unwrap();
+        assert_eq!(image.caption(), None);
+        image.filename = Some("photo.png".into());
+        assert_eq!(image.caption(), None);
+        image.body = "Which tree is this?".into();
+        assert_eq!(image.caption(), Some("Which tree is this?"));
+        assert_eq!(image.filename(), "photo.png");
+    }
 
     #[test]
     fn voice_messages_require_encrypted_bounded_audio_and_ignore_filename_bodies() {

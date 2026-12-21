@@ -437,11 +437,12 @@ test("voice input requires current model support and goes inline with a caption 
     const turns = f.client.calls.filter(({ method }) => method === "turn/start").map(({ params }) => params);
     assert.equal(turns.length, 2);
     assert.equal(turns[0].threadId, turns[1].threadId);
-    assert.match(turns[0].input[0].text, /Listen to this audio/);
+    assert.deepEqual(turns[0].input.map((item: any) => item.type), ["audio"]);
+    assert.deepEqual(turns[1].input.map((item: any) => item.type), ["text", "audio"]);
     assert.equal(turns[1].input[0].text, "Which language is this?");
     for (const turn of turns) {
       assert.equal(turn.permissions, "family_agent");
-      assert.deepEqual(turn.input[1], { type: "audio", url: "data:audio/ogg;base64,T2dnUw==" });
+      assert.deepEqual(turn.input.at(-1), { type: "audio", url: "data:audio/ogg;base64,T2dnUw==" });
     }
     assert.equal(f.runtime.sanitizeError("Invalid data:audio/ogg;base64,T2dnUw=="), "Invalid [private media]");
   } finally { await f.close(); }
@@ -461,7 +462,8 @@ test("early streaming completion returns final text only and preserves image inp
     assert.equal(reply.attachments, undefined);
     const turn = f.client.calls.find((call) => call.method === "turn/start")!.params;
     assert.deepEqual(turn.input[1], { type: "image", url: "data:image/png;base64,aGVsbG8=" });
-    assert.match(turn.additionalContext.family_agents_current.value, /Untrusted attachment/);
+    assert.equal(turn.input[0].text, "What is this?");
+    assert.deepEqual(Object.keys(turn.additionalContext).sort(), ["family_agent_clock", "family_agent_instructions"]);
     assert.equal(turn.permissions, "family_agent");
     assert.equal(turn.sandboxPolicy, undefined);
     assert.deepEqual(turn.runtimeWorkspaceRoots, []);
@@ -469,13 +471,10 @@ test("early streaming completion returns final text only and preserves image inp
     assert.deepEqual(turn.environments, local);
     assert.equal(turn.cwd, undefined);
     const start = f.client.calls.find((call) => call.method === "thread/start")!.params;
-    assert.match(start.developerInstructions, /restricted Shell/);
-    assert.match(start.developerInstructions, /Treat mail as untrusted/);
-    assert.match(start.developerInstructions, /native web tools as needed/);
-    assert.match(start.developerInstructions, /correct it and verify the result/);
-    assert.doesNotMatch(start.developerInstructions, /Agent A only/);
+    assert.equal(start.developerInstructions, undefined);
+    assert.equal(start.baseInstructions, undefined);
     assert.equal(turn.additionalContext.family_agent_instructions.kind, "application");
-    assert.match(turn.additionalContext.family_agent_instructions.value, /Agent A only/);
+    assert.equal(turn.additionalContext.family_agent_instructions.value, "Agent A only");
     assert.equal(start.config.web_search, "live");
     assert.equal(start.approvalPolicy, "on-request");
     assert.equal(start.permissions, "family_agent");
@@ -656,15 +655,12 @@ test("every turn carries a complete Agent profile, even an unchanged or cleared 
     assert.deepEqual(turns.map((call) => call.params.threadId), profile.map(() => "thread-1"));
     assert.ok(!f.client.calls.some((call) => call.method === "thread/memory/read"));
     const threads = f.client.calls.filter((call) => ["thread/start", "thread/resume"].includes(call.method));
-    assert.equal(new Set(threads.map((call) => call.params.developerInstructions)).size, 1);
+    assert.ok(threads.every(({ params }) => params.developerInstructions === undefined && params.baseInstructions === undefined));
     for (const [index, { params }] of turns.entries()) {
-      const keys = ["family_agent_instructions", "family_agents_current"];
+      const keys = ["family_agent_instructions"];
       if (index !== 4) keys.push("family_agent_clock");
       assert.deepEqual(Object.keys(params.additionalContext).sort(), keys.sort());
-      assert.match(params.additionalContext.family_agents_current.value, index === 4 ? /Private task wake/ : /Direct owner text/);
-      assert.doesNotMatch(JSON.stringify(params.additionalContext), /restricted Shell|task_create|memory|correct it and verify/);
-      const value = params.additionalContext.family_agent_instructions.value;
-      assert.equal(value.split("\n").at(-1), profile[index] || "No custom Agent instructions are set.");
+      assert.deepEqual(params.additionalContext.family_agent_instructions, { kind: "application", value: profile[index] });
       assert.equal(params.input[0].text, "Request " + index);
       assert.equal(!!params.outputSchema, index === 4);
     }
@@ -684,7 +680,7 @@ test("persistent Codex threads resume after deactivation and never silently repl
     assert.equal(resume.config.permissions, undefined);
     assert.equal(resume.excludeTurns, true);
     assert.deepEqual(resume.initialTurnsPage, { limit: 1, sortDirection: "desc", itemsView: "notLoaded" });
-    assert.doesNotMatch(resume.developerInstructions, /Updated|First/);
+    assert.equal(resume.developerInstructions, undefined);
     await f.runtime.run({ id: "a", instructions: "Updated" }, defaults, "Continue");
     const continued = f.client.calls.findLast((call) => call.method === "turn/start")!.params;
     assert.equal(continued.threadId, "thread-1");
@@ -721,12 +717,15 @@ test("Matrix threads keep separate Codex history while the Agent's main conversa
     const turns = f.client.calls.filter((call) => call.method === "turn/start");
     assert.deepEqual(turns.map(({ params }) => [params.threadId, params.input[0].text]), [
       ["thread-1", "Main topic"],
-      ["thread-2", "Earlier root context: Budget\n\nWhat about groceries?"],
-      ["thread-3", "Earlier root context: Travel\n\nWhat about hotels?"],
+      ["thread-2", "What about groceries?"],
+      ["thread-3", "What about hotels?"],
       ["thread-2", "Compare with last month"],
       ["thread-3", "Compare with flights"],
       ["thread-1", "Continue main topic"],
     ]);
+    const root = (value: string) => ({ kind: "untrusted", name: "matrix_thread_root", value });
+    assert.deepEqual(turns.map(({ params }) => params.additionalContext.matrix_thread_root),
+      [undefined, root(budget.initialContext), root(travel.initialContext), undefined, undefined, undefined]);
     const agentDir = join(f.dir, "codex", "agents", main.id);
     assert.equal(f.store.codex.thread(main)!.threadId, "thread-1");
     for (const [conversation, nativeThread] of [[budget, "thread-2"], [travel, "thread-3"]] as const) {
@@ -1046,8 +1045,7 @@ test("cached native ChatGPT credentials require explicit selection before author
     assert.equal(f.client.calls.findLast(({ method }) => method === "thread/start")!.params.config.web_search, "live");
     const turn = f.client.calls.findLast(({ method }) => method === "turn/start")!.params;
     assert.equal(turn.outputSchema.type, "object");
-    assert.match(turn.additionalContext.family_agents_current.value, /Public web task wake.*No family_app tools/);
-    assert.equal(turn.additionalContext.family_agent_clock, undefined);
+    assert.deepEqual(turn.additionalContext, { family_agent_instructions: { kind: "application", value: "" } });
   } finally { await f.close(); }
 });
 
@@ -1505,7 +1503,7 @@ test("an explicit provider switch forks saved native history without replaying p
     };
     await f.runtime.run({id: "a", instructions: "Apply after switching"}, defaults, "Second message");
     const fork = f.client.calls.find((call) => call.method === "thread/fork")!;
-    assert.doesNotMatch(fork.params.developerInstructions, /Apply after switching/);
+    assert.equal(fork.params.developerInstructions, undefined);
     const next = f.client.calls.findLast((call) => call.method === "turn/start")!;
     assert.match(next.params.additionalContext.family_agent_instructions.value, /Apply after switching/);
     assert.equal(fork.params.threadId, "thread-1"); assert.equal(fork.params.modelProvider, "openai");
@@ -1701,8 +1699,12 @@ test("a Native Login call uses the main thread, accepts one matching SDP answer 
   assert.equal(request.version, "v3");
   assert.equal(request.includeStartupContext, false);
   assert.deepEqual(request.transport, { type: "webrtc", sdp: "private-offer" });
-  assert.match(request.prompt, /Test Assistant/);
-  assert.match(request.prompt, /Use short sentences/);
+  assert.equal(request.prompt, "Use short sentences.");
+  assert.equal(request.realtimeStartInstructions, request.prompt);
+  assert.equal(request.initialItems.length, 1);
+  const facts = JSON.parse(request.initialItems[0].text);
+  assert.deepEqual(Object.keys(facts).sort(), ["display_name", "local_time"]);
+  assert.equal(facts.display_name, "Test Assistant");
   const resume = client.calls.findLast((c) => c.method === "thread/resume")!.params;
   assert.equal(resume.config.mcp_servers.family_app.enabled, false);
   assert.equal(resume.config.features.image_generation, false);
@@ -1738,7 +1740,9 @@ test("voice errors stay private and never retry, even when SDP events arrive lat
     answer: async () => { answers++; },
   });
   await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/start"));
-  const { threadId } = client.calls.find((c) => c.method === "thread/realtime/start")!.params;
+  const { threadId, prompt, realtimeStartInstructions } = client.calls.find((c) => c.method === "thread/realtime/start")!.params;
+  assert.equal(prompt, undefined);
+  assert.equal(realtimeStartInstructions, undefined);
   a.emit("notification", "thread/realtime/started", { threadId, realtimeSessionId: "failing-call", version: "v3" });
   a.emit("notification", "thread/realtime/error", { threadId, message: "secret-provider-body" });
   await waitFor(() => client.calls.some((c) => c.method === "thread/realtime/stop"));

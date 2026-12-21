@@ -11,8 +11,6 @@ export interface RuntimeAgent {
   initialContext?: string;
   /** Latest visible Agent preferences for this turn, including an explicit clear. */
   instructions?: string;
-  /** A Matrix voice message has owner authority. Other media and captions are untrusted. */
-  ownerInput?: "text" | "voice" | "attachment";
   /** Present only for a scheduled model check. */
   taskSource?: "web" | "owner";
   tools?: RuntimeTools;

@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import type { Delivery } from "./actor-host.js";
+import type { FamilyMail } from "./conversation.js";
 import type { Store } from "./store.js";
 import type { RuntimeAgent } from "./runtime.js";
 import { AppError } from "./validation.js";
@@ -6,6 +9,13 @@ export type CodexAuthMethod = "siwc" | "codex" | "apiKey";
 export type NativeMethod = Exclude<CodexAuthMethod, "siwc">;
 export type CodexAccount = { type: string; email?: string | null; planType?: string };
 type Conversation = Pick<RuntimeAgent, "id" | "conversationId">;
+
+// Matrix keys hash a JSON route array. This fixed key is outside that namespace.
+export const memoryConversationId = createHash("sha256").update("codex:memory").digest("hex");
+export type MemoryWake = Delivery<FamilyMail, "codex">;
+export const memoryIdleHours = 1;
+const hour = 60 * 60_000;
+const cooldown = 6 * hour;
 
 /** Only the Host's bindings and credentials live here. Codex owns the actual conversations. */
 export class CodexStore {
@@ -84,6 +94,49 @@ export class CodexStore {
 
   isConversation(threadId: string) {
     return !!this.store.db.prepare("SELECT 1 FROM codex_threads WHERE thread_id=?").get(threadId);
+  }
+
+  /** Coalesce conversation activity without shortening a previous trigger's cooldown. */
+  scheduleMemory(id: string, source: "turn" | "resume" | "restore" = "turn") {
+    const { db, host } = this.store;
+    this.store.transaction(() => {
+      const pending = db.prepare(`SELECT at, json_extract(body,'$.activityAt') AS activity FROM actor_messages
+        WHERE actor='codex' AND target=? AND key='memory'`).get(id);
+      const now = this.store.now(), earliest = now + memoryIdleHours * hour;
+      let activityAt = now;
+      if (source !== "turn") {
+        if (pending) {
+          // Native resume appends thread_settings_applied and restarts the
+          // idle clock. It does not count as new conversation content.
+          if (source !== "resume" || pending.activity === null || Number(pending.at) >= earliest) return;
+          activityAt = Number(pending.activity);
+        } else if (this.thread({ id, conversationId: memoryConversationId }) ||
+            !db.prepare("SELECT 1 FROM codex_threads WHERE agent_id=? AND submitted=1 LIMIT 1").get(id)) return;
+      }
+      if (pending) db.prepare("DELETE FROM actor_messages WHERE actor='codex' AND target=? AND key='memory'").run(id);
+      host.sendAt("codex", id, "memory", { activityAt }, Math.max(earliest, Number(pending?.at ?? 0)));
+    });
+  }
+
+  claimMemory(wake: MemoryWake) {
+    if (wake.key !== "memory") return;
+    return this.store.host.receive(wake, (message) => {
+      if ("cooldownFor" in message) return;
+      // Reserve the interval before submission. A crash or failed turn cannot
+      // turn this marker into another model request.
+      this.store.host.sendAt("codex", wake.target, "memory", { cooldownFor: wake.seq }, this.store.now() + cooldown);
+      return message;
+    });
+  }
+
+  /** Extraction can precede the next eligible consolidation. Allow one later pass. */
+  memoryTriggered(wake: MemoryWake, activity: { activityAt: number }) {
+    if (this.store.now() >= activity.activityAt + cooldown) return;
+    this.store.transaction(() => {
+      const marker = this.store.db.prepare(`DELETE FROM actor_messages WHERE actor='codex' AND target=? AND key='memory'
+        AND json_extract(body,'$.cooldownFor')=? RETURNING at`).get(wake.target, wake.seq);
+      if (marker) this.store.host.sendAt("codex", wake.target, "memory", activity, Number(marker.at));
+    });
   }
 
   /** Mark only submitted pre-upgrade threads. Missing Agent history must never fall back to an old copy. */

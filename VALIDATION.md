@@ -2,6 +2,14 @@
 
 See [Matrix voice messages](#matrix-voice-messages) and [Matrix attachments](#matrix-attachments) for the current input behavior. The [deployment instructions](README.md#docker-deployment) cover installation and updates. Earlier entries describe previous revisions, starting 5 November 2026.
 
+## Background memory sessions
+
+On 21 December 2026, 344 Node tests passed with Codex CLI 0.177.3 and the release Gateway. All 37 Rust tests passed. TypeScript checks, a separate strict check including server tests and the production build passed. Two starts on loopback with disposable data returned ready, kept schema version 11, passed SQLite integrity and foreign key checks and released the process lock.
+
+The [native clock test](server/codex-native-work.test.ts) used an isolated App Server, synthetic activity times and local scripted model responses. A cold resume moved the idle deadline. The first background request contained Codex's own environment and one empty text item. The single main conversation reached extraction, consolidation and the read-only panel. Its original ID survived restart, native search recovered the preference and the reused background thread remained excluded from extraction. This checks the pinned binary and local protocol. Live provider acceptance of empty text and the quality of learned memories were not tested.
+
+The [clock](server/family-schedules.test.ts), [storage](server/store.test.ts) and [adapter](server/codex-actor.test.ts) tests covered foreground priority, cooldowns, stale results, interruptions, restart, failed scheduling writes and the absence of Matrix output or application tool access.
+
 ## Read-only Agent memory
 
 On 21 December 2026, all 335 Node tests passed with the release Gateway and Codex CLI 0.177.3. All 37 Rust tests passed. TypeScript checks and the production build passed. A disposable installation started on loopback and reported ready.

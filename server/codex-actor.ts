@@ -10,7 +10,7 @@ import { conversationDirectory, copySharedThread, verifyThread } from "./codex-h
 import { ChatGptAuth } from "./chatgpt-auth.js";
 import { RuntimeToolServer } from "./runtime-tool-server.js";
 import { CodexAuthState, type NativeAuthCheckpoint } from "./codex-auth-state.js";
-import type { CodexAuthMethod, CodexAccount } from "./codex-store.js";
+import { memoryConversationId, type CodexAuthMethod, type CodexAccount } from "./codex-store.js";
 import type { AgentRuntime, MediaInput, RuntimeAgent, RuntimeCall, RuntimeDefaults, RuntimeModel, RuntimeReply } from "./runtime.js";
 import type { ThreadReadResponse } from "./generated/codex/v2/ThreadReadResponse.js";
 import type { Model } from "./generated/codex/v2/Model.js";
@@ -637,13 +637,16 @@ export class CodexActor implements AgentRuntime {
     }
   }
 
-  /** Keep one execution slot across a main conversation, its Matrix threads and task wakes. */
+  /** Keep one execution slot across conversations, task wakes and memory maintenance. */
   private withAgent<T>(agent: RuntimeAgent, defaults: RuntimeDefaults,
-    run: (worker: CodexAgent, dir: string, model: Model, check: () => void) => Promise<T>): Promise<T> {
+    run: (worker: CodexAgent, dir: string, model: Model, check: () => void) => Promise<T>,
+    maintenance?: AbortSignal): Promise<T> {
     const { id } = agent;
     const generation = this.generations.get(id) ?? 0;
     const stopping = this.stoppingAgents.get(id);
     const check = () => {
+      maintenance?.throwIfAborted();
+      if (!maintenance && agent.conversationId === memoryConversationId) throw new AppError(400, "Invalid conversation ID.");
       if (this.closed || this.deactivating) throw new AppError(503, "The Codex runtime is stopping.");
       if (generation !== (this.generations.get(id) ?? 0)) throw new AppError(409, "The Agent request was cancelled.");
     };
@@ -679,7 +682,16 @@ export class CodexActor implements AgentRuntime {
   }
 
   initializeAgent(agent: RuntimeAgent, defaults: RuntimeDefaults) {
-    return this.withAgent(agent, defaults, (worker, dir) => worker.initialize(agent, dir, defaults));
+    return this.withAgent(agent, defaults, async (worker, dir) => {
+      const resumed = await worker.initialize(agent, dir, defaults);
+      this.scheduleMemory(agent.id, resumed ? "resume" : "restore");
+    });
+  }
+
+  // An optional maintenance write must not discard a completed reply or task result.
+  private scheduleMemory(id: string, source: "turn" | "resume" | "restore" = "turn") {
+    try { this.store.codex.scheduleMemory(id, source); }
+    catch { console.warn("Could not schedule Codex background memory processing."); }
   }
 
   /** Inspect only an existing worker. Turn admission would start processes and refresh credentials. */
@@ -694,9 +706,27 @@ export class CodexActor implements AgentRuntime {
     return result;
   }
 
+  triggerMemory(id: string, defaults: RuntimeDefaults, signal: AbortSignal) {
+    const agent = { id, conversationId: memoryConversationId };
+    return this.withAgent(agent, defaults, async (worker, dir, model, check) => {
+      const interrupt = () => { void worker.interruptCurrent().catch(() => {}); };
+      signal.addEventListener("abort", interrupt, { once: true });
+      try { await worker.run(agent, dir, defaults, model, "", [], check); }
+      catch (error) {
+        // Do not let an unconfirmed maintenance interrupt block the next
+        // owner request or steer it into the still-running background turn.
+        if (worker.terminal) await worker.close();
+        throw error;
+      } finally { signal.removeEventListener("abort", interrupt); }
+    }, signal);
+  }
+
   run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, media: MediaInput[] = []): Promise<RuntimeReply> {
-    return this.withAgent(agent, defaults, (worker, dir, model, check) =>
-      worker.run(agent, dir, defaults, model, text, media, check));
+    return this.withAgent(agent, defaults, async (worker, dir, model, check) => {
+      const reply = await worker.run(agent, dir, defaults, model, text, media, check);
+      this.scheduleMemory(agent.id);
+      return reply;
+    });
   }
 
   async call(agent: RuntimeAgent, defaults: RuntimeDefaults, call: RuntimeCall) {
@@ -709,6 +739,7 @@ export class CodexActor implements AgentRuntime {
     return this.withAgent(agent, defaults, async (worker, dir, _model, check) => {
       requireNative();
       await worker.call(agent, dir, defaults, call, () => { check(); requireNative(); });
+      if (this.store.codex.thread(agent)?.submitted) this.scheduleMemory(agent.id);
     });
   }
 

@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Store } from "./store.js";
 import { CodexActor, type CodexConnection, type ChatGptAuthentication } from "./codex-actor.js";
 import { CodexAgent } from "./codex-agent.js";
+import { memoryConversationId } from "./codex-store.js";
 
 class FakeCodex extends EventEmitter implements CodexConnection {
   readonly workers = new Map<string, FakeAgentClient>();
@@ -532,6 +533,131 @@ test("private state directories and thread mappings cannot alias another owner",
     assert.equal(f.client.loadedThreads.size, 0);
     assert.equal(readFileSync(target, "utf8"), foreign);
   } finally { await f.close(); }
+});
+
+test("one private memory thread per Agent carries no prompt, tools, task or Matrix context", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  const main = { id: "a", instructions: "Private preferences" };
+  const topic = { ...main, conversationId: "1".repeat(64), initialContext: "Private root" };
+  const background = { id: main.id, conversationId: memoryConversationId };
+  const trigger = (id = main.id) => f.runtime.triggerMemory(id, defaults, new AbortController().signal);
+  f.client.onTurn = ({ threadId }, turnId) => f.client.complete(threadId, turnId, "Ignored");
+  await f.runtime.initializeAgent(main, defaults);
+  assert.equal(f.store.db.prepare("SELECT 1 FROM actor_messages WHERE actor='codex'").get(), undefined);
+  await f.runtime.run(main, defaults, "Question");
+  await f.runtime.run(topic, defaults, "Follow up");
+  const original = f.store.codex.thread(main)!.threadId, reply = f.store.codex.thread(topic)!.threadId;
+  assert.equal(f.store.codex.thread(background), undefined);
+  assert.equal(await trigger(), undefined);
+  const helper = f.store.codex.thread(background)!.threadId;
+  assert.deepEqual(f.client.loadedThreads, new Set([original, reply, helper]));
+  await f.runtime.run({ ...main, taskSource: "owner" }, defaults, "Task");
+  await f.runtime.run({ ...topic, taskSource: "owner" }, defaults, "Thread task");
+  await trigger();
+  assert.deepEqual(f.client.loadedThreads, new Set([original, reply, helper]));
+  await f.runtime.stopAgent(main.id);
+  await f.runtime.initializeAgent(main, defaults);
+  assert.deepEqual([...f.client.loadedThreads], [original]);
+  await trigger();
+  await f.runtime.run(main, defaults, "Same timeline");
+  assert.equal(f.store.codex.thread(background)!.threadId, helper);
+  assert.equal(f.store.codex.thread(main)!.threadId, original);
+  assert.equal(f.store.codex.thread(topic)!.threadId, reply);
+  const turns = f.client.calls.filter(({ method }) => method === "turn/start").map(({ params }) => params);
+  assert.deepEqual(turns.map((p) => p.threadId), [original, reply, helper, original, reply, helper, helper, original]);
+  for (const params of turns.filter((p) => p.threadId === helper)) {
+    assert.deepEqual(params.input, [{ type: "text", text: "", text_elements: [] }]);
+    assert.ok(!("additionalContext" in params) && !("outputSchema" in params));
+    assert.equal(params.permissions, "family_agent");
+    assert.deepEqual(params.runtimeWorkspaceRoots, []);
+    assert.deepEqual(params.environments, [{ environmentId: "local", cwd: f.client.threadDirectories.get(helper), runtimeWorkspaceRoots: [] }]);
+  }
+  const opens = f.client.calls.filter(({ method, params }) =>
+    method.startsWith("thread/") && params.cwd === f.client.threadDirectories.get(helper));
+  assert.deepEqual(opens.map(({ method }) => method), ["thread/start", "thread/resume"]);
+  assert.equal(opens[0].params.ephemeral, false);
+  for (const { params } of opens) {
+    assert.ok(!("developerInstructions" in params) && !("baseInstructions" in params) && !("dynamicTools" in params));
+    assert.equal(params.permissions, "family_agent");
+    assert.equal(params.approvalPolicy, "on-request");
+    assert.deepEqual(params.runtimeWorkspaceRoots, []);
+    assert.equal(params.config.web_search, "disabled");
+    assert.equal(params.config.mcp_servers.family_app.enabled, false);
+    assert.equal(params.config.features.memories, true);
+    assert.equal(params.config.features.multi_agent_v2, false);
+    assert.equal(params.config.agents.enabled, false);
+    assert.equal(params.config.features.image_generation, false);
+    assert.deepEqual(params.config.memories, {
+      generate_memories: false, use_memories: false, dedicated_tools: false, min_rollout_idle_hours: 1,
+    });
+  }
+  assert.ok(!f.client.calls.some(({ method }) => method === "memory/status" || method === "thread/memory/read"));
+  await assert.rejects(f.runtime.run(background, defaults, "Do not route here"), /Invalid conversation/);
+  await trigger("b");
+  assert.notEqual(f.store.codex.thread({ ...background, id: "b" })!.threadId, helper);
+  assert.equal(f.store.codex.thread({ id: "b" }), undefined);
+  assert.equal(f.store.outbox("a").length, 0);
+});
+
+test("interrupting a memory trigger releases only the background turn before the next message", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  const controller = new AbortController();
+  const pending = f.runtime.triggerMemory("a", defaults, controller.signal);
+  await waitFor(() => f.client.turnCounter === 1);
+  const next = f.runtime.run({ id: "a" }, defaults, "New message");
+  f.client.onTurn = ({ threadId }, turnId) => f.client.complete(threadId, turnId, "Owner reply");
+  controller.abort();
+  await assert.rejects(pending, /cancelled/);
+  assert.equal((await next).text, "Owner reply");
+  assert.deepEqual(f.client.calls.filter(({ method }) => method === "turn/interrupt").map(({ params }) => params),
+    [{ threadId: "thread-1", turnId: "turn-1" }]);
+  assert.equal(f.store.codex.thread({ id: "a" })!.threadId, "thread-2");
+  await assert.rejects(f.runtime.triggerMemory("a", defaults, controller.signal));
+  assert.equal(f.client.turnCounter, 2);
+});
+
+test("an unconfirmed background interrupt retires only that Agent before resuming its main thread", async (t) => {
+  const f = fixture({ interruptTimeoutMs: 25 });
+  t.after(() => f.close());
+  const main = { id: "a" };
+  f.client.onTurn = ({ threadId, input }, id) => {
+    if (input[0].text) f.client.complete(threadId, id, "Answered");
+  };
+  await f.runtime.run(main, defaults, "Original");
+  await f.runtime.run({ id: "b" }, defaults, "Sibling");
+  const original = f.store.codex.thread(main);
+  const a = f.client.workers.get("a")!, b = f.client.workers.get("b")!;
+  const request = a.request.bind(a);
+  a.request = async <T>(method: string, params?: unknown) => {
+    if (method === "turn/interrupt") throw new Error("Lost acknowledgement.");
+    return request<T>(method, params);
+  };
+  const controller = new AbortController();
+  const pending = f.runtime.triggerMemory(main.id, defaults, controller.signal);
+  await waitFor(() => f.client.turnCounter === 3);
+  controller.abort();
+  await assert.rejects(pending, /not confirmed/);
+  assert.ok(a.closed);
+  assert.ok(!b.closed);
+  assert.equal((await f.runtime.run(main, defaults, "Still here?")).text, "Answered");
+  assert.deepEqual(f.store.codex.thread(main), original);
+  assert.equal(f.client.turnCounter, 4);
+});
+
+test("a failed memory alarm write does not replace a completed reply or task decision", async (t) => {
+  const f = fixture();
+  t.after(() => f.close());
+  const warnings = t.mock.method(console, "warn", () => {});
+  f.store.db.exec(`CREATE TRIGGER reject_memory BEFORE INSERT ON actor_messages WHEN NEW.actor='codex'
+    BEGIN SELECT RAISE(ABORT, 'sensitive diagnostic'); END`);
+  f.client.onTurn = ({ threadId, outputSchema }, id) => f.client.complete(threadId, id, outputSchema ? "Decision" : "Answer");
+  assert.equal((await f.runtime.run({ id: "a" }, defaults, "Owner")).text, "Answer");
+  assert.equal((await f.runtime.run({ id: "a", taskSource: "owner" }, defaults, "Task")).text, "Decision");
+  assert.equal(warnings.mock.callCount(), 2);
+  assert.doesNotMatch(JSON.stringify(warnings.mock.calls.map((call) => call.arguments)), /sensitive diagnostic/);
+  assert.equal(f.store.db.isTransaction, false);
 });
 
 test("panel memory reads only the requested worker and its verified live session", async (t) => {

@@ -24,6 +24,8 @@ export type FamilyMail = {
   agent: Route;
   matrix: Route;
   task: Record<string, never>;
+  /** The latest conversation activity or a cooldown for a claimed trigger. */
+  codex: { activityAt: number } | { cooldownFor: number };
 };
 
 export const cancelRequest = /^(?:cancel|stop|取消|停止|中止)(?:\s*(?:reply|response|processing|当前|本次|回答|回复|处理|生成))*[.!！。]?$/i;

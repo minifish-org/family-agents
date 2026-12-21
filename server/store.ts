@@ -300,6 +300,7 @@ export class Store {
       this.db.prepare("INSERT OR IGNORE INTO matrix_resets VALUES(?)").run(id);
       this.host.stop("agent", id);
       this.host.stop("matrix", id);
+      this.host.stop("codex", id);
       this.db.prepare("DELETE FROM inbox WHERE agent_id=?").run(id);
       this.db.prepare("DELETE FROM outbox WHERE agent_id=?").run(id);
     });

@@ -70,6 +70,7 @@ export interface AgentRuntime {
   }>;
   initializeAgent(agent: RuntimeAgent, defaults: RuntimeDefaults): Promise<void>;
   memory(id: string): Promise<RuntimeMemory>;
+  triggerMemory(id: string, defaults: RuntimeDefaults, signal: AbortSignal): Promise<void>;
   run(agent: RuntimeAgent, defaults: RuntimeDefaults, text: string, media?: MediaInput[]): Promise<RuntimeReply>;
   call(agent: RuntimeAgent, defaults: RuntimeDefaults, call: RuntimeCall): Promise<void>;
   stopAgent(id: string): Promise<void>;

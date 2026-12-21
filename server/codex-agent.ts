@@ -8,7 +8,7 @@ import { codexFeatures, verifyAgentHome, type CodexConnection } from "./codex-cl
 import { realtime } from "./codex-realtime.js";
 import { verifyThread } from "./codex-history.js";
 import type { CodexTokens } from "./codex-tokens.js";
-import type { CodexAuthMethod } from "./codex-store.js";
+import { memoryConversationId, memoryIdleHours, type CodexAuthMethod } from "./codex-store.js";
 import { generatedImage, MAX_GENERATED_IMAGE_BYTES } from "./codex-image.js";
 import type { RuntimeToolServer, RuntimeToolLease } from "./runtime-tool-server.js";
 import type { MediaInput, RuntimeAgent, RuntimeAttachment, RuntimeCall, RuntimeDefaults, RuntimeMemory, RuntimeReply } from "./runtime.js";
@@ -218,11 +218,12 @@ export class CodexAgent {
     const existing = this.sessions.get(dir);
     if (existing && !voice && !toolConfig && !agent.taskSource && !existing.taskSource) return existing;
     const saved = this.store.codex.thread(agent);
-    if (agent.conversationId) {
+    const maintenance = agent.conversationId === memoryConversationId;
+    if (agent.conversationId && !maintenance) {
       // Keep only the most recently used Matrix thread loaded for each Agent.
       // Its native history and mapping survive unsubscription.
       for (const [otherDir, session] of this.sessions)
-        if (otherDir !== dir && session.conversationId)
+        if (otherDir !== dir && session.conversationId && session.conversationId !== memoryConversationId)
           await this.unloadSession(otherDir);
     }
     let threadId = existing?.submitted ? existing.threadId : saved?.submitted ? saved.threadId : undefined;
@@ -250,8 +251,15 @@ export class CodexAgent {
       cwd: dir, runtimeWorkspaceRoots: [] as string[], model: defaults.model,
       modelProvider: this.method === "siwc" ? "openai_chatgpt_plan" : "openai", approvalPolicy: "on-request", permissions: "family_agent",
       config: {
-        web_search: agent.taskSource && agent.taskSource !== "web" ? "disabled" : "live",
-        ...((voice || agent.taskSource) && { features: { ...codexFeatures, image_generation: false } }),
+        web_search: maintenance || (agent.taskSource && agent.taskSource !== "web") ? "disabled" : "live",
+        ...((maintenance || voice || agent.taskSource) && {
+          features: { ...codexFeatures, image_generation: false, ...(maintenance && { multi_agent_v2: false }) },
+        }),
+        // Keep the native pipeline enabled, but never extract the trigger's own history.
+        ...(maintenance && {
+          agents: { enabled: false },
+          memories: { generate_memories: false, use_memories: false, dedicated_tools: false, min_rollout_idle_hours: memoryIdleHours },
+        }),
         project_doc_max_bytes: 0, thread_unload_delay_secs: 0,
         // Disabled entries still require a valid native transport configuration.
         mcp_servers: { family_app: { enabled: false, url: "http://127.0.0.1:9/mcp" } }, ...toolConfig,
@@ -317,15 +325,16 @@ export class CodexAgent {
 
   async initialize(agent: RuntimeAgent, dir: string, defaults: RuntimeDefaults) {
     // Empty threads have no persistent rollout until their first turn.
-    if (this.store.codex.thread(agent)?.submitted)
-      await this.loadSession(agent, dir, defaults);
+    if (!this.store.codex.thread(agent)?.submitted) return false;
+    const previous = this.sessions.get(dir);
+    return await this.loadSession(agent, dir, defaults) !== previous;
   }
 
   async memory(id: string): Promise<RuntimeMemory> {
     verifyAgentHome(this.client.homeDir);
     // Memory is shared across this Agent's conversations. Prefer the main one,
     // but a Matrix thread may be the only loaded session. Never resume one here.
-    const loaded = [...this.sessions.entries()].filter(([, s]) => s.submitted);
+    const loaded = [...this.sessions.entries()].filter(([, s]) => s.submitted && s.conversationId !== memoryConversationId);
     const [dir, session] = loaded.find(([, s]) => !s.conversationId) ?? loaded[0] ?? [];
     const checkSession = () => {
       if (!session) return;
@@ -445,14 +454,17 @@ export class CodexAgent {
       state.toolLease = toolLease;
       const levels = model.supportedReasoningEfforts.map((option) => option.reasoningEffort);
       const input: TurnStartParams["input"] = [];
-      if (text) input.push({ type: "text", text, text_elements: [] });
+      const maintenance = agent.conversationId === memoryConversationId;
+      // Codex 0.177.3 requires a nonempty input array to start its native
+      // memory pipeline. The trigger carries one empty text item and no context.
+      if (maintenance || text) input.push({ type: "text", text, text_elements: [] });
       input.push(...attachments);
       const params: TurnStartParams = {
         threadId: session.threadId, model: defaults.model, environments: localEnvironment(dir), runtimeWorkspaceRoots: [],
         approvalPolicy: "on-request", permissions: "family_agent",
         effort: levels.includes(defaults.thinking_level) ? defaults.thinking_level : levels.includes(model.defaultReasoningEffort) ? model.defaultReasoningEffort : levels[0] ?? null,
         ...(agent.taskSource ? { outputSchema: taskResultSchema } : {}),
-        additionalContext: turnContext(agent, session, this.store.now()),
+        ...(!maintenance && { additionalContext: turnContext(agent, session, this.store.now()) }),
         input,
       };
       if (!session.submitted) {
@@ -665,7 +677,7 @@ export class CodexAgent {
     const terminal = Promise.withResolvers<void>();
     void done.promise.catch(() => {});
     const state: Active = {
-      ownerRequest: !agent.taskSource, threadId, children: new Map(),
+      ownerRequest: !agent.taskSource && agent.conversationId !== memoryConversationId, threadId, children: new Map(),
       early: [], messages: new Map(), attachments: [],
       toolController: new AbortController(), generatedItems: new Set(), generatedBytes: 0, imageDeliveryFailed: false,
       cancelled: false, approvalDenied: false,

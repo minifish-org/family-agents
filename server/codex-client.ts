@@ -4,6 +4,7 @@ import { chmodSync, lstatSync, mkdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { AppError } from "./validation.js";
 import { agentFilesystem, agentPath, agentSandbox } from "./codex-sandbox.js";
+import { memoryIdleHours } from "./codex-store.js";
 import type { InitializeParams } from "./generated/codex/InitializeParams.js";
 import type { InitializeResponse } from "./generated/codex/InitializeResponse.js";
 import type { ChatgptAuthTokensRefreshParams } from "./generated/codex/v2/ChatgptAuthTokensRefreshParams.js";
@@ -152,7 +153,7 @@ export class CodexClient extends EventEmitter implements CodexConnection {
       "-c", `memories.generate_memories=${agent}`,
       "-c", `memories.use_memories=${agent}`,
       "-c", `memories.dedicated_tools=${agent}`,
-      ...(agent ? ["-c", "memories.min_rollout_idle_hours=1"] : []),
+      ...(agent ? ["-c", `memories.min_rollout_idle_hours=${memoryIdleHours}`] : []),
       // Native image generation remains subject to the SDK's account/model gates.
       // The new ChatGPT plan flow does not authorize that native endpoint.
       "-c", `features.image_generation=${!this.accessToken}`,

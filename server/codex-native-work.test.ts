@@ -10,6 +10,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Store } from "./store.js";
 import { CodexClient } from "./codex-client.js";
 import { CodexActor, type ChatGptAuthentication } from "./codex-actor.js";
+import { memoryConversationId } from "./codex-store.js";
+import { FamilyAgents } from "./family.js";
 import { familyToolDefinitions, readOnlyToolDefinitions } from "./app-tools.js";
 import type { RuntimeTools } from "./runtime.js";
 
@@ -28,7 +30,7 @@ type Action = string | ReturnType<typeof call> | ReturnType<typeof exec> | ((thr
 
 // Only the model responses are scripted. Real Codex runs the tools,
 // starts child threads and handles interrupts.
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, now = Date.now) {
   const directory = mkdtempSync(join(tmpdir(), "family-native-work-"));
   const root: Action[] = [], child: Action[] = [], memory: Action[] = [];
   const requests: any[] = [], childRequests: any[] = [], memoryRequests: any[] = [], extractions: any[] = [];
@@ -91,7 +93,7 @@ async function fixture(t: TestContext) {
     loginStatus: () => undefined, sanitizeError: (error: unknown) => error instanceof Error ? error.message : String(error),
     close: async () => {}, cancel: async () => {},
   }) as unknown as ChatGptAuthentication;
-  const store = new Store(directory);
+  const store = new Store(directory, now);
   const owner = store.addPerson("@owner:test", "Owner");
   for (const id of ["a", "b"]) store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name) VALUES(?,?,?,?)")
     .run(id, owner.id, `@${id}:test`, id);
@@ -467,6 +469,88 @@ test("native memory notes are searchable immediately in the same Agent and stay 
   await f.runtime.run({ id: "a", taskSource: "owner" }, defaults, "Review now.");
   assert.ok(output().includes(note));
   assert.equal(f.store.agent("a").instructions, "");
+  assert.deepEqual(f.executions, []);
+});
+
+test("the clock triggers native memory for a single main timeline without a Host prompt", options, async (t) => {
+  let now = Date.now();
+  const f = await fixture(t, () => now);
+  const gateway = Object.assign(new EventEmitter(), { ready: true });
+  const family = new FamilyAgents(f.store, gateway as any, f.runtime);
+  const agent = { id: "a" }, background = { ...agent, conversationId: memoryConversationId };
+  f.store.saveSettings({ ...f.store.settings(), ...defaults, homeserver: "https://matrix.test" });
+  f.store.runtimeStatus("a", "Running");
+  gateway.emit("event", { event: "status", agent_id: "a", status: "running" });
+  f.root.push("Owner answer", "ISOLATED-BETA-PREFERENCE", "Ignored again");
+  await f.run("ISOLATED-ALPHA-PREFERENCE");
+  const main = f.thread();
+  await f.runtime.stopAgent("a");
+  now += 3_600_000;
+  assert.equal(f.store.host.ready("codex").length, 1);
+  await f.runtime.initializeAgent(agent, defaults);
+  assert.deepEqual(await f.loaded(), [main]);
+  assert.equal(f.store.host.ready("codex").length, 0, "a cold resume restarts native idle time");
+  const home = join(f.dir, "home");
+  const state = join(home, readdirSync(home).find((name) => /^state_\d+\.sqlite$/.test(name))!);
+  // Simulate a quiet hour *after* the resume, in this isolated fixture only.
+  const db = new DatabaseSync(state);
+  try {
+    const ms = Date.now() - 61 * 60_000, sec = Math.floor(ms / 1000);
+    assert.equal(db.prepare("UPDATE threads SET created_at=?,created_at_ms=?,updated_at=?,updated_at_ms=? WHERE id=?")
+      .run(sec, ms, sec, ms, main).changes, 1);
+    db.prepare("ATTACH DATABASE ? AS mem").run(join(home, "memories_v2_1.sqlite"));
+    db.exec("UPDATE mem.jobs SET started_at=started_at-86400,finished_at=finished_at-86400,lease_until=lease_until-86400,retry_at=retry_at-86400");
+  } finally { db.close(); }
+  const summary = "v1\n## User Profile\nSUMMARY-MARKER\n## User preferences\n## General Tips\n## What's in Memory";
+  const patch = "*** Begin Patch\n*** Add File: memory_summary.md\n+" + summary.replaceAll("\n", "\n+") + "\n*** End Patch\n";
+  f.memory.push(exec(`const result=await tools.exec_command({cmd:"cat rollout_summaries/*.md"});
+    const marker=result.output.match(/ISOLATED-([A-Z]+)-PREFERENCE/)?.[1];
+    text(await tools.apply_patch(${JSON.stringify(patch)}.replace("MARKER",marker)));`), "Done.");
+  now += 3_600_000 - 1;
+  await family.pollScheduled();
+  assert.equal(f.requests.length, 1);
+  now++;
+  await family.pollScheduled();
+  const helper = f.store.codex.thread(background)!.threadId;
+  assert.notEqual(main, helper);
+  assert.equal(f.requests.length, 2);
+  const trigger = f.requests[1];
+  assert.doesNotMatch(JSON.stringify(trigger.input), /family_agent_|matrix_thread_root|ISOLATED-ALPHA|Owner answer/);
+  const tools = [trigger, ...trigger.input].flatMap((item) => item.tools ?? []);
+  assert.doesNotMatch(JSON.stringify(tools), /mcp__family_app__|web_search|image_generation|spawn_agent|memories__/);
+  const content = trigger.input.filter((item: any) => item.role === "user").flatMap((item: any) => item.content);
+  // Codex itself adds the selected environment before the empty input item.
+  assert.match(content[0].text, /^<environment_context>.*<\/environment_context>$/s);
+  assert.deepEqual(content.slice(1), [{ type: "input_text", text: "" }]);
+  let view = await f.runtime.memory("a");
+  for (let i = 0; i < 200 && view.consolidated_sessions !== 1; i++) {
+    await delay(25);
+    view = await f.runtime.memory("a");
+  }
+  assert.equal(f.extractions.length, 1);
+  assert.match(JSON.stringify(f.extractions[0].input), /ISOLATED-ALPHA-PREFERENCE/);
+  assert.deepEqual(view, { consolidated_sessions: 1, summary: [{ title: "User Profile", text: "SUMMARY-ALPHA" }] });
+  assert.ok((await f.loaded()).includes(main));
+  await f.runtime.stopAgent("a");
+  await f.runtime.initializeAgent(agent, defaults);
+  now += 6 * 3_600_000;
+  await family.pollScheduled();
+  assert.equal(f.store.codex.thread(background)!.threadId, helper);
+  assert.equal(f.requests.length, 3);
+  const check = new DatabaseSync(state, { readOnly: true });
+  try {
+    const mode = check.prepare("SELECT memory_mode FROM threads WHERE id=?");
+    assert.equal(mode.get(helper)!.memory_mode, "disabled");
+    assert.equal(mode.get(main)!.memory_mode, "enabled");
+  } finally { check.close(); }
+  f.root.push(exec('text(await tools.memories__search({queries:["prefers"],path:"rollout_summaries"}));'), "Retrieved.");
+  await f.run("Recall my preference.");
+  assert.equal(f.thread(), main);
+  assert.doesNotMatch(JSON.stringify(f.requests.at(-2).input), /ISOLATED-BETA|SUMMARY-ALPHA/);
+  const result = f.requests.at(-1).input.findLast((item: any) => item.type === "custom_tool_call_output");
+  assert.match(JSON.stringify(result), /ISOLATED-ALPHA-PREFERENCE/);
+  assert.equal(f.store.outbox("a").length, 0);
+  assert.equal(f.store.schedules.nextWake("a"), null);
   assert.deepEqual(f.executions, []);
 });
 

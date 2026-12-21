@@ -25,6 +25,8 @@ function fixture() {
     initialize: async () => {}, validate: async () => {}, models: async () => [],
     selection: async () => ({ thinking_level: "off", thinking_levels: ["off"] }),
     initializeAgent: async () => {},
+    memory: async () => ({ consolidated_sessions: 0, summary: [] }),
+    triggerMemory: async () => {}, call: async () => {},
     run: async () => { calls.runs++; return { text: "Reply" }; },
     stopAgent: async () => { calls.stops++; }, deactivate: async () => {}, close: async () => {}, sanitizeError,
   };

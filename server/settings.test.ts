@@ -20,6 +20,8 @@ function runtime(name: string) {
     initialize: async () => {}, validate: async () => {}, models: async () => [],
     selection: async () => ({ thinking_level: "medium", thinking_levels: ["medium"] }),
     initializeAgent: async (a) => { calls.starts.push(a.id); },
+    memory: async () => ({ consolidated_sessions: 0, summary: [] }),
+    triggerMemory: async () => {}, call: async () => {},
     run: async (_a, _s, text) => { calls.runs.push(text); return { text: `${name}: ${text}` }; },
     stopAgent: async () => {}, deactivate: async () => { calls.deactivations++; },
     close: async () => {}, sanitizeError: (e) => e instanceof Error ? e.message : String(e),

@@ -21,6 +21,8 @@ class ScheduledRuntime implements AgentRuntime {
   async models() { return []; }
   async selection() { return { thinking_level: "low", thinking_levels: ["low"] }; }
   async initializeAgent(_agent: RuntimeAgent, _defaults: RuntimeDefaults) {}
+  async memory() { return { consolidated_sessions: 0, summary: [] }; }
+  async triggerMemory(_id: string, _defaults: RuntimeDefaults, _signal: AbortSignal) {}
   async run(agent: RuntimeAgent, _defaults: RuntimeDefaults, text: string) {
     this.runs.push({ agent, text });
     if (this.onRun) return this.onRun(agent, text);
@@ -89,6 +91,108 @@ async function pollReview(f: ReturnType<typeof fixture>, agentId = "a") {
   f.now.value++;
   await f.family.pollScheduled();
 }
+
+test("the shared clock coalesces idle memory work across restarts and stops after the consolidation window", async () => {
+  const hour = 3_600_000;
+  let f = fixture();
+  try {
+    const start = f.now.value;
+    f.store.codex.scheduleMemory("a");
+    f.now.value += hour;
+    const [old] = f.store.host.ready("codex");
+    assert.ok(old);
+    f.store.codex.scheduleMemory("a");
+    assert.ok(!f.store.codex.claimMemory(old), "activity superseded the first alarm");
+    const { dir, now } = f;
+    await f.close(false);
+    f = fixture({ dir, now });
+    const triggers: number[] = [];
+    f.runtime.triggerMemory = async (id) => {
+      assert.equal(id, "a");
+      assert.equal(f.store.db.isTransaction, false);
+      triggers.push(f.now.value - start);
+    };
+    f.now.value = start + 2 * hour - 1;
+    await f.family.pollScheduled();
+    assert.equal(triggers.length, 0);
+    f.now.value++;
+    await Promise.all([f.family.pollScheduled(), f.family.pollScheduled()]);
+    assert.deepEqual(triggers, [2 * hour]);
+    assert.equal(f.store.schedules.nextWake("a"), null);
+    assert.equal(f.store.schedules.list(f.scope).length, 0);
+    assert.equal(f.family.activeTurn("a"), undefined);
+    f.now.value += 6 * hour - 1;
+    await f.family.pollScheduled();
+    assert.equal(triggers.length, 1);
+    f.now.value++;
+    await f.family.pollScheduled();
+    assert.deepEqual(triggers, [2 * hour, 8 * hour]);
+    f.now.value += 6 * hour;
+    await f.family.pollScheduled();
+    assert.equal(triggers.length, 2, "a quiet Agent does not run the model forever");
+    assert.deepEqual(f.gateway.calls, []);
+    assert.equal(f.store.db.prepare("SELECT 1 FROM actor_messages").get(), undefined);
+  } finally { await f.close(); }
+});
+
+test("incoming owner work interrupts maintenance without claiming a user turn or delivering background output", { timeout: 4000 }, async () => {
+  const f = fixture();
+  const started = Promise.withResolvers<void>();
+  let stopped = false;
+  f.runtime.triggerMemory = async (_id, _defaults, signal) => {
+    started.resolve();
+    await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    stopped = true;
+    signal.throwIfAborted();
+  };
+  f.runtime.onRun = async () => {
+    assert.ok(stopped);
+    return { text: "Owner only" };
+  };
+  try {
+    f.store.codex.scheduleMemory("a");
+    f.now.value += 3_600_000;
+    const background = f.family.pollScheduled();
+    await started.promise;
+    assert.equal(f.family.activeTurn("a"), undefined);
+    assert.equal(f.gateway.calls.length, 0);
+    await f.family.matrix.receive(ownerMessage(f, 1, "Hello"));
+    await background;
+    assert.ok(stopped);
+    assert.equal(f.runtime.runs.length, 1);
+    assert.equal(f.runtime.runs[0].agent.conversationId, undefined);
+    assert.deepEqual(f.gateway.sent().map(({ args }) => args.text), ["Owner only"]);
+    assert.equal(f.store.agent("a").status, "Running");
+    assert.equal(f.store.agent("a").error, null);
+  } finally { await f.close(); }
+});
+
+test("memory maintenance yields to tasks, completion reviews, paused Agents and unclaimed owner mail", async () => {
+  const f = fixture();
+  let count = 0;
+  f.runtime.triggerMemory = async () => { count++; };
+  try {
+    const task = f.check();
+    f.store.codex.scheduleMemory("a");
+    f.now.value = task.next_run;
+    await f.family.pollScheduled();
+    await pollReview(f);
+    assert.equal(f.runtime.runs.length, 2);
+    assert.equal(count, 0);
+    f.family.transitioning = true;
+    await f.family.pollScheduled();
+    f.family.transitioning = false;
+    f.store.db.exec("UPDATE agents SET desired=0");
+    await f.family.pollScheduled();
+    f.store.db.exec("UPDATE agents SET desired=1");
+    f.store.enqueue("a", "$pending", f.scope.room_id, { body: "Pending" });
+    await f.family.pollScheduled();
+    assert.equal(count, 0);
+    assert.equal(f.store.host.ready("codex").length, 1);
+    f.family.isolate("a");
+    assert.equal(f.store.host.ready("codex").length, 0);
+  } finally { await f.close(); }
+});
 test("briefings finish typing cleanup before publishing a result or failure", async () => {
   for (const fail of [false, true]) {
     const f = fixture();

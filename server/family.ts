@@ -124,9 +124,15 @@ export class FamilyAgents {
     return this.send(id, { type: "send", body });
   }
 
-  pollScheduled() {
+  async pollScheduled() {
     this.gmail.expire();
-    return this.tasks.poll(this);
+    // Reserve due Task slots first. Maintenance never queues behind foreground work.
+    const tasks = this.tasks.poll(this);
+    if (this.paused || !this.matrix.ready || !this.store.settings().model) return tasks;
+    const work = this.store.host.ready("codex")
+      .filter(({ target }) => !this.live.get(target) && this.matrix.connected(target))
+      .map((wake) => this.send(wake.target, { type: "memory", wake }));
+    await Promise.all([tasks, Promise.allSettled(work)]);
   }
 
   close() { return this.shutdown ??= this.stop(); }

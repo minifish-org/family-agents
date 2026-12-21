@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { effect, SerialMailbox, type Outcome } from "./actor-host.js";
 import { applicationTools } from "./app-tools.js";
+import type { MemoryWake } from "./codex-store.js";
 import { cancelRequest, threadContext, threadReply, unsupportedFile, type Route, type ThreadReply } from "./conversation.js";
 import type { FamilyAgents } from "./family.js";
 import { RoutingDenied } from "./gateway.js";
@@ -20,6 +21,7 @@ type AgentCommand =
   | { type: "inbox"; fresh?: boolean }
   | { type: "call"; call: RuntimeCall; route: Route; event: string; controller: AbortController }
   | { type: "check"; wake: AgentWake }
+  | { type: "memory"; wake: MemoryWake }
   | { type: "restore" | "refresh" }
   | { type: "lifecycle"; op: Lifecycle; version: unknown }
   | { type: "create" | "edit"; body: Record<string, unknown> }
@@ -53,6 +55,7 @@ export class AgentActor {
     (last, next) => last.type === "inbox" && next.type === "inbox" && last.fresh === next.fresh ? next : undefined,
   );
   private turn?: Turn;
+  private maintenance?: AbortController;
   constructor(readonly id: string, private family: FamilyAgents) {}
 
   get token() { return this.turn?.token; }
@@ -63,6 +66,7 @@ export class AgentActor {
     switch (message.type) {
       case "shutdown":
         this.turn?.controller.abort();
+        this.maintenance?.abort();
         return Promise.resolve();
       case "fault":
         this.store.runtimeStatus(this.id, "Error", message.message);
@@ -76,10 +80,15 @@ export class AgentActor {
         return this.finish(this.turn, message.outcome);
     }
 
+    if (message.type === "memory") {
+      if (this.commands.current) return Promise.resolve();
+      this.maintenance = new AbortController();
+    } else this.maintenance?.abort();
+
     // Never queue a phone call behind an existing operation. A valid stop or
     // identity change must be able to release the slot even while ringing.
     if (message.type === "call") {
-      if (this.commands.current) return Promise.resolve(false);
+      if (this.commands.current && (!this.maintenance || this.commands.waiting(() => true))) return Promise.resolve(false);
       // Reserve synchronously. A stop can arrive before the mailbox runs.
       this.turn = { token: message.call.id, event: message.event, controller: message.controller, route: message.route, call: true };
     }
@@ -118,6 +127,22 @@ export class AgentActor {
         return;
       }
       case "check": return this.check(command.wake);
+      case "memory": {
+        const signal = this.maintenance!.signal;
+        try {
+          if (signal.aborted || family.paused || command.wake.target !== id || !family.matrix.connected(id) ||
+              store.agent(id).status !== "Running" || store.host.lastSequence("agent", id) || store.host.ready("task", id, 1).length) return;
+          const defaults = store.settings();
+          const activity = defaults.model && store.codex.claimMemory(command.wake);
+          if (!activity) return;
+          await family.codex.triggerMemory(id, defaults, signal);
+          if (!signal.aborted) store.codex.memoryTriggered(command.wake, activity);
+        } catch {
+          // A failed maintenance turn must never produce a Matrix reply or change Agent health.
+          if (!signal.aborted) console.warn("Codex background memory trigger failed.");
+        } finally { this.maintenance = undefined; }
+        return;
+      }
       case "restore": case "refresh":
         if (store.agent(id).desired) await this.start(command.type === "refresh");
         return;

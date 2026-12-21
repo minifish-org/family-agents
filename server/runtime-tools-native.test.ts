@@ -298,7 +298,7 @@ test("native application tools upgrade existing history, rotate run capabilities
     });
     let id: string | undefined;
     for (const [index, text] of [...taskPrograms.keys()].entries()) {
-      const firstRequest = requests.length;
+      const firstRequest: number = requests.length;
       await send("$task-" + index, text);
       assert.deepEqual(inlineTools(requests[firstRequest]), taskNames);
       id ??= store.schedules.list(scope)[0]?.id;
@@ -370,7 +370,9 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(answer.thread_root_id, "$parcel");
     assert.equal(answer.reply_to_event_id, "$follow-up");
     assert.match(answer.txn_id, /^schedule-/);
-    assert.equal(store.db.prepare("SELECT count(*) n FROM actor_messages").get()!.n, 0);
+    assert.equal(store.db.prepare("SELECT count(*) n FROM actor_messages WHERE actor!='codex'").get()!.n, 0);
+    assert.deepEqual(store.db.prepare("SELECT target,key FROM actor_messages WHERE actor='codex' ORDER BY target")
+      .all().map(Object.values), [["a", "memory"], ["b", "memory"]]);
     assert.equal(mapping().threadId, original);
     const secret = store.encrypt(`gmail:${owner.id}:grant`, JSON.stringify({ refresh_token: "fixture-refresh" }));
     store.db.prepare("INSERT INTO gmail_connections VALUES(?,?,?,?,?,?,?,?,?)")
@@ -503,12 +505,12 @@ test("native application tools upgrade existing history, rotate run capabilities
     assert.equal(deliveries.at(-1).reply_to_event_id, "$voice");
     assert.equal(deliveries.at(-1).thread_root_id, "$mail");
     for (const [event, media, type] of [["$only-image", photo, "input_image"], ["$only-audio", marked, "input_audio"]] as const) {
-      const before = requests.length;
+      const before: number = requests.length;
       await send(event, "", "$mail", media);
       assert.ifError(fixtureError);
       assert.equal(requests.length, before + 1);
-      const content = requests[before].input.findLast((item: any) => item.role === "user").content;
-      assert.ok(content.some((part: any) => part.type === type));
+      const content: { type: string }[] = requests[before].input.findLast((item: any) => item.role === "user").content;
+      assert.ok(content.some((part) => part.type === type));
       assert.doesNotMatch(JSON.stringify(content), /Please describe this image|Listen to this audio and respond/);
     }
     const spokenTask = "Review my travel plans later.";

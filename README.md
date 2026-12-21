@@ -177,7 +177,11 @@ In **Agent Details → Memory**, expand the read-only view to see the profile, p
 
 You can ask the Agent to remember, correct or forget something. For example, “Remember that for travel updates I prefer the local departure time first.” Codex can save a searchable note before it appears in a summary. A correction or request to forget something leaves the original conversation history intact.
 
-Codex can also summarize eligible idle conversations in the background. It can recognize preferences supported by several tasks and keep one-off requests with the relevant task. Background work uses model quota and can be delayed or skipped. An Agent conversation becomes eligible after an hour of inactivity. Codex checks other eligible conversations when a session starts. It excludes the conversation starting that pass. A new message can reset the idle time. Existing threads may continue without a refreshed summary. For a rule that must apply on the next turn, use **Instructions**.
+Each Agent reuses one private background session to trigger Codex memory processing. This lets Codex consider the main conversation even if you never use Matrix threads. Messages and tasks stay in their original conversations. The background session cannot send replies, manage tasks or access Gmail. Codex excludes its history from memory.
+
+After an hour of inactivity, the service can start a background turn with an empty text item. It adds no prompt. **This turn and native memory processing use model quota.** Background turns are at least six hours apart. If Codex can extract notes before it can merge them, one later turn gives it a chance to finish. With no further activity the checks stop. New messages and due tasks take priority. Resuming the main conversation can restart the idle hour.
+
+Codex chooses what to retain and can delay or skip an update. Existing conversations can search notes while the summary is unchanged. For a rule that must apply on the next turn, use **Instructions**.
 
 ### Connect your Gmail account
 

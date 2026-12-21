@@ -126,3 +126,43 @@ test("thread mappings share the Agent lifecycle transaction and cannot outlive t
     assert.throws(() => store.codex.saveThread(main, "late", true), /FOREIGN KEY/);
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a memory claim survives restart without replay and an old result cannot replace new activity", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "family-memory-claim-"));
+  const hour = 3_600_000;
+  let now = 0;
+  let store = new Store(dir, () => now);
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const owner = store.addPerson("@owner:test", "Owner");
+  store.db.prepare("INSERT INTO agents(id,person_id,matrix_id,display_name) VALUES('a',?,'@bot:test','Bot')").run(owner.id);
+  const key = { id: "a" };
+  store.codex.saveThread(key, "empty", false);
+  store.codex.scheduleMemory("a", "restore");
+  assert.equal(store.db.prepare("SELECT 1 FROM actor_messages").get(), undefined);
+  store.codex.saveThread(key, "existing", true);
+  store.codex.scheduleMemory("a", "resume");
+  now = hour;
+  const [first] = store.host.ready("codex");
+  assert.deepEqual(store.codex.claimMemory(first), { activityAt: 0 });
+  store.close();
+  store = new Store(dir, () => now);
+  store.codex.scheduleMemory("a", "resume");
+  now = 7 * hour;
+  const [cooldown] = store.host.ready("codex");
+  assert.equal(store.codex.claimMemory(cooldown), undefined, "no acknowledgement before the crash");
+  assert.equal(store.host.ready("codex").length, 0);
+  store.codex.scheduleMemory("a");
+  now += hour;
+  const [second] = store.host.ready("codex");
+  const activity = store.codex.claimMemory(second)!;
+  now += hour;
+  store.codex.scheduleMemory("a");
+  store.codex.memoryTriggered(second, activity);
+  now = 14 * hour - 1;
+  assert.equal(store.host.ready("codex").length, 0, "foreground activity respects the existing cooldown");
+  now++;
+  const [latest] = store.host.ready("codex");
+  assert.deepEqual(latest.message, { activityAt: 9 * hour });
+  assert.equal(store.codex.claimMemory(second), undefined);
+  assert.deepEqual(store.codex.claimMemory(latest), latest.message);
+});

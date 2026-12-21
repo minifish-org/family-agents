@@ -29,12 +29,13 @@ Only the Gateway authenticates with Matrix, manages devices and performs E2EE. T
 
 A durable receive is a short synchronous step. Read the pending envelope, consume it by its sequence and address, update state, and post outgoing messages or retire an address in one SQLite transaction. An exception rolls back the entire transition. Nested storage operations use savepoints. A handler can post more work, including a future message to itself. The next receive runs after the current step. All network, subprocess and model operations run outside these transactions.
 
-The host stores only pending work in `actor_messages(seq, actor, target, key, at, body)`. Immediate messages use `at = 0`. A scheduled message has a UTC deadline in milliseconds. The same table holds all three durable paths.
+The host stores only pending work in `actor_messages(seq, actor, target, key, at, body)`. Immediate messages use `at = 0`. A scheduled message has a UTC deadline in milliseconds.
 
 | Address | Message key | Durable data |
 | --- | --- | --- |
 | `agent`, Agent ID | Matrix event ID | Captured route plus a reference to the immutable inbox payload |
 | `task`, Agent ID | `wake` | The earliest unreserved check in `actor_messages.at`. The body is empty. |
+| `codex`, Agent ID | `memory` | The most recent conversation activity or the sequence of a trigger in cooldown. |
 | `matrix`, Agent ID | Matrix transaction ID | Captured route plus a reference to the immutable outbox payload |
 
 A pending key is unique at its address. Identical sends coalesce and conflicting sends fail. The sequence changes when a key is reused, so a stale receive cannot consume its replacement. Inbox receipts, task creation keys, occurrence records and outbox rows remain after mailbox consumption to enforce domain idempotency. Attachment bytes stay in the payload tables.
@@ -112,7 +113,7 @@ The [Agent process adapter](server/codex-agent.ts) accepts results only for its 
 
 Invalid results pause all still-active tasks in that turn without publishing a partial answer. Every continuation and review receives a fresh occurrence and transaction ID. Web activity limits subsequent tool access in the same turn. Codex judges the evidence needed for completion.
 
-Persistent threads use Codex defaults for Multi Agent. Helpers inherit the same read-only, offline Shell restrictions. Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
+Owner conversations and task wakes use Codex defaults for Multi Agent. Helpers inherit the same read-only, offline Shell restrictions. Match their `rootTurnId` to the active parent turn. Track and retire descendants before releasing the slot, including helpers that start late or resume previous work. An unconfirmed interrupt keeps the slot occupied. Only the main thread of the current turn can call application tools.
 
 The [loopback MCP bridge](server/runtime-tool-server.ts) inside Node exposes only the [Task and Gmail tools](server/app-tools.ts) authorized for the current turn. Codex can retain obsolete tool definitions in [saved threads](VALIDATION.md#dynamic-tools-on-saved-threads). The client rejects unsupported requests without executing them or replacing the conversation.
 
@@ -142,7 +143,17 @@ The read bypasses turn admission and rechecks the Agent version, live worker and
 - The [startup pipeline](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/memories/write/src/start.rs) selects [eligible idle threads](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/state/src/runtime/memories.rs#L138-L153) and excludes the thread starting that pass. The Agent process sets `memories.min_rollout_idle_hours=1` and retains the [pinned default](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/config/src/types.rs#L60-L64) of up to two extractions per startup. A quiet hour makes a thread eligible. Only Codex starts a pass, and owner activity can reset that hour.
 - For fresh v2 profiles, [extraction](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/memories/write/templates/memories/stage_one_system_v2.md) records task history. [Consolidation](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/memories/write/templates/memories/consolidation_v2.md) combines supported preferences, corrections and pointers to prior work. A new thread can receive a compact summary. An existing thread can retrieve notes and individual summaries without waiting for a refreshed summary.
 
-The [Codex store](server/codex-store.ts) binds an Agent ID and conversation key to one unique native thread ID. The main timeline uses an empty key. A Matrix thread uses the hash of its verified route and root. Codex records the corresponding private directory in its own metadata. Before resuming a saved thread, verify its ID, parent and recorded directory. An older thread can name that same directory’s former `workspace/` child. Compare the path without opening or creating it.
+The [Codex store](server/codex-store.ts) binds an Agent ID and conversation key to one unique native thread ID. The main timeline uses an empty key. A Matrix thread uses the hash of its verified route and root. The background session reserves the hash of `codex:memory` outside the Matrix route format. Codex records the corresponding private directory in its own metadata. Before resuming a saved thread, verify its ID, parent and recorded directory. An older thread can name that same directory’s former `workspace/` child. Compare the path without opening or creating it.
+
+### Triggering native memory
+
+The [shared clock](server/family.ts) gives owner messages and due tasks priority. After a completed conversation turn, the [Codex store](server/codex-store.ts) schedules one opportunity per Agent after an idle hour. It preserves any longer cooldown. On upgrade, existing submitted histories get an initial opportunity. Cold resume writes a native settings event, so it can delay pending work by another idle hour without counting as fresh content.
+
+The [Agent](server/agent-actor.ts) claims the due message by sequence and reserves a six-hour cooldown before calling Codex. A failed or interrupted trigger leaves only the cooldown. Codex can extract notes during its own [six-hour consolidation cooldown](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/state/src/runtime/memories.rs#L1178-L1183). A successful trigger within six hours of activity therefore allows one later pass. Its result must match the reserved sequence. New activity replaces the reservation and stale results cannot overwrite it. An expired cooldown with no work consumes no model quota.
+
+The [adapter](server/codex-agent.ts) opens one persistent root thread lazily in the same Agent process. It stays separate from the main timeline and the most recently loaded Matrix thread. Codex 0.177.3 [starts the native pipeline](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/src/request_processors/turn_processor.rs#L859-L871) on a new turn with a [nonempty input array](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/app-server/src/request_processors/turn_processor.rs#L742). A single empty text item satisfies that condition. The ordinary model request still uses quota. The Host adds no prompt, additional context or task schema and discards the response.
+
+This thread keeps the native memory feature and restricted environment. Its own history is excluded from extraction. It receives no memory tools, application tools, web search, image generation or delegation. Panel reads skip this thread. Foreground work interrupts the trigger. An unconfirmed interrupt retires the affected Agent process before the next request.
 
 ### Restricted Shell
 

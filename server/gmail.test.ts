@@ -814,7 +814,7 @@ test("a question about new mail stays in the bound delivery and out of task list
     const binding = await f.connect();
     const job = f.create();
     f.google.messages.set("item", rawMessage("item", initialTime + 1000));
-    f.options.run = async (agent, text) => {
+    f.options.run = async (agent) => {
       await search(agent);
       return { text: JSON.stringify({ tasks: [
         { id: job.id, status: "ask", message: "Is private-order-123 yours?", progress: "Private marker", next_check: null },

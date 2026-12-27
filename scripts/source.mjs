@@ -9,7 +9,6 @@ const inputs = [
   "AGENTS.md",
   "ARCHITECTURE.md",
   "LICENSE",
-  "PLAN.md",
   "README.md",
   "VALIDATION.md",
   "Makefile",
